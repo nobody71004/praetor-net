@@ -5,6 +5,8 @@ use crate::protocol::FLAG_ON_FOOT;
 struct FakeWorld {
     players: Vec<WorldPlayer>,
     kicked: Vec<(u64, String)>,
+    discarded: Vec<(u64, u64)>,
+    damaged: Vec<(u64, u64, u32, f32)>,
     /// How often somebody asked for a copy of everybody.
     copies: std::cell::Cell<usize>,
 }
@@ -65,6 +67,14 @@ impl World for FakeWorld {
     }
     fn kick(&mut self, player: u64, reason: &str) {
         self.kicked.push((player, reason.to_string()));
+    }
+    fn discard_vehicle(&mut self, player: u64, vehicle: u64) -> Result<(), &'static str> {
+        self.discarded.push((player, vehicle));
+        Ok(())
+    }
+    fn vehicle_damage(&mut self, player: u64, vehicle: u64, flags: u32, health: f32) -> Result<(), &'static str> {
+        self.damaged.push((player, vehicle, flags, health));
+        Ok(())
     }
 }
 
@@ -310,6 +320,25 @@ fn resources_run_commands_filter_chat_talk_to_clients_and_ship_client_scripts() 
     let out = tick_until(&mut ext, &mut world, |outs| !outs.is_empty());
     assert_eq!(script_events(&out), vec![(2, "pong".into(), "[42]".into())]);
     // Bad payloads are refused.
+    // The freeroam menu's own event is the server's, never a script's.
+    let remove = |payload: &str| ClientMessage::ScriptEvent { name: VEHICLE_REMOVE_EVENT.into(), payload: payload.into() };
+    let seen = ext.stats.script_events_in;
+    assert!(ext.on_message(&mut world, 2, &remove("[41]")).0);
+    assert_eq!(world.discarded, vec![(2, 41)]);
+    for bad in ["[]", "[-1]", "[\"41\"]", "41", "{}", "[41,2]", "nonsense"] {
+        assert!(ext.on_message(&mut world, 2, &remove(bad)).0, "{bad}");
+    }
+    assert_eq!(world.discarded.len(), 1);
+    let damage = |payload: &str| ClientMessage::ScriptEvent { name: VEHICLE_DAMAGE_EVENT.into(), payload: payload.into() };
+    assert!(ext.on_message(&mut world, 2, &damage("[41,2148532225,812.5]")).0);
+    assert_eq!(world.damaged, vec![(2, 41, 2_148_532_225, 812.5)]);
+    for bad in ["[]", "[41]", "[41,-1,5]", "[41,4294967296,5]", "[41,1,\"x\"]", "[41,1,null]", "nonsense"] {
+        assert!(ext.on_message(&mut world, 2, &damage(bad)).0, "{bad}");
+    }
+    assert_eq!(world.damaged.len(), 1);
+    assert_eq!(ext.stats.script_events_in, seen);
+    ext.stats.script_events_rejected = 0;
+
     let (_, out) = ext.on_message(&mut world, 2, &ClientMessage::ScriptEvent { name: "ping".into(), payload: "not json".into() });
     assert!(out.is_empty());
     assert_eq!(ext.stats.script_events_rejected, 1);

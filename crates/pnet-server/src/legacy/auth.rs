@@ -41,11 +41,14 @@ struct CachedSession {
     username: String,
     display_name: String,
     expires_at_ms: u64,
+    /// When this server issued the token itself; 0 for a row from the database.
+    issued_ms: u64,
 }
 
 /// Token verification without a database query. The game server loads every
-/// unexpired session at startup; register, login, check and refresh update the
-/// same cache, so a join never touches MariaDB.
+/// unexpired session at startup and again every two seconds (another server may
+/// have issued it); register, login, check and refresh update the same cache,
+/// so a join never touches MariaDB.
 #[derive(Default)]
 pub struct SessionCache {
     entries: HashMap<String, CachedSession>,
@@ -63,11 +66,36 @@ impl SessionCache {
                         username: row.username,
                         display_name: row.display_name,
                         expires_at_ms: row.expires_at_ms,
+                        issued_ms: 0,
                     },
                 )
             })
             .collect();
         Self { entries }
+    }
+
+    /// Take over the sessions now in the database, read at `read_ms`. Tokens
+    /// that this server issued after that moment are not in `rows` yet and stay.
+    /// Returns how many tokens are new and how many are gone.
+    pub fn sync(&mut self, rows: Vec<StoredSession>, read_ms: u64) -> (usize, usize) {
+        let old = std::mem::replace(self, Self::from_stored(rows));
+        let new = self
+            .entries
+            .keys()
+            .filter(|hash| !old.entries.contains_key(*hash))
+            .count();
+        let mut gone = 0;
+        for (hash, session) in old.entries {
+            if self.entries.contains_key(&hash) {
+                continue;
+            }
+            if session.issued_ms >= read_ms {
+                self.entries.insert(hash, session);
+            } else {
+                gone += 1;
+            }
+        }
+        (new, gone)
     }
 
     pub fn insert(&mut self, session: &SessionInfo) {
@@ -78,6 +106,7 @@ impl SessionCache {
                 username: session.username.clone(),
                 display_name: session.display_name.clone(),
                 expires_at_ms: session.expires_at_ms,
+                issued_ms: now_ms(),
             },
         );
     }
@@ -492,4 +521,40 @@ fn now_ms() -> u64 {
 fn unavailable(action: &str, error: anyhow::Error) -> AuthError {
     warn!("{action} failed: {error}");
     AuthError::Unavailable
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_takes_over_other_servers_sessions_and_keeps_fresh_ones() {
+        let token = |n: u8| format!("{n:02x}").repeat(TOKEN_BYTES);
+        let row = |n: u8| StoredSession {
+            token_hash: token_hash(&token(n)),
+            account_id: n as u64,
+            username: format!("u{n}"),
+            display_name: format!("U{n}"),
+            expires_at_ms: now_ms() + 60_000,
+        };
+        let mut cache = SessionCache::from_stored(vec![row(1)]);
+        assert!(cache.verify(&token(2)).is_err());
+        // Another server signed account 2 in and ended the session of 1.
+        assert_eq!(cache.sync(vec![row(2)], now_ms()), (1, 1));
+        assert_eq!(cache.verify(&token(2)).unwrap().account_id, 2);
+        assert!(cache.verify(&token(1)).is_err());
+        // Issued here after the rows were read: it survives that round only.
+        let read_ms = now_ms();
+        cache.insert(&SessionInfo {
+            account_id: 3,
+            token: token(3),
+            username: String::new(),
+            display_name: String::new(),
+            expires_at_ms: now_ms() + 60_000,
+        });
+        assert_eq!(cache.sync(vec![row(2)], read_ms), (0, 0));
+        assert_eq!(cache.verify(&token(3)).unwrap().account_id, 3);
+        assert_eq!(cache.sync(Vec::new(), now_ms() + 1), (0, 2));
+        assert!(cache.verify(&token(3)).is_err());
+    }
 }

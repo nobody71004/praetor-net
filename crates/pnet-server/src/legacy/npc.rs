@@ -8,6 +8,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use pnet_core::zone::{self, ZoneId};
+
 use crate::protocol::{
     NpcClaim, NpcClaimReply, NpcSnapshot, NpcSnapshotBatch, NpcState, NpcStateBatch, Vec3,
     WorldEvent, NPC_GONE_CLAIMED, NPC_GONE_DESPAWNED, NPC_GONE_NO_OWNER, NPC_GONE_TIMEOUT,
@@ -37,8 +39,18 @@ pub const NPC_DUPLICATE_PED: f32 = 2.0;
 pub const NPC_DUPLICATE_VEHICLE: f32 = 4.0;
 /// Seated NPCs in one vehicle (network seats 0..).
 pub const NPC_MAX_SEAT: u8 = 15;
-/// How far from the claim position an NPC vehicle a player takes over may be.
-pub const NPC_TAKEOVER_RANGE: f32 = 15.0;
+/// How far from the claim position an NPC vehicle a player takes over may be. 0.10.6: 30 m (was 15): the car a
+/// player gets into stops following the owner's stream at the door, while the owner's NPC drives on a moment longer;
+/// a refused takeover left two cars (the NPC's and the player's).
+pub const NPC_TAKEOVER_RANGE: f32 = 30.0;
+/// A player may take over an NPC it fights, aims at or runs into this far away
+/// (`engage`, sent as the `leonida:npc:engage` script event).
+pub const NPC_ENGAGE_RANGE: f32 = 60.0;
+/// After an engage moved an NPC, another player's engage waits this long, so
+/// two players fighting one NPC do not toss it back and forth every hit.
+pub const NPC_ENGAGE_HOLD_MS: u64 = 1_500;
+/// NPCs one player may engage per second.
+pub const NPC_ENGAGES_PER_SECOND: u32 = 24;
 const MAINTAIN_INTERVAL_MS: u64 = 500;
 const MAX_PED_SPEED: f32 = 60.0;
 const MAX_VEHICLE_SPEED: f32 = 150.0;
@@ -96,18 +108,26 @@ pub struct NpcStats {
     pub removed: u64,
     pub timeouts: u64,
     pub takeovers: u64,
+    /// NPCs moved to a player that fights, aims at or ran into them.
+    pub engaged: u64,
+    pub engage_refused: u64,
 }
 
 #[derive(Default)]
 pub struct NpcRegistry {
     npcs: HashMap<u32, Npc>,
     next_id: u32,
+    /// Origin zone of new NPC ids. Zero keeps the old sequential ids.
+    zone_id: ZoneId,
     /// (owner, claim key) -> id, so a repeated claim is idempotent and a seated
     /// ped can name its vehicle by key.
     keys: HashMap<(u64, u32), u32>,
     claim_window: HashMap<u64, (u64, u32)>,
     last_batch_seq: HashMap<u64, u32>,
     last_maintain_ms: u64,
+    /// Root NPC id -> (player that engaged it, when).
+    engaged: HashMap<u32, (u64, u64)>,
+    engage_window: HashMap<u64, (u64, u32)>,
     stats: NpcStats,
 }
 
@@ -128,6 +148,10 @@ impl NpcRegistry {
             next_id: 1,
             ..Default::default()
         }
+    }
+
+    pub fn set_zone_id(&mut self, zone_id: ZoneId) {
+        self.zone_id = zone_id;
     }
 
     pub fn len(&self) -> usize {
@@ -157,9 +181,10 @@ impl NpcRegistry {
 
     fn alloc_id(&mut self) -> u32 {
         loop {
-            let id = self.next_id;
+            let local = self.next_id;
             self.next_id = self.next_id.wrapping_add(1).max(1);
-            if !self.npcs.contains_key(&id) {
+            let id = zone::npc_id(self.zone_id, local);
+            if id != 0 && !self.npcs.contains_key(&id) {
                 return id;
             }
         }
@@ -405,6 +430,7 @@ impl NpcRegistry {
             }
         }
         self.keys.retain(|_, id| !removed.contains(id));
+        self.engaged.retain(|id, _| !removed.contains(id));
         self.stats.removed += removed.len() as u64;
         if reason == NPC_GONE_TIMEOUT {
             self.stats.timeouts += removed.len() as u64;
@@ -429,6 +455,90 @@ impl NpcRegistry {
         self.remove(&[id], NPC_GONE_CLAIMED)
     }
 
+    /// `player`, standing at `player_pos`, fights, aims at or ran into these
+    /// NPCs: their AI must run in that player's game, where the hits land, or
+    /// the NPC stands there untouchable (a replica only follows its owner).
+    /// A seated ped or a vehicle moves with its whole vehicle. Returns the
+    /// ownership event (if anything moved) and how many ids were refused.
+    pub fn engage(
+        &mut self,
+        player: u64,
+        player_pos: Vec3,
+        ids: &[u32],
+        at_ms: u64,
+    ) -> (Option<WorldEvent>, usize) {
+        let window = self.engage_window.entry(player).or_insert((at_ms, 0));
+        if at_ms.saturating_sub(window.0) >= 1_000 {
+            *window = (at_ms, 0);
+        }
+        let mut roots: Vec<u32> = Vec::new();
+        let mut refused = 0;
+        for &id in ids {
+            if window.1 >= NPC_ENGAGES_PER_SECOND {
+                refused += 1;
+                continue;
+            }
+            window.1 += 1;
+            let Some(npc) = self.npcs.get(&id) else {
+                refused += 1;
+                continue;
+            };
+            let root = if npc.kind == NPC_KIND_PED && npc.vehicle != 0 {
+                npc.vehicle
+            } else {
+                id
+            };
+            let Some(root_npc) = self.npcs.get(&root) else {
+                refused += 1;
+                continue;
+            };
+            if root_npc.owner == player {
+                continue;
+            }
+            if dist(root_npc.position, player_pos) > NPC_ENGAGE_RANGE {
+                refused += 1;
+                continue;
+            }
+            if let Some(&(by, since)) = self.engaged.get(&root) {
+                if by != player && by == root_npc.owner && at_ms.saturating_sub(since) < NPC_ENGAGE_HOLD_MS {
+                    refused += 1;
+                    continue;
+                }
+            }
+            if !roots.contains(&root) {
+                roots.push(root);
+            }
+        }
+        self.stats.engage_refused += refused as u64;
+        if roots.is_empty() {
+            return (None, refused);
+        }
+        let mut moved = Vec::new();
+        for root in &roots {
+            moved.push(*root);
+            moved.extend(self.npcs.values().filter(|n| n.vehicle == *root).map(|n| n.id));
+            self.engaged.insert(*root, (player, at_ms));
+        }
+        for id in &moved {
+            if let Some(npc) = self.npcs.get_mut(id) {
+                npc.owner = player;
+                npc.last_update_ms = at_ms;
+            }
+        }
+        self.keys.retain(|_, id| !moved.contains(id));
+        self.stats.engaged += moved.len() as u64;
+        self.stats.ownership_changes += moved.len() as u64;
+        moved.sort_unstable();
+        moved.dedup();
+        (
+            Some(WorldEvent::NpcOwner {
+                ids: moved,
+                owner: player,
+            }),
+            refused,
+        )
+    }
+
     /// Timeouts and ownership changes. `players` lists every connected
     /// player; `left` names a player that just disconnected (its NPCs move
     /// immediately). Runs at most every 500 ms unless a player left.
@@ -449,6 +559,8 @@ impl NpcRegistry {
             self.last_batch_seq.remove(&player);
             self.claim_window.remove(&player);
             self.keys.retain(|(owner, _), _| *owner != player);
+            self.engage_window.remove(&player);
+            self.engaged.retain(|_, (by, _)| *by != player);
         }
 
         // Owners that went quiet: their NPCs left their world (or the client
@@ -864,6 +976,15 @@ mod tests {
     }
 
     #[test]
+    fn an_npc_car_that_drove_on_a_little_is_still_taken_over() {
+        // 0.10.6: the owner's NPC drives on while the player gets in at the door; 25 m apart is the same car.
+        let mut reg = NpcRegistry::new();
+        let r = reg.claim(1, ORIGIN, &[car(1, 30.0, 0.0), rider(2, 1, 0, 30.0, 0.0)], 1_000);
+        let event = reg.take_over_vehicle(r[0].id, Vec3::new(55.0, 0.0, 0.0));
+        assert!(matches!(event, Some(WorldEvent::NpcRemoved { reason, .. }) if reason == NPC_GONE_CLAIMED));
+    }
+
+    #[test]
     fn taking_over_an_npc_vehicle_puts_its_riders_on_foot() {
         let mut reg = NpcRegistry::new();
         let r = reg.claim(
@@ -883,5 +1004,62 @@ mod tests {
         );
         let driver = reg.get(r[1].id).unwrap();
         assert_eq!((driver.vehicle, driver.seat), (0, 0));
+    }
+
+    #[test]
+    fn a_player_that_fights_an_npc_takes_it_over_with_its_car_and_riders() {
+        let mut reg = NpcRegistry::new();
+        let r = reg.claim(1, ORIGIN, &[ped(1, 10.0, 0.0), car(2, 40.0, 0.0), rider(3, 2, 0, 40.0, 0.0)], 1_000);
+        let (walker, vehicle, driver) = (r[0].id, r[1].id, r[2].id);
+        // Player 2 punches the walker from 1 m away: it is player 2's NPC now.
+        let (event, refused) = reg.engage(2, Vec3::new(11.0, 0.0, 0.0), &[walker], 2_000);
+        assert_eq!(refused, 0);
+        assert!(matches!(event, Some(WorldEvent::NpcOwner { ref ids, owner: 2 }) if ids == &vec![walker]));
+        assert_eq!(reg.get(walker).unwrap().owner, 2);
+        // Its new owner reports it; the old owner's reports are ignored.
+        assert_eq!(reg.apply_states(2, &NpcStateBatch { seq: 1, states: vec![state(walker, 11.5, 0.0)] }, 2_100), 1);
+        assert_eq!(reg.apply_states(1, &NpcStateBatch { seq: 9, states: vec![state(walker, 50.0, 0.0)] }, 2_100), 0);
+        // Player 1 hits back at once: refused for a moment, then granted.
+        let (event, refused) = reg.engage(1, Vec3::new(12.0, 0.0, 0.0), &[walker], 2_500);
+        assert!(event.is_none() && refused == 1);
+        let (event, _) = reg.engage(1, Vec3::new(12.0, 0.0, 0.0), &[walker], 3_600);
+        assert!(matches!(event, Some(WorldEvent::NpcOwner { owner: 1, .. })));
+        // Aiming at the driver moves the car with everyone in it.
+        let (event, _) = reg.engage(2, Vec3::new(30.0, 0.0, 0.0), &[driver], 4_000);
+        match event {
+            Some(WorldEvent::NpcOwner { ids, owner: 2 }) => assert_eq!(ids, {
+                let mut v = vec![vehicle, driver];
+                v.sort_unstable();
+                v
+            }),
+            other => panic!("{other:?}"),
+        }
+        // Too far away, unknown, or already ours: nothing moves.
+        let (event, refused) = reg.engage(1, Vec3::new(500.0, 0.0, 0.0), &[vehicle], 5_000);
+        assert!(event.is_none() && refused == 1);
+        let (event, refused) = reg.engage(1, ORIGIN, &[9_999], 5_000);
+        assert!(event.is_none() && refused == 1);
+        let (event, refused) = reg.engage(2, Vec3::new(30.0, 0.0, 0.0), &[vehicle, driver], 5_000);
+        assert!(event.is_none() && refused == 0);
+        // A flood is cut at the per-second limit.
+        let many: Vec<u32> = std::iter::repeat(walker).take(40).collect();
+        let (_, refused) = reg.engage(3, Vec3::new(10.0, 0.0, 0.0), &many, 9_000);
+        assert_eq!(refused, 40 - NPC_ENGAGES_PER_SECOND as usize);
+        assert_eq!(reg.stats().engaged, 1 + 1 + 2 + 1);
+    }
+
+    #[test]
+    fn npc_ids_carry_the_zone_tag() {
+        let mut legacy = NpcRegistry::new();
+        assert_eq!(legacy.alloc_id(), 1);
+        let mut zone_two = NpcRegistry::new();
+        zone_two.set_zone_id(ZoneId(2));
+        let mut zone_one = NpcRegistry::new();
+        zone_one.set_zone_id(ZoneId(1));
+        assert_eq!(zone_two.alloc_id(), zone::npc_id(ZoneId(2), 1));
+        assert_eq!(zone_one.alloc_id(), zone::npc_id(ZoneId(1), 1));
+        let second = zone_two.alloc_id();
+        assert_ne!(second, zone_one.alloc_id());
+        assert_eq!(zone::origin_zone_npc(second), ZoneId(2));
     }
 }

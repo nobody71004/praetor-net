@@ -36,6 +36,9 @@ pub struct Vehicle {
     pub engine: bool,
     pub flags: u32,
     pub driver: u64,
+    /// The driver's last reported body state byte, so a driver's unchanged
+    /// input cannot undo a passenger's door or window change.
+    pub last_input_doors: u8,
     /// Claiming player; 0 for server/mod vehicles, which never despawn.
     pub owner: u64,
     /// The claimer's token, so a repeated claim is idempotent.
@@ -61,6 +64,7 @@ impl Vehicle {
             engine: false,
             flags: 0,
             driver: 0,
+            last_input_doors: 0,
             owner: 0,
             claim: 0,
             occupants: [0; MAX_VEHICLE_SEATS],
@@ -388,10 +392,12 @@ impl VehicleStore {
         }
         if vehicle.driver == player_id && seat != 0 {
             vehicle.driver = 0;
+            vehicle.last_input_doors = 0;
         }
         vehicle.occupants[seat as usize] = player_id;
         if seat == 0 {
             vehicle.driver = player_id;
+            vehicle.last_input_doors = 0;
         }
         vehicle.last_occupied_ms = at_ms;
         events.push(WorldEvent::VehicleEntered {
@@ -428,6 +434,7 @@ impl VehicleStore {
         }
         if vehicle.driver == player_id {
             vehicle.driver = 0;
+            vehicle.last_input_doors = 0;
             vehicle.velocity = Vec3::new(0.0, 0.0, 0.0);
             vehicle.honk = false;
         }
@@ -488,7 +495,12 @@ impl VehicleStore {
             vehicle.health + 200.0
         };
         vehicle.health = input.health.clamp(0.0, health_cap.min(5000.0));
-        vehicle.doors = input.doors & 0x0f;
+        // Only the bits the driver changed since its last packet are applied:
+        // a passenger's door, hood, trunk or window bit must survive the
+        // driver's next state packet.
+        let changed_doors = input.doors ^ vehicle.last_input_doors;
+        vehicle.last_input_doors = input.doors;
+        vehicle.doors = (vehicle.doors & !changed_doors) | (input.doors & changed_doors);
         vehicle.honk = input.honk;
         vehicle.engine = input.engine;
         vehicle.flags = input.flags;
@@ -502,7 +514,7 @@ impl VehicleStore {
         if !vehicle.contains(player_id) {
             return None;
         }
-        vehicle.doors = doors & 0x0f;
+        vehicle.doors = doors;
         Some(WorldEvent::VehicleDoor {
             source: player_id,
             vehicle_id,

@@ -236,6 +236,65 @@ pub fn unpack_quat(packed: u32) -> Quat {
     }
 }
 
+/// Pitch, roll and yaw of q = Rz(yaw) * Rx(pitch) * Ry(roll), in radians.
+fn angles(q: Quat) -> Option<[f64; 3]> {
+    let (x, y, z, w) = (q.x as f64, q.y as f64, q.z as f64, q.w as f64);
+    let n = (x * x + y * y + z * z + w * w).sqrt();
+    if !n.is_finite() || n < 1e-6 {
+        return None;
+    }
+    let (x, y, z, w) = (x / n, y / n, z / n, w / n);
+    let sin_pitch = 2.0 * (y * z + w * x);
+    let pitch = sin_pitch.clamp(-1.0, 1.0).asin();
+    if sin_pitch.abs() >= 0.9999 {
+        let yaw = (2.0 * (x * y + w * z)).atan2(1.0 - 2.0 * (y * y + z * z));
+        return Some([pitch, 0.0, yaw]);
+    }
+    let roll = (-2.0 * (x * z - w * y)).atan2(1.0 - 2.0 * (x * x + y * y));
+    let yaw = (-2.0 * (x * y - w * z)).atan2(1.0 - 2.0 * (x * x + z * z));
+    Some([pitch, roll, yaw])
+}
+
+fn from_angles([pitch, roll, yaw]: [f64; 3]) -> Quat {
+    let (sx, cx) = (pitch / 2.0).sin_cos();
+    let (sy, cy) = (roll / 2.0).sin_cos();
+    let (sz, cz) = (yaw / 2.0).sin_cos();
+    Quat {
+        x: (cz * sx * cy - sz * cx * sy) as f32,
+        y: (cz * cx * sy + sz * sx * cy) as f32,
+        z: (sz * cx * cy + cz * sx * sy) as f32,
+        w: (cz * cx * cy - sz * sx * sy) as f32,
+    }
+}
+
+/// The adapter's vehicle rotation is built from the game's radians as if they
+/// were degrees: half a turn arrives as 3.14 degrees. Protocol 9 keeps it that
+/// way, old games read nothing else. Ten bits a component are far too coarse
+/// for it (9 degree steps), so this wire carries the real rotation.
+/// Adapters up to 0.10.0 send roll 0 exactly and the pitch in real degrees;
+/// newer ones always send a little roll (see `rotation_to_wire` in the adapter).
+const ROLL_MARK: f64 = 1.0e-3;
+
+pub fn true_rotation(q: Quat) -> Quat {
+    let Some([pitch, roll, yaw]) = angles(q).map(|a| a.map(f64::to_degrees)) else {
+        return Quat::IDENTITY;
+    };
+    if roll.abs() < ROLL_MARK * 0.5 {
+        return from_angles([pitch.to_radians(), 0.0, yaw]);
+    }
+    from_angles([pitch, roll, yaw])
+}
+
+pub fn adapter_rotation(q: Quat) -> Quat {
+    let Some([pitch, mut roll, yaw]) = angles(q) else {
+        return Quat::IDENTITY;
+    };
+    if roll.abs() < ROLL_MARK {
+        roll = if roll < 0.0 { -ROLL_MARK } else { ROLL_MARK };
+    }
+    from_angles([pitch.to_radians(), roll.to_radians(), yaw.to_radians()])
+}
+
 /// The age a state has after `dt` ms without a new update. `u16::MAX` means
 /// "never updated" and stays that way.
 fn aged(age: u16, dt: u64) -> u16 {
@@ -274,6 +333,7 @@ pub struct VehicleQ {
     pub seq: u32,
     pub age: u16,
     pub flags: u32,
+    /// Body state byte: side doors, hood, trunk and front windows.
     pub doors: u8,
     /// Bit 0 honk, bit 1 engine.
     pub bits: u8,
@@ -353,7 +413,7 @@ impl VehicleQ {
         Self {
             id: v.id,
             pos: quant_pos(v.position),
-            rot: pack_quat(v.rotation),
+            rot: pack_quat(true_rotation(v.rotation)),
             vel: quant_vel(v.velocity),
             seq: v.seq,
             age: v.age_ms,
@@ -378,7 +438,7 @@ impl VehicleQ {
             id: self.id,
             model: self.model,
             position: unquant_pos(self.pos),
-            rotation: unpack_quat(self.rot),
+            rotation: adapter_rotation(unpack_quat(self.rot)),
             velocity: unquant_vel(self.vel),
             health: f32::from_bits(self.health),
             doors: self.doors,

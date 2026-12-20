@@ -34,10 +34,12 @@ mod auth;
 mod backend;
 #[path = "legacy/charstore.rs"]
 mod charstore;
+mod cluster;
 #[path = "legacy/companion.rs"]
 mod companion;
 #[path = "legacy/database.rs"]
 mod database;
+mod shard_sync;
 /// Protocol 9: appearance, player damage and Lua/JavaScript resources. The
 /// same file the GNS server uses.
 mod extensions;
@@ -81,6 +83,11 @@ enum Command {
         #[arg(long, default_value = "keys/handoff")]
         out: PathBuf,
     },
+    /// Create shared RPC key files for the cluster gateway and peer zones.
+    ClusterKeygen {
+        #[arg(long, default_value = "keys")]
+        out: PathBuf,
+    },
     /// Serve the shard rendezvous registry (register, heartbeat, lookup).
     Rendezvous {
         #[arg(long, default_value = "127.0.0.1")]
@@ -101,6 +108,10 @@ enum Command {
         ttl_seconds: u64,
     },
     Serve(ServeArgs),
+    /// Run one authoritative simulation zone for the multi-zone gateway.
+    Zone(cluster::ZoneArgs),
+    /// Run the client-facing gateway that routes across zone processes.
+    Gateway(cluster::GatewayArgs),
 }
 
 /// Dynamic cell map that the rendezvous plans for multi-shard regions.
@@ -425,6 +436,9 @@ fn main() -> Result<()> {
         }
         Command::Rendezvous { bind, port, cells } => run_rendezvous(&bind, port, &cells),
         Command::Serve(args) => run(args),
+        Command::ClusterKeygen { out } => cluster::run_cluster_keygen(&out),
+        Command::Zone(args) => cluster::run_zone(args),
+        Command::Gateway(args) => cluster::run_gateway(args),
     }
 }
 
@@ -630,7 +644,7 @@ fn build_shard(args: &ServeArgs) -> Result<Option<pnet_core::shard::ShardConfig>
     Ok(Some(shard))
 }
 
-fn env_token(names: &[&str]) -> Option<String> {
+pub(crate) fn env_token(names: &[&str]) -> Option<String> {
     names.iter().find_map(|name| {
         std::env::var(name)
             .ok()
@@ -646,22 +660,82 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn database_url(args: &ServeArgs) -> Option<String> {
-    args.database_url
-        .clone()
-                    .or_else(|| std::env::var("PRAETOR_DATABASE_URL").ok())
+pub(crate) fn database_url_from(explicit: Option<String>) -> Option<String> {
+    explicit
+        .or_else(|| std::env::var("PRAETOR_DATABASE_URL").ok())
         .map(|url| url.trim().to_string())
         .filter(|url| !url.is_empty())
 }
 
+fn database_url(args: &ServeArgs) -> Option<String> {
+    database_url_from(args.database_url.clone())
+}
+
+/// Connect the shared account database, preload characters and sessions, and
+/// start the off-loop character writer. Used by serve and by every zone.
+pub(crate) fn connect_account_store(
+    url: &str,
+    core: &mut state::Core,
+    scope: &str,
+) -> Result<(database::Database, Arc<Mutex<auth::SessionCache>>)> {
+    let mut connected = None;
+    for attempt in 1..=5 {
+        match database::Database::connect(url) {
+            Ok(database) => {
+                connected = Some(database);
+                break;
+            }
+            Err(error) if attempt < 5 => {
+                tracing::warn!("{scope} attempt {attempt}/5 failed: {error}");
+                thread::sleep(Duration::from_secs(1));
+            }
+            Err(error) => {
+                tracing::warn!("{scope} unavailable: {error}");
+            }
+        }
+    }
+    let Some(database) = connected else {
+        bail!("character database is configured but unavailable; refusing name-based joins");
+    };
+    let characters = database
+        .load_all_characters()
+        .context("load character rows")?;
+    let sessions = database
+        .load_active_sessions(now_ms())
+        .context("load active sessions")?;
+    tracing::info!(
+        "{scope} {}: {} character row(s), {} active session(s)",
+        database.label(),
+        characters.len(),
+        sessions.len()
+    );
+    let cache = Arc::new(Mutex::new(auth::SessionCache::from_stored(sessions)));
+    core.set_character_store(
+        characters,
+        charstore::CharacterStore::start(database.clone()),
+    );
+    Ok((database, cache))
+}
+
 /// How far and how much one player sees, on both game protocols.
 fn view_limits(args: &ServeArgs) -> Result<StateLimits> {
+    view_limits_from(args.radius, args.entities, args.vehicle_radius, args.vehicles)
+}
+
+/// The view limits of `--radius`, `--entities`, `--vehicle-radius` and `--vehicles`, checked. Shared by serve and the
+/// cluster gateway.
+pub(crate) fn view_limits_from(
+    radius: Option<f32>,
+    entities: Option<usize>,
+    vehicle_radius: Option<f32>,
+    vehicles: Option<usize>,
+) -> Result<StateLimits> {
     let defaults = StateLimits::default();
     let limits = StateLimits {
-        player_radius: args.radius.unwrap_or(defaults.player_radius),
-        max_players: args.entities.unwrap_or(defaults.max_players),
-        vehicle_radius: args.vehicle_radius.unwrap_or(defaults.vehicle_radius),
-        max_vehicles: args.vehicles.unwrap_or(defaults.max_vehicles),
+        player_radius: radius.unwrap_or(defaults.player_radius),
+        max_players: entities.unwrap_or(defaults.max_players),
+        vehicle_radius: vehicle_radius.unwrap_or(defaults.vehicle_radius),
+        max_vehicles: vehicles.unwrap_or(defaults.max_vehicles),
     };
     for (flag, metres) in [
         ("--radius", limits.player_radius),
@@ -726,42 +800,8 @@ fn run(args: ServeArgs) -> Result<()> {
     let mut auth_db: Option<database::Database> = None;
     let mut auth_cache: Option<Arc<Mutex<auth::SessionCache>>> = None;
     if let Some(url) = database_url(&args) {
-        let mut connected = None;
-        for attempt in 1..=5 {
-            match database::Database::connect(&url) {
-                Ok(database) => {
-                    connected = Some(database);
-                    break;
-                }
-                Err(error) if attempt < 5 => {
-                    tracing::warn!("character database attempt {attempt}/5 failed: {error}");
-                    thread::sleep(Duration::from_secs(1));
-                }
-                Err(error) => {
-                    tracing::warn!("character database unavailable: {error}");
-                }
-            }
-        }
-        let Some(database) = connected else {
-            bail!("character database is configured but unavailable; refusing name-based joins");
-        };
-        let characters = database
-            .load_all_characters()
-            .context("load character rows")?;
-        let sessions = database
-            .load_active_sessions(now_ms())
-            .context("load active sessions")?;
-        tracing::info!(
-            "character database {}: {} character row(s), {} active session(s)",
-            database.label(),
-            characters.len(),
-            sessions.len()
-        );
-        let cache = Arc::new(Mutex::new(auth::SessionCache::from_stored(sessions)));
-        initial_core.set_character_store(
-            characters,
-            charstore::CharacterStore::start(database.clone()),
-        );
+        let (database, cache) =
+            connect_account_store(&url, &mut initial_core, "character database")?;
         auth_db = Some(database);
         auth_cache = Some(cache);
     } else {
@@ -769,6 +809,17 @@ fn run(args: ServeArgs) -> Result<()> {
     }
 
     let core = Arc::new(Mutex::new(initial_core));
+    let shard_sync = match (&auth_db, &auth_cache) {
+        (Some(database), Some(sessions)) => Some(shard_sync::ShardSync::start(
+            database.clone(),
+            core.clone(),
+            sessions.clone(),
+            args.public_address
+                .clone()
+                .unwrap_or_else(|| format!("{}:{}", args.name, args.port)),
+        )?),
+        _ => None,
+    };
     let manifests = mods::load(&args.mods_dir);
     apply_mod_vehicles(&core, &manifests);
 
@@ -897,6 +948,9 @@ fn run(args: ServeArgs) -> Result<()> {
     if let Some(backend) = &backend {
         backend.shutdown();
     }
+    if let Some(sync) = shard_sync {
+        sync.stop();
+    }
     let report = result?;
     if args.quiet {
         println!("{}", serde_json::to_string(&report)?);
@@ -905,9 +959,42 @@ fn run(args: ServeArgs) -> Result<()> {
 }
 
 fn build_heartbeat(args: &ServeArgs) -> Result<Option<HeartbeatConfig>> {
+    heartbeat_from(&HeartbeatInput {
+        master_url: args.master_url.as_deref(),
+        master_token: &args.master_token,
+        master_official_token: &args.master_official_token,
+        public_address: args.public_address.as_deref(),
+        public_key: args.public_key.as_deref(),
+        key: &args.key,
+        port: args.port,
+        registry_name: args.registry_name.as_deref(),
+        name: &args.name,
+        region: &args.region,
+        interval_secs: args.master_interval,
+        version: &args.registry_version,
+    })
+}
+
+/// What the master-registry heartbeat is built from. Shared by serve and the cluster gateway, which announces the
+/// whole cluster as one server.
+pub(crate) struct HeartbeatInput<'a> {
+    pub master_url: Option<&'a str>,
+    pub master_token: &'a str,
+    pub master_official_token: &'a str,
+    pub public_address: Option<&'a str>,
+    pub public_key: Option<&'a Path>,
+    pub key: &'a Path,
+    pub port: u16,
+    pub registry_name: Option<&'a str>,
+    pub name: &'a str,
+    pub region: &'a str,
+    pub interval_secs: u64,
+    pub version: &'a str,
+}
+
+pub(crate) fn heartbeat_from(args: &HeartbeatInput) -> Result<Option<HeartbeatConfig>> {
     let Some(master_url) = args
         .master_url
-        .as_deref()
         .map(str::trim)
         .filter(|url| !url.is_empty())
         .map(str::to_string)
@@ -924,7 +1011,6 @@ fn build_heartbeat(args: &ServeArgs) -> Result<Option<HeartbeatConfig>> {
     };
     let address = args
         .public_address
-        .as_deref()
         .map(str::trim)
         .filter(|address| !address.is_empty())
         .map(|address| {
@@ -939,7 +1025,7 @@ fn build_heartbeat(args: &ServeArgs) -> Result<Option<HeartbeatConfig>> {
         .transpose()?;
     let public_key_path = args
         .public_key
-        .clone()
+        .map(Path::to_path_buf)
         .unwrap_or_else(|| args.key.with_file_name("server.pub"));
     let public_key = std::fs::read(&public_key_path)
         .with_context(|| format!("read pinned public key {}", public_key_path.display()))?;
@@ -966,15 +1052,14 @@ fn build_heartbeat(args: &ServeArgs) -> Result<Option<HeartbeatConfig>> {
         port: args.port,
         name: args
             .registry_name
-            .as_deref()
             .map(str::trim)
             .filter(|name| !name.is_empty())
-            .unwrap_or(&args.name)
+            .unwrap_or(args.name)
             .to_string(),
-        region: args.region.clone(),
-        interval_secs: args.master_interval,
+        region: args.region.to_string(),
+        interval_secs: args.interval_secs,
         official_token: (!official_token.is_empty()).then_some(official_token),
-        version: args.registry_version.clone(),
+        version: args.version.to_string(),
         transport: "pnet".into(),
         public_key: BASE64.encode(public_key),
     }))

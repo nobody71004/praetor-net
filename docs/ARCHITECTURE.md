@@ -211,6 +211,19 @@ end to end.
 * One process = one shard = up to 8,192 sessions.
 * Run one shard per UDP port (or one process per core/area) and point clients
   at the nearest one.
+* Multi-zone prototype: `pnet-server gateway` keeps client connections while
+  `pnet-server zone` processes own rectangular map regions, transfer live
+  player/vehicle/occupant state across borders, and merge protocol-10 state
+  frames at the gateway. Zones can optionally load the same progression backup
+  and account/character database as `serve`; the gateway forwards the client's
+  session token on join. Zone RPC uses an HMAC-SHA256 challenge-response
+  handshake, per-frame sequence MACs and separate gateway and peer keys with
+  role permissions; payloads are authenticated but not encrypted. The gateway
+  can serve a loopback admin endpoint that forwards player, kick, ban and
+  character requests to the zones. Client messages go to the zones in batches
+  from one forwarder thread per zone, never as a blocking call on the packet
+  loop, and the merged view is rebuilt once per new zone state with a grid
+  index. See [ZONE_SERVERS.md](ZONE_SERVERS.md).
 * On Linux, `SO_REUSEPORT` can spread several sockets over one port, but the
   session table then has to be partitioned by a consistent hash; this build does
   not implement that.

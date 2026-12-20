@@ -42,6 +42,9 @@ pub struct Session {
     pub rel_rx: ReliableRx,
     pub confirmed: bool,
     pub joined: bool,
+    /// A Hello that waits for `join` to work: the message, when it came, and
+    /// when to ask again.
+    pub waiting_hello: Option<(Vec<u8>, u64, u64)>,
     /// The peer profile (character/model) has been sent to the other clients.
     pub identity_sent: bool,
     pub last_seen_ms: u64,
@@ -122,6 +125,7 @@ impl Session {
             rel_rx: ReliableRx::default(),
             confirmed: true,
             joined: false,
+            waiting_hello: None,
             identity_sent: false,
             last_seen_ms: now_ms,
             leaving: false,

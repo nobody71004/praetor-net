@@ -12,11 +12,16 @@ use crate::database::{CharacterSave, Database};
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 use tracing::{info, warn};
+
+const RETRY: Duration = Duration::from_secs(2);
 
 #[derive(Default)]
 struct Pending {
     saves: HashMap<u64, CharacterSave>,
+    /// Accounts of the batch that the writer is busy with.
+    writing: Vec<u64>,
     closed: bool,
 }
 
@@ -61,19 +66,37 @@ impl CharacterStore {
                         if pending.closed && pending.saves.is_empty() {
                             break;
                         }
-                        std::mem::take(&mut pending.saves)
+                        let batch = std::mem::take(&mut pending.saves);
+                        pending.writing = batch.keys().copied().collect();
+                        batch
                     };
+                    let mut failed = Vec::new();
                     for (_, save) in batch {
                         match database.save(&save) {
                             Ok(true) => {}
                             Ok(false) => warn!(
-                                "character save for {} (account {}) wrote no row; another row owns the name",
+                                "character save for {} (account {}) wrote no row; another row owns the name or is newer",
                                 save.name, save.account_id
                             ),
                             Err(error) => {
-                                warn!("character save failed for {}: {error}", save.name)
+                                warn!("character save failed for {}: {error}", save.name);
+                                failed.push(save);
                             }
                         }
+                    }
+                    let mut pending = lock_pending(&worker_queue);
+                    pending.writing.clear();
+                    // Try again in a moment, unless a newer row is waiting or
+                    // the server stops: then progression.json has the values.
+                    if !failed.is_empty() && !pending.closed {
+                        for save in failed {
+                            pending.saves.entry(save.account_id).or_insert(save);
+                        }
+                        drop(
+                            worker_queue
+                                .signal
+                                .wait_timeout_while(pending, RETRY, |pending| !pending.closed),
+                        );
                     }
                 }
                 info!("character writer stopped");
@@ -83,6 +106,14 @@ impl CharacterStore {
             queue,
             worker: Some(worker),
         }
+    }
+
+    /// Accounts with a save that is not in the database yet.
+    pub fn unsaved(&self) -> Vec<u64> {
+        let pending = lock_pending(&self.queue);
+        let mut accounts: Vec<u64> = pending.saves.keys().copied().collect();
+        accounts.extend(&pending.writing);
+        accounts
     }
 
     /// Queue the newest row for this account. Older queued rows are replaced.

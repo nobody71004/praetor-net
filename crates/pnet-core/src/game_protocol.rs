@@ -232,7 +232,8 @@ pub struct VehicleInput {
     pub rotation: Quat,
     pub velocity: Vec3,
     pub health: f32,
-    /// Bit 0 driver door, bit 1 passenger door, bit 2 rear-left, bit 3 rear-right.
+    /// Body state byte: bits 0-3 side doors (front-left, front-right, rear-left,
+    /// rear-right), bit 4 hood, bit 5 trunk, bits 6-7 front-left/front-right windows.
     pub doors: u8,
     pub honk: bool,
     pub engine: bool,

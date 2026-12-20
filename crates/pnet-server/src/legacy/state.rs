@@ -8,6 +8,7 @@ use crate::npc::{NpcRegistry, NpcStats};
 use crate::protocol::*;
 use pnet_core::game_protocol as core_protocol;
 use pnet_core::proto10::{PlayerState, RawState, StateLimits};
+use pnet_core::zone::{self, ZoneId};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -70,6 +71,14 @@ const MAX_VEHICLE_CLAIM_DISTANCE: f32 = 30.0;
 const MAX_CLAIMED_PER_PLAYER: usize = 6;
 /// An empty claimed vehicle is removed after this long.
 const CLAIMED_IDLE_DESPAWN_MS: u64 = 10 * 60_000;
+/// An empty wreck goes sooner, so nobody who joins later finds a whole car in
+/// its place.
+const WRECK_DESPAWN_MS: u64 = 60_000;
+/// Bits of `Vehicle::flags` (0.10.2). The client that runs the car packs its
+/// damage in there: tyres, windows, doors, engine and body. The server reads
+/// only these two.
+pub const VEHICLE_WRECKED: u32 = 1 << 20;
+pub const VEHICLE_DAMAGE_KNOWN: u32 = 1 << 31;
 /// An empty vehicle whose claimer left is removed after this long by default.
 pub const DEFAULT_VEHICLE_ORPHAN_MS: u64 = 30_000;
 const MAX_XP_PER_PACKET: u32 = 5;
@@ -111,7 +120,7 @@ fn weather_for_block(day: u32, block: u64) -> u8 {
 }
 
 /// Server-side envelope state for one moving thing (a player or a vehicle).
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct MoveGuard {
     /// Time of the last accepted transform; 0 before the first one.
     last_ms: u64,
@@ -199,11 +208,24 @@ impl MoveGuard {
     }
 }
 
-#[derive(Clone, Debug)]
+/// Full live state moved between zones for one player and everything that
+/// rides with them: the player record, the vehicle they sit in, and every
+/// occupant of that vehicle (with any vehicle those occupants sit in).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ZoneTransfer {
+    pub players: Vec<Player>,
+    pub vehicles: Vec<Vehicle>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Player {
     pub profile: PlayerProfile,
     /// `normalized_name` of the profile's name, which never changes online.
     name_key: String,
+    /// Account owner when accounts are enabled. Carried across zone handoffs
+    /// so the target zone can save the character without waiting for a sync.
+    #[serde(default)]
+    pub account_id: Option<u64>,
     pub position: Vec3,
     pub velocity: Vec3,
     pub yaw: f32,
@@ -258,7 +280,7 @@ fn ac_strike(
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Vehicle {
     pub id: u64,
     pub model: u64,
@@ -271,6 +293,12 @@ pub struct Vehicle {
     pub engine: bool,
     pub flags: u32,
     pub driver: u64,
+    /// Who drove it last. Nobody is at the wheel of a car that burns out after
+    /// its driver got out; that player's game still runs it.
+    last_driver: u64,
+    /// The driver's last reported body state byte, so a driver's unchanged
+    /// input cannot undo a passenger's door or window change.
+    last_input_doors: u8,
     /// Claiming player, 0 for server/mod vehicles (which never despawn).
     pub owner: u64,
     /// The claimer's token for this vehicle, so a repeated claim is idempotent.
@@ -283,7 +311,22 @@ pub struct Vehicle {
     guard: MoveGuard,
 }
 
+/// The most health a vehicle may report next (one repair step, or anything
+/// after it was at zero).
+fn vehicle_health_cap(now: f32) -> f32 {
+    if now <= 0.0 {
+        5000.0
+    } else {
+        (now + 200.0).min(5000.0)
+    }
+}
+
 impl Vehicle {
+    /// The game that runs it says it blew up or burnt out.
+    pub fn is_wrecked(&self) -> bool {
+        self.flags & VEHICLE_DAMAGE_KNOWN != 0 && (self.flags & VEHICLE_WRECKED != 0 || self.health <= 0.0)
+    }
+
     pub fn snapshot(&self) -> VehicleSnapshot {
         self.snapshot_at(now_ms())
     }
@@ -330,6 +373,8 @@ impl Vehicle {
             engine: false,
             flags: 0,
             driver: 0,
+            last_driver: 0,
+            last_input_doors: 0,
             owner: 0,
             claim: 0,
             occupants: [0; MAX_VEHICLE_SEATS],
@@ -444,7 +489,7 @@ pub struct CompanionChatEntry {
     pub from_game: bool,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PlayerAdminView {
     pub id: u64,
     pub name: String,
@@ -523,6 +568,46 @@ impl Default for ProgressFile {
     }
 }
 
+/// OS file lock held while a zone merges and writes the shared progression
+/// file. The kernel releases it if the process dies, so it cannot go stale.
+struct ProgressLock {
+    _file: std::fs::File,
+}
+
+fn lock_progression(path: &Path) -> Result<ProgressLock, String> {
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "progression.json".to_string());
+    let lock_path = path.with_file_name(format!(".{file_name}.lock"));
+    if let Some(parent) = lock_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|error| format!("could not open progression lock {}: {error}", lock_path.display()))?;
+    for _ in 0..150 {
+        match file.try_lock() {
+            Ok(()) => return Ok(ProgressLock { _file: file }),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(format!("could not lock {}: {error}", path.display()));
+            }
+        }
+    }
+    Err(format!(
+        "progression file {} is busy; try again on the next save",
+        path.display()
+    ))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JoinError {
     Full,
@@ -534,6 +619,8 @@ pub enum JoinError {
     /// The name belongs to a pre-account character row with no owner.
     LegacyNameReserved,
     AuthRequired,
+    /// The account plays on another server that shares this database.
+    OnAnotherServer,
 }
 
 impl std::fmt::Display for JoinError {
@@ -549,6 +636,8 @@ impl std::fmt::Display for JoinError {
             // the reason field after 58 characters.
             Self::LegacyNameReserved => "old character holds this name; ask an admin to link it",
             Self::AuthRequired => "account token required",
+            // The server waits some seconds before the player sees this.
+            Self::OnAnotherServer => "still on another server; leave there, then join again",
         };
         f.write_str(text)
     }
@@ -573,8 +662,10 @@ pub struct Core {
     ac_window_ms: u64,
     /// Anti-cheat kicks waiting for the server loop, with their reason.
     pending_kicks: Vec<(u64, String)>,
-    next_player_id: u64,
-    next_vehicle_id: u64,
+    next_player_id: u32,
+    next_vehicle_id: u32,
+    /// Origin zone of new ids. Zero keeps the legacy sequential ids.
+    zone_id: ZoneId,
     tick: u64,
     world_clock_seconds: f64,
     world_day: u32,
@@ -584,8 +675,16 @@ pub struct Core {
     world_last_ms: u64,
     progression_path: Option<PathBuf>,
     progress: HashMap<String, ProgressRecord>,
-    /// Account-owned characters, preloaded at startup and updated in memory.
+    /// Account-owned characters, preloaded at startup and updated in memory,
+    /// also with what other servers save (`merge_characters`).
     characters: HashMap<u64, CharacterRow>,
+    /// Accounts that play on another server which shares the database.
+    accounts_elsewhere: HashSet<u64>,
+    /// Players on their way out whose values the other server has: not saved.
+    unsaved_players: HashSet<u64>,
+    /// Players this zone received by live handoff. The cross-zone account sync
+    /// must not treat their old source announcement as a competing login.
+    handoff_imported: HashSet<u64>,
     /// Pre-account rows. They reserve their names but no account loads them.
     legacy_characters: Vec<CharacterRow>,
     /// Every known character name -> owner. `None` is a legacy, unowned row.
@@ -627,6 +726,7 @@ impl Core {
             pending_kicks: Vec::new(),
             next_player_id: 1,
             next_vehicle_id: 1,
+            zone_id: ZoneId(0),
             tick: 0,
             world_clock_seconds: 12.0 * 3600.0,
             world_day: 0,
@@ -637,6 +737,9 @@ impl Core {
             progression_path: None,
             progress: HashMap::new(),
             characters: HashMap::new(),
+            accounts_elsewhere: HashSet::new(),
+            unsaved_players: HashSet::new(),
+            handoff_imported: HashSet::new(),
             legacy_characters: Vec::new(),
             character_names: HashMap::new(),
             character_store: None,
@@ -660,6 +763,40 @@ impl Core {
 
     pub fn set_snapshot_hz(&mut self, hz: u16) {
         self.snapshot_hz = hz.max(1);
+    }
+
+    /// Set the origin zone used for new player, vehicle and NPC ids. Zone 0
+    /// keeps the legacy sequential ids.
+    pub fn set_zone_id(&mut self, zone_id: ZoneId) {
+        self.zone_id = zone_id;
+        self.npcs.set_zone_id(zone_id);
+    }
+
+    #[allow(dead_code)]
+    pub fn zone_id(&self) -> ZoneId {
+        self.zone_id
+    }
+
+    fn alloc_player_id(&mut self) -> u64 {
+        loop {
+            let local = self.next_player_id;
+            self.next_player_id = self.next_player_id.wrapping_add(1).max(1);
+            let id = zone::entity_id(self.zone_id, local);
+            if id != 0 && !self.players.contains_key(&id) {
+                return id;
+            }
+        }
+    }
+
+    fn alloc_vehicle_id(&mut self) -> u64 {
+        loop {
+            let local = self.next_vehicle_id;
+            self.next_vehicle_id = self.next_vehicle_id.wrapping_add(1).max(1);
+            let id = zone::entity_id(self.zone_id, local);
+            if id != 0 && !self.vehicles.contains_key(&id) {
+                return id;
+            }
+        }
     }
 
     pub fn set_view(&mut self, view: StateLimits) {
@@ -872,6 +1009,31 @@ impl Core {
         replies
     }
 
+    /// `player_id` fights, aims at or ran into these NPCs (the
+    /// `leonida:npc:engage` script event): they move to that player's game.
+    /// The ownership event goes out with the other world events.
+    pub fn npc_engage_at(&mut self, player_id: u64, ids: &[u32], at_ms: u64) -> Result<usize, &'static str> {
+        let position = match self.players.get(&player_id) {
+            Some(player) if player.spawn_confirmed => player.position,
+            _ => return Err("not in the world"),
+        };
+        let (event, refused) = self.npcs.engage(player_id, position, ids, at_ms);
+        let moved = match &event {
+            Some(WorldEvent::NpcOwner { ids, .. }) => ids.len(),
+            _ => 0,
+        };
+        if moved > 0 || refused > 0 {
+            info!(player = player_id, asked = ids.len(), moved, refused, "npc engage");
+        }
+        if let Some(event) = event {
+            self.pending_events.push(event);
+        }
+        if moved == 0 && refused > 0 {
+            return Err("too far, unknown, or another player is fighting it");
+        }
+        Ok(moved)
+    }
+
     pub fn npc_states_at(&mut self, player_id: u64, batch: &NpcStateBatch, at_ms: u64) -> usize {
         self.npcs.apply_states(player_id, batch, at_ms)
     }
@@ -897,7 +1059,7 @@ impl Core {
     }
 
     /// Removes empty claimed vehicles that nobody needs any more: idle for
-    /// ten minutes, or empty after their claimer left. Server/mod vehicles
+    /// ten minutes (a wreck for one), or empty after their claimer left. Server/mod vehicles
     /// (owner 0) are permanent.
     pub fn sweep_vehicles(&mut self, at_ms: u64) {
         let orphan_ms = self.vehicle_orphan_ms;
@@ -908,6 +1070,7 @@ impl Core {
             .filter(|vehicle| {
                 let idle = at_ms.saturating_sub(vehicle.last_occupied_ms);
                 idle >= CLAIMED_IDLE_DESPAWN_MS
+                    || (vehicle.is_wrecked() && idle >= WRECK_DESPAWN_MS)
                     || (!self.players.contains_key(&vehicle.owner) && idle >= orphan_ms)
             })
             .map(|vehicle| vehicle.id)
@@ -925,6 +1088,79 @@ impl Core {
                     .push(WorldEvent::VehicleRemoved { vehicle_id });
             }
         }
+    }
+
+    /// Damage a player's game reports for a vehicle outside the driver's
+    /// stream: the car that burns or blows up after its driver got out. Only
+    /// the driver may, or the last one while nobody is at the wheel.
+    pub fn set_vehicle_damage_at(
+        &mut self,
+        player_id: u64,
+        vehicle_id: u64,
+        flags: u32,
+        health: f32,
+        at_ms: u64,
+    ) -> Result<(), &'static str> {
+        let Some(vehicle) = self.vehicles.get_mut(&vehicle_id) else {
+            return Err("there is no such vehicle");
+        };
+        let allowed = vehicle.driver == player_id || (vehicle.driver == 0 && vehicle.last_driver == player_id);
+        if !allowed {
+            return Err("another player drives or drove it");
+        }
+        if !health.is_finite() {
+            return Err("the health is not a number");
+        }
+        let was_wrecked = vehicle.is_wrecked();
+        vehicle.health = health.clamp(0.0, vehicle_health_cap(vehicle.health));
+        vehicle.flags = flags;
+        vehicle.last_update_ms = at_ms;
+        if vehicle.is_wrecked() && !was_wrecked {
+            info!(vehicle = vehicle_id, player = player_id, "vehicle wrecked");
+        }
+        Ok(())
+    }
+
+    /// The claimer's own game deleted this vehicle (the freeroam menu gives
+    /// one at a time), so it leaves the server at once instead of standing
+    /// around for everyone else until it idles out. Only the claimer may, and
+    /// not while somebody else sits in it.
+    pub fn discard_vehicle_at(
+        &mut self,
+        player_id: u64,
+        vehicle_id: u64,
+        at_ms: u64,
+    ) -> Result<(), &'static str> {
+        let Some(vehicle) = self.vehicles.get(&vehicle_id) else {
+            return Err("there is no such vehicle");
+        };
+        if vehicle.owner != player_id {
+            return Err("another player or the server owns it");
+        }
+        if vehicle.occupants.iter().any(|id| *id != 0 && *id != player_id) {
+            return Err("somebody else is in it");
+        }
+        if vehicle.occupants.contains(&player_id) {
+            let seated = self
+                .players
+                .get(&player_id)
+                .is_some_and(|player| player.vehicle_id == vehicle_id);
+            if seated {
+                if let Some(event) = self.exit_vehicle_at(player_id, at_ms) {
+                    self.pending_events.push(event);
+                }
+            }
+        }
+        let model = self.vehicles.remove(&vehicle_id).map(|vehicle| vehicle.model).unwrap_or(0);
+        self.stats.vehicles_despawned += 1;
+        info!(
+            vehicle = vehicle_id,
+            owner = player_id,
+            model = format_args!("{model:016x}"),
+            "vehicle despawned (its claimer removed it)"
+        );
+        self.pending_events.push(WorldEvent::VehicleRemoved { vehicle_id });
+        Ok(())
     }
 
     /// Advances the authoritative clock and resolves the weather block. The
@@ -1025,31 +1261,55 @@ impl Core {
 
     /// Persists every joined player's XP/balance and the last-known progress
     /// records. Writes are atomic and a failed save leaves the previous file
-    /// intact.
+    /// intact. When several zone processes share one progression file, the
+    /// save merges records from disk and keeps the newest timestamp for each
+    /// player, so one zone cannot erase another zone's newer progress.
     pub fn save_progression(&mut self) -> Result<(), String> {
         let Some(path) = self.progression_path.clone() else {
             return Ok(());
         };
-        let players: Vec<(String, ProgressRecord)> = self
-            .players
-            .values()
-            .map(|player| {
-                let key = Self::normalized_name(&player.profile.name);
-                (
-                    key,
-                    ProgressRecord {
-                        name: player.profile.name.clone(),
-                        xp: player.xp,
-                        level: player.level,
-                        balance: player.profile.balance,
-                        last_seen_ms: now_ms(),
-                    },
-                )
-            })
-            .collect();
-        for (key, record) in players {
-            self.progress.insert(key, record);
+        let _lock = lock_progression(&path)?;
+        let now = now_ms();
+        for player in self.players.values() {
+            let key = Self::normalized_name(&player.profile.name);
+            self.progress.insert(
+                key,
+                ProgressRecord {
+                    name: player.profile.name.clone(),
+                    xp: player.xp,
+                    level: player.level,
+                    balance: player.profile.balance,
+                    last_seen_ms: now,
+                },
+            );
         }
+        let mut merged = self.progress.clone();
+        if path.exists() {
+            let bytes = std::fs::read(&path)
+                .map_err(|error| format!("could not read {}: {error}", path.display()))?;
+            let file: ProgressFile = serde_json::from_slice(&bytes).map_err(|error| {
+                format!(
+                    "{} is not a readable progression file: {error}",
+                    path.display()
+                )
+            })?;
+            if file.version != 1 {
+                return Err(format!(
+                    "{} uses progression version {}; this server supports version 1.",
+                    path.display(),
+                    file.version
+                ));
+            }
+            for (key, record) in file.players {
+                let keep_local = merged
+                    .get(&key)
+                    .is_some_and(|local| local.last_seen_ms >= record.last_seen_ms);
+                if !keep_local {
+                    merged.insert(key, record);
+                }
+            }
+        }
+        self.progress = merged;
         let file = ProgressFile {
             version: 1,
             players: self.progress.clone(),
@@ -1060,15 +1320,19 @@ impl Core {
             std::fs::create_dir_all(parent)
                 .map_err(|error| format!("could not create {}: {error}", parent.display()))?;
         }
-        let tmp = path.with_extension("json.tmp");
+        let file_name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "progression.json".to_string());
+        let tmp = path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
         std::fs::write(&tmp, body)
             .map_err(|error| format!("could not write {}: {error}", tmp.display()))?;
         match std::fs::rename(&tmp, &path) {
             Ok(()) => Ok(()),
             Err(_) => {
-                std::fs::copy(&tmp, &path)
-                    .map_err(|error| format!("could not replace {}: {error}", path.display()))?;
+                let copied = std::fs::copy(&tmp, &path);
                 let _ = std::fs::remove_file(&tmp);
+                copied.map_err(|error| format!("could not replace {}: {error}", path.display()))?;
                 Ok(())
             }
         }
@@ -1147,6 +1411,9 @@ impl Core {
             let Some(identity) = account else {
                 return Err(JoinError::AuthRequired);
             };
+            if self.accounts_elsewhere.contains(&identity.account_id) {
+                return Err(JoinError::OnAnotherServer);
+            }
             match self.characters.get(&identity.account_id).cloned() {
                 Some(row) => {
                     // The account owns this character. Ignore the requested
@@ -1196,7 +1463,8 @@ impl Core {
                         position: Vec3::new(0.0, 0.0, 0.0),
                         health: 100.0,
                         armor: 0.0,
-                        last_seen_ms,
+                        // As it goes to the database: see `merge_characters`.
+                        last_seen_ms: last_seen_ms.max(1),
                     };
                     self.characters.insert(identity.account_id, row.clone());
                     self.character_names.insert(key, Some(identity.account_id));
@@ -1215,8 +1483,7 @@ impl Core {
             return Err(JoinError::NameTaken);
         }
 
-        let id = self.next_player_id;
-        self.next_player_id = self.next_player_id.wrapping_add(1).max(1);
+        let id = self.alloc_player_id();
         let saved = self.progress.get(&key).cloned();
         let mut xp = saved.as_ref().map(|record| record.xp).unwrap_or(0);
         let mut balance = saved
@@ -1240,6 +1507,11 @@ impl Core {
             armor = row.armor.clamp(0.0, 100.0);
             debug!("character {name} loaded for account");
         }
+        let owner_account = if self.accounts_enabled {
+            account.map(|identity| identity.account_id)
+        } else {
+            None
+        };
         let profile = PlayerProfile {
             id,
             name,
@@ -1255,6 +1527,7 @@ impl Core {
             Player {
                 profile: profile.clone(),
                 name_key: key,
+                account_id: owner_account,
                 position,
                 velocity: Vec3::new(0.0, 0.0, 0.0),
                 yaw: 0.0,
@@ -1295,9 +1568,13 @@ impl Core {
     }
 
     fn leave_inner(&mut self, player_id: u64) {
+        self.handoff_imported.remove(&player_id);
         if let Some(player) = self.players.remove(&player_id) {
-            self.persist_character(&player);
-            self.remember_progress(&player);
+            if !self.unsaved_players.contains(&player_id) {
+                self.persist_character(&player);
+                self.remember_progress(&player);
+            }
+            self.unsaved_players.remove(&player_id);
             if player.vehicle_id != 0 {
                 // The player is already out of the map; clear the seat only.
                 let now = now_ms();
@@ -1309,6 +1586,7 @@ impl Core {
                     }
                     if vehicle.driver == player_id {
                         vehicle.driver = 0;
+                        vehicle.last_input_doors = 0;
                         vehicle.velocity = Vec3::new(0.0, 0.0, 0.0);
                         // Nobody is left to hold the horn.
                         vehicle.honk = false;
@@ -1348,6 +1626,18 @@ impl Core {
 
     pub fn player_name(&self, player_id: u64) -> Option<String> {
         self.players.get(&player_id).map(|p| p.profile.name.clone())
+    }
+
+    /// Everyone on the server, by id: what `leonida:population` tells the games
+    /// (snapshots carry only the players within each one's view radius).
+    pub fn roster(&self) -> Vec<(u64, String)> {
+        let mut all: Vec<(u64, String)> = self
+            .players
+            .values()
+            .map(|p| (p.profile.id, p.profile.name.clone()))
+            .collect();
+        all.sort_unstable_by_key(|(id, _)| *id);
+        all
     }
 
     /// Server-side proximity filter for voice. The source must be in the
@@ -1681,16 +1971,20 @@ impl Core {
         };
         let forged_speed = speed_h > MAX_VEHICLE_SPEED * VELOCITY_VIOLATION_SCALE + 5.0
             || speed_v > MAX_VEHICLE_VERTICAL_SPEED * VELOCITY_VIOLATION_SCALE + 5.0;
-        let health_cap = if vehicle.health <= 0.0 {
-            5000.0
-        } else {
-            vehicle.health + 200.0
-        };
-        vehicle.health = input.health.clamp(0.0, health_cap.min(5000.0));
-        vehicle.doors = input.doors & 0x0f;
+        vehicle.health = input.health.clamp(0.0, vehicle_health_cap(vehicle.health));
+        let was_wrecked = vehicle.is_wrecked();
+        // Only the bits the driver changed since its last packet are applied:
+        // a passenger's door, hood, trunk or window bit must survive the
+        // driver's next state packet.
+        let changed_doors = input.doors ^ vehicle.last_input_doors;
+        vehicle.last_input_doors = input.doors;
+        vehicle.doors = (vehicle.doors & !changed_doors) | (input.doors & changed_doors);
         vehicle.honk = input.honk;
         vehicle.engine = input.engine;
         vehicle.flags = input.flags;
+        if vehicle.is_wrecked() && !was_wrecked {
+            info!(vehicle = vehicle.id, driver = player_id, "vehicle wrecked");
+        }
         vehicle.last_update_ms = at_ms;
         vehicle.last_occupied_ms = at_ms;
         if forged_speed {
@@ -1793,10 +2087,13 @@ impl Core {
         }
         if vehicle.driver == player_id && seat != 0 {
             vehicle.driver = 0;
+            vehicle.last_input_doors = 0;
         }
         vehicle.occupants[seat as usize] = player_id;
         if seat == 0 {
             vehicle.driver = player_id;
+            vehicle.last_driver = player_id;
+            vehicle.last_input_doors = 0;
             // A new driver owns the transform from its first packet; do not
             // judge it against the previous driver's last report time.
             vehicle.guard.last_ms = 0;
@@ -1914,8 +2211,7 @@ impl Core {
                 outcome.broadcast.push(event);
             }
         }
-        let id = self.next_vehicle_id;
-        self.next_vehicle_id = self.next_vehicle_id.wrapping_add(1).max(1);
+        let id = self.alloc_vehicle_id();
         let mut vehicle = Vehicle::new(id, model, position, at_ms);
         vehicle.rotation = rotation;
         vehicle.owner = player_id;
@@ -1987,6 +2283,7 @@ impl Core {
             }
             if vehicle.driver == player_id {
                 vehicle.driver = 0;
+                vehicle.last_input_doors = 0;
                 // A parked vehicle keeps its last transform but no velocity,
                 // so entry prediction does not drift it down the road. Nobody
                 // is left to hold the horn either.
@@ -2091,7 +2388,7 @@ impl Core {
                 if !vehicle.contains(player_id) {
                     return EventOutcome::default();
                 }
-                vehicle.doors = doors & 0x0f;
+                vehicle.doors = doors;
                 EventOutcome::broadcast(WorldEvent::VehicleDoor {
                     source: player_id,
                     vehicle_id,
@@ -2199,6 +2496,160 @@ impl Core {
         }
     }
 
+    /// Every player id and the position used for zone ownership. A seated
+    /// player is at the vehicle's position, not at the last on-foot report.
+    pub fn zone_anchors(&self) -> Vec<(u64, Vec3)> {
+        self.players
+            .values()
+            .map(|player| {
+                let position = if player.vehicle_id != 0 {
+                    self.vehicles
+                        .get(&player.vehicle_id)
+                        .map(|vehicle| vehicle.position)
+                        .unwrap_or(player.position)
+                } else {
+                    player.position
+                };
+                (player.profile.id, position)
+            })
+            .collect()
+    }
+
+    /// Position of one player, preferring the vehicle while seated.
+    #[allow(dead_code)]
+    pub fn zone_anchor(&self, player_id: u64) -> Option<Vec3> {
+        let player = self.players.get(&player_id)?;
+        if player.vehicle_id != 0 {
+            if let Some(vehicle) = self.vehicles.get(&player.vehicle_id) {
+                return Some(vehicle.position);
+            }
+        }
+        Some(player.position)
+    }
+
+    /// Copy the live state that crosses a zone border with this player: the
+    /// player, the vehicle they sit in, every occupant of that vehicle, and
+    /// any vehicle an occupant sits in. Does not change this Core.
+    pub fn export_zone_transfer(&self, player_id: u64) -> Option<ZoneTransfer> {
+        let first = self.players.get(&player_id)?.clone();
+        let mut players = vec![first.clone()];
+        let mut vehicles = Vec::new();
+        let mut seen_players: HashSet<u64> = HashSet::from([player_id]);
+        let mut seen_vehicles: HashSet<u64> = HashSet::new();
+        let mut queue: VecDeque<Player> = VecDeque::from([first]);
+        while let Some(player) = queue.pop_front() {
+            if player.vehicle_id == 0 || !seen_vehicles.insert(player.vehicle_id) {
+                continue;
+            }
+            let Some(vehicle) = self.vehicles.get(&player.vehicle_id) else {
+                continue;
+            };
+            vehicles.push(vehicle.clone());
+            let riders = vehicle
+                .occupants
+                .iter()
+                .copied()
+                .chain(std::iter::once(vehicle.driver));
+            for occupant in riders {
+                if occupant == 0 || !seen_players.insert(occupant) {
+                    continue;
+                }
+                if let Some(record) = self.players.get(&occupant) {
+                    players.push(record.clone());
+                    queue.push_back(record.clone());
+                }
+            }
+        }
+        Some(ZoneTransfer { players, vehicles })
+    }
+
+    /// Insert a live transfer from another zone. Ids keep their origin zone,
+    /// so the moved player and vehicle stay globally unique. If every id in
+    /// the transfer is already here, the transfer is an idempotent replay (the
+    /// target committed earlier but the source did not get the reply) and
+    /// succeeds without changing anything. A partial collision fails without
+    /// changing anything.
+    pub fn import_zone_transfer(&mut self, transfer: ZoneTransfer) -> Result<Vec<u64>, String> {
+        let mut player_ids = HashSet::new();
+        let mut vehicle_ids = HashSet::new();
+        for player in &transfer.players {
+            let id = player.profile.id;
+            if id == 0 || !player_ids.insert(id) {
+                return Err(format!("invalid or duplicate player id {id}"));
+            }
+        }
+        for vehicle in &transfer.vehicles {
+            let id = vehicle.id;
+            if id == 0 || !vehicle_ids.insert(id) {
+                return Err(format!("invalid or duplicate vehicle id {id}"));
+            }
+        }
+        let players_present = transfer
+            .players
+            .iter()
+            .filter(|player| self.players.contains_key(&player.profile.id))
+            .count();
+        let vehicles_present = transfer
+            .vehicles
+            .iter()
+            .filter(|vehicle| self.vehicles.contains_key(&vehicle.id))
+            .count();
+        if players_present == transfer.players.len() && vehicles_present == transfer.vehicles.len() {
+            // The source kept authority while its reply was lost, so its
+            // retry has the newest live state. Refresh the target in place.
+            for vehicle in transfer.vehicles {
+                self.vehicles.insert(vehicle.id, vehicle);
+            }
+            let mut replay = Vec::with_capacity(transfer.players.len());
+            for player in transfer.players {
+                let id = player.profile.id;
+                replay.push(id);
+                self.note_imported_player(&player);
+                self.players.insert(id, player);
+            }
+            replay.sort_unstable();
+            return Ok(replay);
+        }
+        if players_present > 0 || vehicles_present > 0 {
+            return Err(format!(
+                "transfer partially exists in zone {} ({} players, {} vehicles present)",
+                self.zone_id, players_present, vehicles_present
+            ));
+        }
+        for vehicle in transfer.vehicles {
+            self.vehicles.insert(vehicle.id, vehicle);
+        }
+        let mut imported = Vec::with_capacity(transfer.players.len());
+        for player in transfer.players {
+            let id = player.profile.id;
+            imported.push(id);
+            self.note_imported_player(&player);
+            self.players.insert(id, player);
+        }
+        imported.sort_unstable();
+        Ok(imported)
+    }
+
+    /// Remove transferred players and vehicles from this zone after the target
+    /// zone committed them. No leave event is produced; progress is remembered
+    /// in this zone's map so a later JSON backup cannot forget the player.
+    pub fn remove_zone_transfer(&mut self, transfer: &ZoneTransfer) -> usize {
+        let mut removed = 0;
+        for vehicle in &transfer.vehicles {
+            self.vehicles.remove(&vehicle.id);
+        }
+        for player in &transfer.players {
+            let id = player.profile.id;
+            if let Some(removed_player) = self.players.remove(&id) {
+                self.remember_progress(&removed_player);
+                removed += 1;
+            }
+            self.unsaved_players.remove(&id);
+            self.handoff_imported.remove(&id);
+        }
+        removed
+    }
+
     /// The read-only state a snapshot needs. The server builds and encodes
     /// snapshots on several threads, so this borrows only the maps and copies
     /// the small world value instead of requiring the whole `Core` to be Sync.
@@ -2217,8 +2668,7 @@ impl Core {
         if self.vehicles.len() >= MAX_VEHICLES || !position.is_finite() || model == 0 {
             return None;
         }
-        let id = self.next_vehicle_id;
-        self.next_vehicle_id = self.next_vehicle_id.wrapping_add(1).max(1);
+        let id = self.alloc_vehicle_id();
         let vehicle = Vehicle::new(id, model, position, now_ms());
         let snapshot = vehicle.snapshot();
         self.vehicles.insert(id, vehicle);
@@ -2320,6 +2770,135 @@ impl Core {
         }
     }
 
+    fn account_of(&self, player: &Player) -> Option<u64> {
+        player
+            .account_id
+            .or_else(|| self.character_names.get(&player.name_key).copied().flatten())
+    }
+
+    /// True when this zone received the player by live handoff. Used by the
+    /// cluster account sync so the source's old announcement does not kick the
+    /// player after a border crossing.
+    pub fn is_handoff_imported(&self, player_id: u64) -> bool {
+        self.handoff_imported.contains(&player_id)
+    }
+
+    /// Carry account ownership, progression backup and a fresh character save
+    /// across a handoff. Runs after the target accepts the live records.
+    fn note_imported_player(&mut self, player: &Player) {
+        let id = player.profile.id;
+        self.handoff_imported.insert(id);
+        self.remember_progress(player);
+        let Some(account_id) = player.account_id else {
+            return;
+        };
+        let key = player.name_key.clone();
+        if let Some(previous) = self.characters.get(&account_id) {
+            let previous_key = Self::normalized_name(&previous.name);
+            if previous_key != key {
+                self.character_names.remove(&previous_key);
+            }
+        }
+        self.character_names.insert(key, Some(account_id));
+        let save = Self::character_save(player, account_id, now_ms());
+        let row = CharacterRow {
+            id: self.characters.get(&account_id).map(|row| row.id).unwrap_or(0),
+            account_id: Some(account_id),
+            name: save.name.clone(),
+            xp: save.xp,
+            level: save.level,
+            balance: save.balance,
+            character_hash: save.character_hash,
+            model: save.model,
+            position: save.position,
+            health: save.health,
+            armor: save.armor,
+            last_seen_ms: save.saved_ms,
+        };
+        self.characters.insert(account_id, row);
+        if let Some(store) = &self.character_store {
+            store.save(save);
+        }
+    }
+
+    fn character_save(player: &Player, account_id: u64, saved_ms: u64) -> CharacterSave {
+        CharacterSave {
+            account_id,
+            name: player.profile.name.clone(),
+            xp: player.xp,
+            level: player.level,
+            balance: player.profile.balance,
+            character_hash: player.character_hash,
+            model: player.model,
+            position: player.position,
+            health: player.health,
+            armor: player.armor,
+            saved_ms,
+        }
+    }
+
+    /// Accounts this server answers for: (account, player id). A player who
+    /// left stays, with player id 0, until the last save is in the database.
+    pub fn accounts_here(&self) -> HashMap<u64, u64> {
+        let mut here: HashMap<u64, u64> = self
+            .character_store
+            .as_ref()
+            .map(|store| store.unsaved())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|account| (account, 0))
+            .collect();
+        for player in self.players.values() {
+            if let Some(account) = self.account_of(player) {
+                here.insert(account, player.profile.id);
+            }
+        }
+        here
+    }
+
+    /// What other servers have done since the last call: who plays there, and
+    /// the characters they saved. A save by this server is never newer in the
+    /// database than in memory, so a newer row is another server's: it counts,
+    /// also for a player who came back before this server heard of the visit.
+    /// Returns how many characters changed.
+    pub fn merge_characters(
+        &mut self,
+        elsewhere: HashSet<u64>,
+        rows: Vec<CharacterRow>,
+    ) -> usize {
+        self.accounts_elsewhere = elsewhere;
+        let here = self.accounts_here();
+        let mut changed = 0;
+        for row in rows {
+            let Some(account) = row.account_id else {
+                let key = Self::normalized_name(&row.name);
+                self.character_names.entry(key).or_insert(None);
+                continue;
+            };
+            let known = self.characters.get(&account);
+            if known.is_some_and(|known| known.last_seen_ms >= row.last_seen_ms) {
+                continue;
+            }
+            if let Some(player) = here.get(&account).and_then(|id| self.players.get_mut(id)) {
+                // An imported player has newer live state than the database
+                // row the source may still have announced. Keep the live
+                // values; the target zone saves them itself.
+                if !self.handoff_imported.contains(&player.profile.id) {
+                    player.xp = row.xp;
+                    player.level = row.level;
+                    player.profile.xp = row.xp;
+                    player.profile.level = row.level;
+                    player.profile.balance = row.balance;
+                }
+            }
+            self.character_names
+                .insert(Self::normalized_name(&row.name), Some(account));
+            self.characters.insert(account, row);
+            changed += 1;
+        }
+        changed
+    }
+
     /// Test-only: account-enabled core with no database behind it.
     #[cfg(test)]
     pub fn enable_test_accounts(&mut self) {
@@ -2334,21 +2913,22 @@ impl Core {
         }
     }
 
+    /// The account was on another server first. The player goes, and what this
+    /// server has of him is not saved over what he does there.
+    pub fn send_away_unsaved(&mut self, player_id: u64, reason: &str) -> bool {
+        let sent = self.kick_with_reason(player_id, reason);
+        if sent {
+            self.unsaved_players.insert(player_id);
+        }
+        sent
+    }
+
     fn save_for_player(&self, player: &Player) -> Option<CharacterSave> {
-        let key = Self::normalized_name(&player.profile.name);
-        let account_id = (*self.character_names.get(&key)?)?;
-        Some(CharacterSave {
-            account_id,
-            name: player.profile.name.clone(),
-            xp: player.xp,
-            level: player.level,
-            balance: player.profile.balance,
-            character_hash: player.character_hash,
-            model: player.model,
-            position: player.position,
-            health: player.health,
-            armor: player.armor,
-        })
+        if self.unsaved_players.contains(&player.profile.id) {
+            return None;
+        }
+        let account_id = self.account_of(player)?;
+        Some(Self::character_save(player, account_id, now_ms()))
     }
 
     fn enqueue_save(&self, row: &CharacterRow) {
@@ -2366,6 +2946,7 @@ impl Core {
             position: row.position,
             health: row.health,
             armor: row.armor,
+            saved_ms: row.last_seen_ms,
         });
     }
 
@@ -2379,7 +2960,7 @@ impl Core {
             row.position = save.position;
             row.health = save.health;
             row.armor = save.armor;
-            row.last_seen_ms = now_ms();
+            row.last_seen_ms = save.saved_ms;
         }
         if let Some(store) = &self.character_store {
             store.save(save);
@@ -3627,6 +4208,91 @@ mod tests {
     }
 
     #[test]
+    fn a_claimer_removes_its_own_vehicle_for_everyone() {
+        let mut core = Core::new("test", 0);
+        let (owner, _) = core.join("Owner").unwrap();
+        let (friend, _) = core.join("Friend").unwrap();
+        assert!(core.apply_player_input_at(owner, test_input(1, 0.0, 0.0, 0.0), 1_000));
+        assert!(core.apply_player_input_at(friend, test_input(1, 1.0, 0.0, 0.0), 1_000));
+        let first = claim(&mut core, owner, 1, 0.0, 0.0, 0, 1_000);
+        let server_car = core.spawn_vehicle(77, Vec3::new(3.0, 0.0, 0.0)).unwrap().id;
+        core.take_events();
+        // Not somebody else's, not the server's, not one that is not there.
+        assert!(core.discard_vehicle_at(friend, first, 1_100).is_err());
+        assert!(core.discard_vehicle_at(owner, server_car, 1_100).is_err());
+        assert!(core.discard_vehicle_at(owner, 9_999, 1_100).is_err());
+        // Not from under a passenger.
+        assert!(core.enter_vehicle_at(friend, first, 1, 1_200).is_ok());
+        assert!(core.discard_vehicle_at(owner, first, 1_300).is_err());
+        assert!(core.exit_vehicle_at(friend, 1_400).is_some());
+        assert_eq!(core.vehicle_count(), 2);
+        core.take_events();
+        // With only the claimer in it: out of the seat, then gone for everyone.
+        assert!(core.discard_vehicle_at(owner, first, 1_500).is_ok());
+        assert_eq!(core.vehicle_count(), 1);
+        let events = core.take_events();
+        assert!(matches!(
+            events.as_slice(),
+            [
+                WorldEvent::VehicleExited { player_id, vehicle_id },
+                WorldEvent::VehicleRemoved { vehicle_id: removed }
+            ] if *player_id == owner && *vehicle_id == first && *removed == first
+        ), "{events:?}");
+        let snap = core.snapshot_for(friend).unwrap();
+        assert!(snap.vehicles.iter().all(|v| v.id != first));
+        assert!(snap.players.iter().all(|p| p.vehicle_id != first));
+        // The next one is an ordinary claim.
+        let second = claim(&mut core, owner, 2, 0.5, 0.0, 0, 1_600);
+        assert_ne!(second, first);
+        assert!(core.discard_vehicle_at(owner, first, 1_700).is_err());
+    }
+
+    #[test]
+    fn damage_comes_from_the_driver_or_the_last_one_and_a_wreck_goes_after_a_minute() {
+        let mut core = Core::new("test", 0);
+        let (driver, _) = core.join("Driver").unwrap();
+        let (friend, _) = core.join("Friend").unwrap();
+        assert!(core.apply_player_input_at(driver, test_input(1, 0.0, 0.0, 0.0), 1_000));
+        assert!(core.apply_player_input_at(friend, test_input(1, 1.0, 0.0, 0.0), 1_000));
+        let car = claim(&mut core, driver, 1, 0.0, 0.0, 0, 1_000);
+        assert!(core.enter_vehicle_at(friend, car, 1, 1_100).is_ok());
+        let burst = VEHICLE_DAMAGE_KNOWN | 0b10_0001;
+        // At the wheel: yes. The passenger: no, not even with the wheel free.
+        assert!(core.set_vehicle_damage_at(driver, car, burst, 900.0, 1_200).is_ok());
+        assert!(core.set_vehicle_damage_at(friend, car, 0, 1_000.0, 1_200).is_err());
+        let seen = core.snapshot_for(friend).unwrap().vehicles.into_iter().find(|v| v.id == car).unwrap();
+        assert_eq!((seen.flags, seen.health), (burst, 900.0));
+        assert!(core.exit_vehicle_at(driver, 1_300).is_some());
+        assert!(core.set_vehicle_damage_at(friend, car, 0, 1_000.0, 1_400).is_err());
+        // Its last driver stands beside it and sees it burn out.
+        let wreck = burst | VEHICLE_WRECKED;
+        assert!(core.set_vehicle_damage_at(driver, car, wreck, f32::NAN, 1_500).is_err());
+        assert!(core.set_vehicle_damage_at(driver, car, wreck, 0.0, 1_500).is_ok());
+        assert!(core.set_vehicle_damage_at(driver, 9_999, wreck, 0.0, 1_500).is_err());
+        let seen = core.snapshot_for(friend).unwrap().vehicles.into_iter().find(|v| v.id == car).unwrap();
+        assert_eq!((seen.flags, seen.health), (wreck, 0.0));
+        // Not from under the passenger; a minute after he is out it goes.
+        core.sweep_vehicles(200_000);
+        assert_eq!(core.vehicle_count(), 1);
+        assert!(core.exit_vehicle_at(friend, 200_000).is_some());
+        core.sweep_vehicles(259_000);
+        assert_eq!(core.vehicle_count(), 1);
+        core.sweep_vehicles(260_000);
+        assert_eq!(core.vehicle_count(), 0);
+        assert!(core.take_events().iter().any(|e| matches!(e, WorldEvent::VehicleRemoved { vehicle_id } if *vehicle_id == car)));
+        // The next driver is the one who answers for a car.
+        let second = claim(&mut core, driver, 2, 0.5, 0.0, 0, 300_000);
+        assert!(core.exit_vehicle_at(driver, 300_100).is_some());
+        assert!(core.enter_vehicle_at(friend, second, 0, 300_200).is_ok());
+        assert!(core.set_vehicle_damage_at(driver, second, wreck, 0.0, 300_300).is_err());
+        assert!(core.set_vehicle_damage_at(friend, second, burst, 800.0, 300_300).is_ok());
+        assert!(!core.vehicles[&second].is_wrecked());
+        // Burnt out is a wreck too, without the explosion.
+        assert!(core.set_vehicle_damage_at(friend, second, burst, 0.0, 300_400).is_ok());
+        assert!(core.vehicles[&second].is_wrecked());
+    }
+
+    #[test]
     fn empty_vehicles_of_a_departed_claimer_are_despawned_and_announced() {
         let mut core = Core::new("test", 0);
         core.set_vehicle_orphan_ms(2_000);
@@ -3807,6 +4473,78 @@ mod tests {
     }
 
     #[test]
+    fn characters_of_other_servers_are_taken_over_only_for_players_not_here() {
+        let mut core = Core::new("test", 7);
+        core.enable_test_accounts();
+        let alice = test_identity(1);
+        let row = |account_id: u64, name: &str, balance, last_seen_ms| CharacterRow {
+            id: account_id,
+            account_id: Some(account_id),
+            name: name.to_string(),
+            xp: 0,
+            level: 1,
+            balance,
+            character_hash: 0,
+            model: 0,
+            position: Vec3::new(0.0, 0.0, 0.0),
+            health: 100.0,
+            armor: 0.0,
+            last_seen_ms,
+        };
+        let later = now_ms() + 60_000;
+        // Made on another server after this one started.
+        assert_eq!(
+            core.merge_characters(HashSet::new(), vec![row(1, "Alice One", 100, 50)]),
+            1
+        );
+        let (id, profile) = core.join_account("Whatever", Some(&alice)).unwrap();
+        assert_eq!((profile.name.as_str(), profile.balance), ("Alice One", 100));
+        assert_eq!(core.accounts_here(), HashMap::from([(1, id)]));
+        // She is here. Values older than the ones she came with do not count,
+        // newer ones do: she was on the other server for a moment.
+        assert_eq!(
+            core.merge_characters(HashSet::new(), vec![row(1, "Alice One", 5, 49)]),
+            0
+        );
+        assert_eq!(core.players[&id].profile.balance, 100);
+        assert_eq!(
+            core.merge_characters(HashSet::new(), vec![row(1, "Alice One", 80, 51)]),
+            1
+        );
+        assert_eq!(core.players[&id].profile.balance, 80);
+        core.leave(id);
+        assert!(core.accounts_here().is_empty());
+        // Older values than the ones of that leave do not count either.
+        assert_eq!(
+            core.merge_characters(HashSet::new(), vec![row(1, "Alice One", 5, 60)]),
+            0
+        );
+        // She plays on the other server now, and spends there.
+        core.merge_characters(HashSet::from([1]), Vec::new());
+        let refused = core.join_account("x", Some(&alice)).unwrap_err();
+        assert_eq!(refused, JoinError::OnAnotherServer);
+        assert!(refused.to_string().len() < 58, "fits on the kick card");
+        assert_eq!(
+            core.merge_characters(HashSet::new(), vec![row(1, "Alice One", 40, later)]),
+            1
+        );
+        let (_, profile) = core.join_account("x", Some(&alice)).unwrap();
+        assert_eq!(profile.balance, 40);
+        // On both servers at once: she goes here, and nothing of it is saved.
+        let id = *core.accounts_here().get(&1).unwrap();
+        core.economy_grant(id, 1_000);
+        assert!(core.send_away_unsaved(id, "this account plays on another server"));
+        core.leave(id);
+        assert_eq!(core.characters[&1].balance, 40);
+        // A name taken on the other server is taken here.
+        core.merge_characters(HashSet::new(), vec![row(3, "Carol", 1, 5)]);
+        assert!(matches!(
+            core.join_account("Carol", Some(&test_identity(2))),
+            Err(JoinError::NameTaken)
+        ));
+    }
+
+    #[test]
     fn legacy_character_row_reserves_its_name() {
         let mut core = Core::new("test", 0);
         core.set_test_characters(vec![CharacterRow {
@@ -3832,5 +4570,168 @@ mod tests {
         assert_eq!(legacy_message, "old character holds this name; ask an admin to link it");
         assert!(legacy_message.len() <= 58);
         assert!(core.join_account("Free Name", Some(&alice)).is_ok());
+    }
+
+    #[test]
+    fn zone_ids_and_full_transfer_keep_state_and_occupants() {
+        let mut zone_one = Core::new("zone1", 0);
+        zone_one.set_zone_id(ZoneId(1));
+        assert_eq!(zone_one.zone_id(), ZoneId(1));
+        let (alice_id, _) = zone_one.join_account("Alice", None).unwrap();
+        assert_eq!(alice_id, (1u64 << 32) | 1);
+        let (bob_id, _) = zone_one.join_account("Bob", None).unwrap();
+        assert_eq!(bob_id, (1u64 << 32) | 2);
+        let mut zone_two = Core::new("zone2", 0);
+        zone_two.set_zone_id(ZoneId(2));
+        let (carol_id, _) = zone_two.join_account("Carol", None).unwrap();
+        assert_eq!(carol_id, (2u64 << 32) | 1);
+        assert_ne!(alice_id, carol_id);
+
+        let input = |seq, x| PlayerInput {
+            seq,
+            position: Vec3::new(x, 0.0, 0.0),
+            velocity: Vec3::new(0.0, 0.0, 0.0),
+            yaw: 0.0,
+            pitch: 0.0,
+            health: 100.0,
+            armor: 0.0,
+            weapon: 0,
+            flags: 1,
+            vehicle_id: 0,
+            seat: 0,
+            character_hash: 0,
+            model: 0,
+        };
+        assert!(zone_one.apply_player_input_at(alice_id, input(1, 10.0), 1_000));
+        assert!(zone_one.apply_player_input_at(bob_id, input(1, 10.0), 1_000));
+        let vehicle = zone_one
+            .spawn_vehicle(42, Vec3::new(10.0, 0.0, 0.0))
+            .unwrap();
+        assert_eq!(vehicle.id, (1u64 << 32) | 1);
+        zone_one
+            .enter_vehicle_at(alice_id, vehicle.id, 0, 1_100)
+            .unwrap();
+        zone_one
+            .enter_vehicle_at(bob_id, vehicle.id, 1, 1_100)
+            .unwrap();
+
+        let transfer = zone_one.export_zone_transfer(alice_id).unwrap();
+        assert_eq!(transfer.players.len(), 2);
+        assert_eq!(transfer.vehicles.len(), 1);
+        assert_eq!(zone_one.zone_anchors().len(), 2);
+        assert_eq!(
+            zone_one.zone_anchor(alice_id),
+            Some(Vec3::new(10.0, 0.0, 0.0))
+        );
+        assert_eq!(zone_one.remove_zone_transfer(&transfer), 2);
+        assert!(zone_one.zone_anchors().is_empty());
+        assert!(zone_one.vehicle_snapshots().is_empty());
+
+        let imported = zone_two.import_zone_transfer(transfer.clone()).unwrap();
+        assert_eq!(imported, vec![alice_id, bob_id]);
+        assert_eq!(
+            zone_two.zone_anchor(alice_id),
+            Some(Vec3::new(10.0, 0.0, 0.0))
+        );
+        assert_eq!(zone_two.zone_anchors().len(), 3);
+        assert_eq!(zone_two.vehicle_snapshots().len(), 1);
+        // A lost reply makes the source retry the same transfer. The target
+        // treats the all-present replay as committed and does not duplicate
+        // players or vehicles.
+        assert_eq!(
+            zone_two.import_zone_transfer(transfer.clone()).unwrap(),
+            vec![alice_id, bob_id]
+        );
+        assert_eq!(zone_two.zone_anchors().len(), 3);
+        assert_eq!(zone_two.vehicle_snapshots().len(), 1);
+        let mut replay = transfer.clone();
+        replay.players[0].health = 55.0;
+        zone_two.import_zone_transfer(replay).unwrap();
+        assert_eq!(zone_two.players[&alice_id].health, 55.0);
+        // A transfer with only some ids already present is a real conflict.
+        let mut partial = transfer.clone();
+        partial.players[0].profile.id = (1u64 << 32) | 99;
+        assert!(zone_two.import_zone_transfer(partial).is_err());
+        let mut names = HashMap::new();
+        let raw = zone_two.raw_state(&mut names);
+        assert_eq!(raw.players.len(), 3);
+        assert!(raw
+            .players
+            .iter()
+            .any(|player| player.id == alice_id && *player.name == *"Alice"));
+        assert_eq!(raw.vehicles.len(), 1);
+    }
+
+    #[test]
+    fn account_character_follows_live_handoff_and_saves_on_target_leave() {
+        let mut zone_one = Core::new("zone1", 0);
+        zone_one.set_zone_id(ZoneId(1));
+        zone_one.enable_test_accounts();
+        let account = test_identity(21);
+        let (player_id, profile) = zone_one.join_account("Alice", Some(&account)).unwrap();
+        assert_eq!(profile.balance, 0);
+        assert_eq!(zone_one.players[&player_id].account_id, Some(21));
+        assert!(zone_one.economy_grant(player_id, 250));
+        let transfer = zone_one.export_zone_transfer(player_id).unwrap();
+        assert_eq!(zone_one.remove_zone_transfer(&transfer), 1);
+        assert_eq!(zone_one.progress["alice"].balance, 250);
+
+        // The target zone never saw this character row from a database load.
+        let mut zone_two = Core::new("zone2", 0);
+        zone_two.set_zone_id(ZoneId(2));
+        zone_two.enable_test_accounts();
+        assert_eq!(
+            zone_two.import_zone_transfer(transfer).unwrap(),
+            vec![player_id]
+        );
+        assert!(zone_two.is_handoff_imported(player_id));
+        assert_eq!(zone_two.accounts_here(), HashMap::from([(21, player_id)]));
+        assert_eq!(zone_two.character_names.get("alice"), Some(&Some(21)));
+        assert_eq!(zone_two.players[&player_id].account_id, Some(21));
+        assert_eq!(zone_two.characters[&21].balance, 250);
+
+        assert!(zone_two.economy_grant(player_id, 75));
+        zone_two.leave(player_id);
+        assert!(!zone_two.is_handoff_imported(player_id));
+        assert!(zone_two.accounts_here().is_empty());
+        assert_eq!(zone_two.characters[&21].balance, 325);
+        assert_eq!(zone_two.progress["alice"].balance, 325);
+    }
+
+    #[test]
+    fn shared_zone_progression_saves_keep_other_zones_records() {
+        let path = std::env::temp_dir().join(format!(
+            "pnet-zone-progression-{}-{}.json",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_file(&path);
+
+        let mut zone_one = Core::new("zone1", 0);
+        zone_one.set_zone_id(ZoneId(1));
+        zone_one.load_progression(&path).unwrap();
+        let (alice, _) = zone_one.join("Alice").unwrap();
+        assert!(zone_one.economy_grant(alice, 100));
+        let (carol, _) = zone_one.join("Carol").unwrap();
+        assert!(zone_one.economy_grant(carol, 50));
+        zone_one.save_progression().unwrap();
+
+        let mut zone_two = Core::new("zone2", 0);
+        zone_two.set_zone_id(ZoneId(2));
+        zone_two.load_progression(&path).unwrap();
+        let (bob, _) = zone_two.join("Bob").unwrap();
+        assert!(zone_two.economy_grant(bob, 200));
+        zone_two.save_progression().unwrap();
+
+        // Zone one still has the file as it was before Bob joined; saving it
+        // again must merge Bob in rather than erase him.
+        zone_one.save_progression().unwrap();
+
+        let mut restarted = Core::new("restarted", 0);
+        restarted.load_progression(&path).unwrap();
+        assert_eq!(restarted.progress["alice"].balance, 100);
+        assert_eq!(restarted.progress["bob"].balance, 200);
+        assert_eq!(restarted.progress["carol"].balance, 50);
+        let _ = std::fs::remove_file(&path);
     }
 }

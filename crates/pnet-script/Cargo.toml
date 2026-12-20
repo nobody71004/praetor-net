@@ -2,8 +2,7 @@
 name = "pnet-script"
 version = "0.10.0"
 edition.workspace = true
-# Also used under these terms outside this repository.
-license = "MIT OR Apache-2.0"
+license.workspace = true
 publish.workspace = true
 description = "Lua 5.4 and JavaScript resource scripting for the reference game server"
 

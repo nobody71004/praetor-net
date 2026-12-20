@@ -1,2 +1,2 @@
 Praetor Rust source vendored from https://github.com/nobody71004/praetor-protocol at commit 96e76eb5e1cacde90e3e4d1b714d1bcda4c900d7.
-License: GPL-3.0-or-later. This is a local transport prototype, not a production dependency.
+License: AGPL-3.0-or-later here (GPL-3.0-or-later upstream at that commit). This is a local transport prototype, not a production dependency.

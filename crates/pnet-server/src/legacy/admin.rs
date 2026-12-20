@@ -5,9 +5,9 @@
 
 use crate::auth;
 use crate::companion::{self, VoiceError, VoiceRoom};
-use crate::database::Database;
+use crate::database::{CharacterRow, Database};
 use crate::protocol::Vec3;
-use crate::state::Core;
+use crate::state::{Core, PlayerAdminView};
 use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -68,6 +68,93 @@ pub fn start(
             );
         }
     }))
+}
+
+/// Gateway-side admin actions. The cluster implementation routes each call to
+/// the zone that owns the player or holds the character store.
+pub trait RemoteAdmin: Send + Sync {
+    fn players(&self) -> Result<Vec<PlayerAdminView>, String>;
+    fn characters(&self) -> Result<Vec<CharacterRow>, String>;
+    fn kick(&self, player_id: u64) -> Result<bool, String>;
+    fn ban(&self, player_id: u64) -> Result<bool, String>;
+}
+
+/// Loopback admin listener for the cluster gateway. It serves the player,
+/// kick, ban and character routes and forwards each through `remote`.
+pub fn start_remote(
+    remote: Arc<dyn RemoteAdmin>,
+    config: AdminConfig,
+) -> std::io::Result<thread::JoinHandle<()>> {
+    let server = Server::http(format!("{}:{}", config.bind, config.port))
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::AddrInUse, e.to_string()))?;
+    tracing::info!(
+        "gateway admin API listening on http://{}:{} (loopback/bearer-token)",
+        config.bind,
+        config.port
+    );
+    Ok(thread::spawn(move || {
+        for request in server.incoming_requests() {
+            handle_remote(request, remote.as_ref(), &config);
+        }
+    }))
+}
+
+fn handle_remote(mut request: Request, remote: &dyn RemoteAdmin, config: &AdminConfig) {
+    let method = request.method().clone();
+    let path = request.url().split('?').next().unwrap_or("").to_string();
+    if !request_authorized(&request, &config.token) {
+        respond(request, 401, json!({"ok": false, "error": "unauthorized"}));
+        return;
+    }
+    let value = match read_admin_json(&mut request, method == Method::Post) {
+        Ok(value) => value,
+        Err((status, error)) => {
+            respond(request, status, json!({"ok": false, "error": error}));
+            return;
+        }
+    };
+
+    if method == Method::Get && path == "/v1/players" {
+        match remote.players() {
+            Ok(players) => respond(request, 200, json!({"ok": true, "players": players})),
+            Err(error) => respond(request, 503, json!({"ok": false, "error": error})),
+        }
+        return;
+    }
+    if method == Method::Get && path == "/v1/characters" {
+        match remote.characters() {
+            Ok(characters) => respond(
+                request,
+                200,
+                json!({"ok": true, "characters": characters}),
+            ),
+            Err(error) => respond(request, 503, json!({"ok": false, "error": error})),
+        }
+        return;
+    }
+    if method == Method::Post {
+        if let Some(id) = player_action_id(&path, "/kick") {
+            let reason = reason_from(&value);
+            let result = remote.kick(id);
+            audit(config, "kick", id.to_string(), &reason);
+            match result {
+                Ok(ok) => respond(request, if ok { 200 } else { 404 }, json!({"ok": ok})),
+                Err(error) => respond(request, 503, json!({"ok": false, "error": error})),
+            }
+            return;
+        }
+        if let Some(id) = player_action_id(&path, "/ban") {
+            let reason = reason_from(&value);
+            let result = remote.ban(id);
+            audit(config, "ban", id.to_string(), &reason);
+            match result {
+                Ok(ok) => respond(request, if ok { 200 } else { 404 }, json!({"ok": ok})),
+                Err(error) => respond(request, 503, json!({"ok": false, "error": error})),
+            }
+            return;
+        }
+    }
+    respond(request, 404, json!({"ok": false, "error": "not found"}));
 }
 
 fn handle(
@@ -234,31 +321,15 @@ fn handle(
         return;
     }
 
-    let authorized = request.headers().iter().any(|h| {
-        h.field.equiv("Authorization")
-            && h.value.as_str().strip_prefix("Bearer ").is_some_and(|got| secret_eq(got, &config.token))
-    });
-    if !authorized {
+    if !request_authorized(&request, &config.token) {
         respond(request, 401, json!({"ok": false, "error": "unauthorized"}));
         return;
     }
-
-    let mut body = String::new();
-    if method == Method::Post {
-        if request.as_reader().read_to_string(&mut body).is_err() {
-            respond(request, 400, json!({"ok": false, "error": "invalid body"}));
+    let value = match read_admin_json(&mut request, method == Method::Post) {
+        Ok(value) => value,
+        Err((status, error)) => {
+            respond(request, status, json!({"ok": false, "error": error}));
             return;
-        }
-    }
-    let value: Value = if body.trim().is_empty() {
-        json!({})
-    } else {
-        match serde_json::from_str(&body) {
-            Ok(value) => value,
-            Err(_) => {
-                respond(request, 400, json!({"ok": false, "error": "invalid json"}));
-                return;
-            }
         }
     };
 
@@ -343,22 +414,14 @@ fn handle(
     }
 
     if method == Method::Post {
-        if let Some(id) = path
-            .strip_prefix("/v1/players/")
-            .and_then(|rest| rest.strip_suffix("/kick"))
-            .and_then(|id| id.parse::<u64>().ok())
-        {
+        if let Some(id) = player_action_id(&path, "/kick") {
             let reason = reason_from(&value);
             let ok = core.lock().admin_kick(id);
             audit(config, "kick", id.to_string(), &reason);
             respond(request, if ok { 200 } else { 404 }, json!({"ok": ok}));
             return;
         }
-        if let Some(id) = path
-            .strip_prefix("/v1/players/")
-            .and_then(|rest| rest.strip_suffix("/ban"))
-            .and_then(|id| id.parse::<u64>().ok())
-        {
+        if let Some(id) = player_action_id(&path, "/ban") {
             let reason = reason_from(&value);
             let ok = core.lock().admin_ban(id);
             audit(config, "ban", id.to_string(), &reason);
@@ -893,6 +956,34 @@ fn query_param(url: &str, key: &str) -> Option<String> {
         let (name, value) = pair.split_once('=')?;
         (name == key).then(|| value.to_string())
     })
+}
+
+fn request_authorized(request: &Request, token: &str) -> bool {
+    request.headers().iter().any(|header| {
+        header.field.equiv("Authorization")
+            && header
+                .value
+                .as_str()
+                .strip_prefix("Bearer ")
+                .is_some_and(|got| secret_eq(got, token))
+    })
+}
+
+fn read_admin_json(request: &mut Request, read_body: bool) -> Result<Value, (u16, &'static str)> {
+    let mut body = String::new();
+    if read_body && request.as_reader().read_to_string(&mut body).is_err() {
+        return Err((400, "invalid body"));
+    }
+    if body.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    serde_json::from_str(&body).map_err(|_| (400, "invalid json"))
+}
+
+fn player_action_id(path: &str, action: &str) -> Option<u64> {
+    path.strip_prefix("/v1/players/")
+        .and_then(|rest| rest.strip_suffix(action))
+        .and_then(|id| id.parse::<u64>().ok())
 }
 
 fn bearer_token(request: &Request) -> Option<String> {

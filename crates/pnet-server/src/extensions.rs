@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use pnet_script::{CommandInfo, Host, Level, Runtime, ScriptFile, Side, Value};
 use serde::{Deserialize, Serialize};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::protocol::{
     fnv1a64, Appearance, ClientEvent, ClientMessage, DamageReport, ServerMessage, Vec3, WorldEvent,
@@ -40,7 +40,34 @@ pub trait World {
     fn players(&self) -> Vec<WorldPlayer>;
     fn player(&self, id: u64) -> Option<WorldPlayer>;
     fn kick(&mut self, player: u64, reason: &str);
+    /// The player's own game deleted a vehicle it had claimed.
+    fn discard_vehicle(&mut self, _player: u64, _vehicle: u64) -> Result<(), &'static str> {
+        Err("vehicles are not handled here")
+    }
+    /// The player's own game reports damage to a vehicle it runs.
+    fn vehicle_damage(&mut self, _player: u64, _vehicle: u64, _flags: u32, _health: f32) -> Result<(), &'static str> {
+        Err("vehicles are not handled here")
+    }
+    /// The player fights, aims at or ran into these shared NPCs: they move to
+    /// its game. Returns how many moved.
+    fn npc_engage(&mut self, _player: u64, _ids: &[u32]) -> Result<usize, &'static str> {
+        Err("NPCs are not handled here")
+    }
 }
+
+/// Sent by the game client (0.10.2) when the freeroam menu took away a vehicle
+/// it had spawned: `[vehicle id]`. The server answers it itself; scripts never
+/// see it. Older servers ignore it and drop the empty vehicle after ten minutes.
+pub const VEHICLE_REMOVE_EVENT: &str = "leonida:vehicle:remove";
+/// Sent by the game client (0.10.2) when a vehicle it drove last is damaged
+/// with nobody at the wheel: `[vehicle id, damage bits, health]`. While it
+/// drives, the same goes with its position. The server answers it itself.
+pub const VEHICLE_DAMAGE_EVENT: &str = "leonida:vehicle:damage";
+/// Sent by the game client (0.10.3) when its player fights, aims at or runs
+/// into NPCs another player's game runs: `[npc id, ...]` (at most 16). The
+/// server moves them to that player's game, so the hits land and the NPC
+/// reacts. Older servers pass it to the scripts, which ignore it.
+pub const NPC_ENGAGE_EVENT: &str = "leonida:npc:engage";
 
 /// A message the server should send.
 #[derive(Clone, Debug)]
@@ -816,6 +843,7 @@ pub struct ExtStats {
     pub script_events_in: u64,
     pub script_events_rejected: u64,
     pub commands_run: u64,
+    pub npc_engage_refused: u64,
 }
 
 impl Extensions {
@@ -1010,6 +1038,18 @@ impl Extensions {
                 self.damage(world, player, report, &mut out);
                 true
             }
+            ClientMessage::ScriptEvent { name, payload } if name == VEHICLE_REMOVE_EVENT => {
+                self.discard_vehicle(world, player, payload);
+                true
+            }
+            ClientMessage::ScriptEvent { name, payload } if name == VEHICLE_DAMAGE_EVENT => {
+                self.vehicle_damage(world, player, payload);
+                true
+            }
+            ClientMessage::ScriptEvent { name, payload } if name == NPC_ENGAGE_EVENT => {
+                self.npc_engage(world, player, payload);
+                true
+            }
             ClientMessage::ScriptEvent { name, payload } => {
                 self.script_event(player, name, payload);
                 true
@@ -1166,6 +1206,68 @@ impl Extensions {
                         reason,
                     },
                 ));
+            }
+        }
+    }
+
+    /// Takes a vehicle off the server for everyone; the world decides whether
+    /// the player may (its own claim, nobody else inside).
+    fn discard_vehicle(&mut self, world: &mut dyn World, player: u64, payload: &str) {
+        let allowed = payload.len() <= 64
+            && Limits::allow(&mut self.limits.script, player, SCRIPT_EVENT_BUCKET, SCRIPT_EVENT_REFILL_PER_SEC);
+        let id = if allowed {
+            serde_json::from_str::<(u64,)>(payload).ok().map(|(id,)| id)
+        } else {
+            None
+        };
+        let outcome = match id {
+            Some(id) => world.discard_vehicle(player, id),
+            None => Err("not a vehicle id, or too many requests"),
+        };
+        match outcome {
+            Ok(()) => info!(target: "ext", "player {player} took vehicle {payload} away"),
+            Err(reason) => {
+                self.stats.script_events_rejected += 1;
+                info!(target: "ext", "player {player} may not take vehicle {payload:?} away: {reason}");
+            }
+        }
+    }
+
+    /// The world decides whether this player answers for the vehicle.
+    fn vehicle_damage(&mut self, world: &mut dyn World, player: u64, payload: &str) {
+        let allowed = payload.len() <= 96
+            && Limits::allow(&mut self.limits.script, player, SCRIPT_EVENT_BUCKET, SCRIPT_EVENT_REFILL_PER_SEC);
+        let outcome = match serde_json::from_str::<(u64, u32, f32)>(payload) {
+            Ok((id, flags, health)) if allowed => world.vehicle_damage(player, id, flags, health),
+            _ => Err("not a damage report, or too many requests"),
+        };
+        match outcome {
+            Ok(()) => debug!(target: "ext", "player {player} reported vehicle damage {payload}"),
+            Err(reason) => {
+                self.stats.script_events_rejected += 1;
+                info!(target: "ext", "player {player}: vehicle damage {payload:?} refused: {reason}");
+            }
+        }
+    }
+
+    /// The world decides which of these NPCs may move to this player's game.
+    /// Not counted against the scripts' event budget: a fight sends a few a
+    /// second, and the registry has its own limit.
+    fn npc_engage(&mut self, world: &mut dyn World, player: u64, payload: &str) {
+        let ids = if payload.len() <= 256 {
+            serde_json::from_str::<Vec<u32>>(payload).ok().filter(|ids| !ids.is_empty() && ids.len() <= 16)
+        } else {
+            None
+        };
+        let outcome = match ids {
+            Some(ids) => world.npc_engage(player, &ids),
+            None => Err("not a list of NPC ids"),
+        };
+        match outcome {
+            Ok(moved) => debug!(target: "ext", "player {player} engaged NPCs {payload}: {moved} moved"),
+            Err(reason) => {
+                self.stats.npc_engage_refused += 1;
+                debug!(target: "ext", "player {player}: NPC engage {payload:?} refused: {reason}");
             }
         }
     }

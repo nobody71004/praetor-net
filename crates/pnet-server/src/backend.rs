@@ -12,13 +12,13 @@ use pnet_core::game_backend::{AppFrame, GameBackend, JoinTicket};
 use pnet_core::proto10::StateFrame;
 use tracing::{info, warn};
 
-use crate::auth::{Identity, SessionCache};
+use crate::auth::{AuthError, Identity, SessionCache};
 use crate::extensions::{ExtConfig, Extensions, Out, World, WorldPlayer};
 use crate::mods::ModManifest;
 use crate::protocol::{
     ClientEvent, ClientMessage, ServerMessage, WorldEvent, DEFAULT_VOICE_RANGE_METRES,
 };
-use crate::state::{now_ms, Core};
+use crate::state::{now_ms, Core, JoinError};
 
 const MAX_WELCOME_BODY: usize = 880;
 
@@ -29,6 +29,8 @@ pub struct PraetorBackend {
     mod_welcome: Vec<String>,
     voice_range: f32,
     last_save_ms: Mutex<u64>,
+    /// The `leonida:population` event last sent: (when, a signature of who is on).
+    population: Mutex<(u64, u64)>,
     /// Player names shared between state frames. Locked before the core.
     names: Mutex<HashMap<u64, Arc<str>>>,
     /// Protocol 9: appearance, player damage, Lua/JavaScript resources. Locked
@@ -64,6 +66,18 @@ impl World for CoreWorld<'_> {
             health: p.health,
             flags: p.flags,
         })
+    }
+
+    fn discard_vehicle(&mut self, player: u64, vehicle: u64) -> Result<(), &'static str> {
+        self.0.discard_vehicle_at(player, vehicle, now_ms())
+    }
+
+    fn vehicle_damage(&mut self, player: u64, vehicle: u64, flags: u32, health: f32) -> Result<(), &'static str> {
+        self.0.set_vehicle_damage_at(player, vehicle, flags, health, now_ms())
+    }
+
+    fn npc_engage(&mut self, player: u64, ids: &[u32]) -> Result<usize, &'static str> {
+        self.0.npc_engage_at(player, ids, now_ms())
     }
 
     fn kick(&mut self, player: u64, reason: &str) {
@@ -120,6 +134,7 @@ impl PraetorBackend {
                 DEFAULT_VOICE_RANGE_METRES
             },
             last_save_ms: Mutex::new(now_ms()),
+            population: Mutex::new((0, 0)),
             names: Mutex::new(HashMap::new()),
             ext: Mutex::new(Extensions::new(ExtConfig::default())),
         }
@@ -168,6 +183,18 @@ impl PraetorBackend {
 }
 
 impl GameBackend for PraetorBackend {
+    fn join_retry_ms(&self, reason: &str) -> u64 {
+        // This server hears within two seconds (shard_sync.rs) that a player
+        // left the other server, or that he signed in through it.
+        if reason == JoinError::OnAnotherServer.to_string() {
+            8_000
+        } else if reason == AuthError::InvalidToken.message() {
+            3_000
+        } else {
+            0
+        }
+    }
+
     fn join(&self, _slot: u32, name: &str, token: &str) -> Result<JoinTicket, String> {
         let account = self.account(token)?;
         let mut core = self.core.lock();
@@ -334,6 +361,9 @@ impl GameBackend for PraetorBackend {
             core.leave(player_id);
         }
         let now = now_ms();
+        if let Some(frame) = self.population_frame(&core, now) {
+            frames.push(frame);
+        }
         let mut last = self.last_save_ms.lock();
         if now.saturating_sub(*last) >= 30_000 {
             *last = now;
@@ -370,6 +400,84 @@ impl GameBackend for PraetorBackend {
 
 fn encode(message: ServerMessage) -> Option<Vec<u8>> {
     bincode::serialize(&message).ok()
+}
+
+/// `leonida:population` goes as one reliable message, which must fit one datagram (900 bytes of body): the names
+/// are listed only while the whole list fits this budget, the count always goes.
+pub const POPULATION_LIST_BYTES: usize = 700;
+/// At most one `leonida:population` a second, and one at least every 30 s.
+const POPULATION_MIN_MS: u64 = 1_000;
+const POPULATION_REFRESH_MS: u64 = 30_000;
+
+fn json_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// `{"players":N,"list":[[id,"name"],...]}`: everyone on the server, for the console and the chat panel (0.10.5).
+/// The list is left out when it does not fit POPULATION_LIST_BYTES; a game then counts on N alone.
+pub fn population_payload(roster: &[(u64, String)]) -> String {
+    let mut list = String::from(",\"list\":[");
+    for (i, (id, name)) in roster.iter().enumerate() {
+        if i > 0 {
+            list.push(',');
+        }
+        list.push_str(&format!("[{},{}]", id, json_string(name)));
+        if list.len() > POPULATION_LIST_BYTES {
+            break;
+        }
+    }
+    list.push(']');
+    let mut out = format!("{{\"players\":{}", roster.len());
+    if list.len() <= POPULATION_LIST_BYTES {
+        out.push_str(&list);
+    }
+    out.push('}');
+    out
+}
+
+impl PraetorBackend {
+    /// Snapshots carry only the players within each game's view radius, so the games could not tell how many people
+    /// were on the server (0.10.4 consoles said "1 player" with a friend across the map). Tell every game, as a
+    /// script event: when someone joins or leaves (at most once a second) and every 30 s. Games before 0.10.5 hand it
+    /// to their client scripts, which have no handler for it.
+    fn population_frame(&self, core: &Core, now: u64) -> Option<AppFrame> {
+        let mut last = self.population.lock();
+        if now.saturating_sub(last.0) < POPULATION_MIN_MS {
+            return None;
+        }
+        let roster = core.roster();
+        let mut signature: u64 = 0xcbf2_9ce4_8422_2325 ^ roster.len() as u64;
+        for (id, _) in &roster {
+            signature = (signature ^ id).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        if signature == last.1 && now.saturating_sub(last.0) < POPULATION_REFRESH_MS {
+            return None;
+        }
+        if roster.is_empty() {
+            *last = (now, signature);
+            return None;
+        }
+        if signature != last.1 {
+            info!(players = roster.len(), "population sent to every game");
+        }
+        *last = (now, signature);
+        encode(ServerMessage::ScriptEvent {
+            name: "leonida:population".into(),
+            payload: population_payload(&roster),
+        })
+        .map(|data| AppFrame::broadcast(data, true))
+    }
 }
 
 /// Keep Welcome to one Praetor reliable frame. Snapshots carry the full player
@@ -661,11 +769,12 @@ mod tests {
                 seq: 3,
                 vehicle_id,
                 position: Vec3::new(101.5, 50.5, 20.0),
+                // 73.7 degrees the way the adapter sends it: 1.287 radians taken for degrees.
                 rotation: Quat {
                     x: 0.0,
-                    y: 0.0,
-                    z: 0.6,
-                    w: 0.8,
+                    y: 8.7e-6,
+                    z: 0.011_230,
+                    w: 0.999_937,
                 },
                 velocity: Vec3::new(4.0, 0.0, 0.0),
                 health: 912.25,
@@ -768,7 +877,8 @@ mod tests {
                 );
                 assert_eq!(got.age_ms == u16::MAX, want.age_ms == u16::MAX);
                 assert!(near(got.position.x, want.position.x, 0.011));
-                assert!(near(got.rotation.z, want.rotation.z, 0.002));
+                // Half a degree of the real heading.
+                assert!(near(got.rotation.z, want.rotation.z, 8.0e-5));
             }
             let old_batch = backend.core.lock().npc_snapshot_for(*player, now_ms()).unwrap();
             let mut want = old_batch.npcs;
@@ -803,6 +913,41 @@ mod tests {
         backend.leave(1);
         assert!(backend.snapshot_frame().unwrap().players.is_empty());
         assert!(backend.names.lock().is_empty());
+    }
+
+    #[test]
+    fn every_game_learns_how_many_players_are_on_the_server() {
+        let backend = backend();
+        let alice = backend.join(0, "Alice", "").expect("join").player_id;
+        let bob = backend.join(1, "Bob \"B\"", "").expect("join").player_id;
+        // The first tick tells everyone: two players, both by name (a quote in a name stays valid JSON).
+        let frames = backend.tick();
+        for player in [alice, bob] {
+            let got = frames_for(&frames, player).into_iter().find_map(|m| match m {
+                ServerMessage::ScriptEvent { name, payload } if name == "leonida:population" => Some(payload),
+                _ => None,
+            });
+            assert_eq!(
+                got.as_deref(),
+                Some(format!("{{\"players\":2,\"list\":[[{alice},\"Alice\"],[{bob},\"Bob \\\"B\\\"\"]]}}").as_str()),
+                "player {player}"
+            );
+        }
+        // Nothing changed: no second one within the 30 s refresh.
+        std::thread::sleep(std::time::Duration::from_millis(1_100));
+        assert!(!frames_for(&backend.tick(), alice).iter().any(|m| matches!(m, ServerMessage::ScriptEvent { name, .. } if name == "leonida:population")));
+        // Bob leaves: Alice hears it at the next tick a second on.
+        backend.leave(bob);
+        let frames = backend.tick();
+        let got = frames_for(&frames, alice).into_iter().find_map(|m| match m {
+            ServerMessage::ScriptEvent { name, payload } if name == "leonida:population" => Some(payload),
+            _ => None,
+        });
+        assert_eq!(got, Some(format!("{{\"players\":1,\"list\":[[{alice},\"Alice\"]]}}")));
+        // A crowded server sends the count alone, in one datagram.
+        let many: Vec<(u64, String)> = (1..=300).map(|i| (i, format!("Player{i:04}"))).collect();
+        let payload = population_payload(&many);
+        assert_eq!(payload, "{\"players\":300}");
     }
 
     #[test]

@@ -107,6 +107,10 @@ fn process_cpu_seconds() -> Option<f64> {
 
 pub const DEFAULT_PORT: u16 = 39400;
 pub const SESSION_IDLE_MS: u64 = 20_000;
+/// How long a join may wait (`GameBackend::join_retry_ms`). A client gives up after
+/// `client::JOIN_TIMEOUT_MS` (12 s): the reason must reach it before that.
+const JOIN_WAIT_MS: u64 = 8_000;
+const JOIN_RETRY_MS: u64 = 500;
 pub const PENDING_TTL_MS: u64 = 10_000;
 const SOCKET_BUFFER: usize = 16 * 1024 * 1024;
 
@@ -672,6 +676,8 @@ pub struct Server {
     next_drop_log_ms: u64,
     /// Slot of every backend player, see `slot_of_player`.
     player_slots: HashMap<u64, u32>,
+    /// Slots with a `waiting_hello`.
+    waiting_joins: Vec<u32>,
 }
 
 impl Server {
@@ -885,6 +891,7 @@ impl Server {
             live_sessions: 0,
             next_drop_log_ms: 0,
             player_slots: HashMap::new(),
+            waiting_joins: Vec::new(),
         })
     }
 
@@ -981,6 +988,9 @@ impl Server {
                     self.sweep(now);
                 }
                 self.next_sweep_ms = now + 1000;
+            }
+            if !self.waiting_joins.is_empty() {
+                self.retry_waiting_joins(now);
             }
             if now >= self.next_house_ms {
                 self.housekeeping(now);
@@ -1813,7 +1823,9 @@ impl Server {
             let ticket = match backend.join(slot, &name, &token) {
                 Ok(ticket) => ticket,
                 Err(reason) => {
-                    self.reject_join(slot, &reason, now);
+                    if !self.hold_join(slot, body, &reason, &*backend, now) {
+                        self.reject_join(slot, &reason, now);
+                    }
                     return;
                 }
             };
@@ -1821,6 +1833,11 @@ impl Server {
             self.counters.join_calls += 1;
             self.counters.join_us_total += join_us;
             self.counters.join_us_max = self.counters.join_us_max.max(join_us);
+            if let Some(session) = self.slots[slot as usize].as_mut() {
+                if let Some((_, since, _)) = session.waiting_hello.take() {
+                    tracing::info!(name, waited_ms = now.saturating_sub(since), "join worked after a wait");
+                }
+            }
             if ticket.welcome.len() > crate::session::MAX_RELIABLE_BODY {
                 self.counters.send_errors += 1;
                 self.reject_join(slot, "welcome does not fit one reliable frame", now);
@@ -1864,6 +1881,53 @@ impl Server {
         // send_welcome marks the session joined only after it builds a Welcome
         // that fits one reliable frame.
         self.send_welcome(slot, now);
+    }
+
+    /// Keep a Hello to try it again soon. False when it waited long enough.
+    fn hold_join(
+        &mut self,
+        slot: u32,
+        body: &[u8],
+        reason: &str,
+        backend: &dyn GameBackend,
+        now: u64,
+    ) -> bool {
+        let Some(session) = self.slots[slot as usize].as_mut() else {
+            return false;
+        };
+        let since = session.waiting_hello.take().map(|(_, since, _)| since);
+        let wait = backend.join_retry_ms(reason).min(JOIN_WAIT_MS);
+        if wait <= now.saturating_sub(since.unwrap_or(now)) {
+            return false;
+        }
+        if since.is_none() {
+            tracing::info!(slot, "join waits: {reason}");
+            self.waiting_joins.push(slot);
+        }
+        session.waiting_hello = Some((body.to_vec(), since.unwrap_or(now), now + JOIN_RETRY_MS));
+        true
+    }
+
+    fn retry_waiting_joins(&mut self, now: u64) {
+        for slot in std::mem::take(&mut self.waiting_joins) {
+            let due = match self.slots[slot as usize]
+                .as_ref()
+                .filter(|session| !session.leaving)
+                .and_then(|session| session.waiting_hello.as_ref())
+            {
+                Some((body, _, at)) => (now >= *at).then(|| body.clone()),
+                None => continue,
+            };
+            if let Some(body) = due {
+                self.on_hello(slot, &body, now);
+            }
+            let waits = self.slots[slot as usize]
+                .as_ref()
+                .is_some_and(|session| session.waiting_hello.is_some());
+            if waits && !self.waiting_joins.contains(&slot) {
+                self.waiting_joins.push(slot);
+            }
+        }
     }
 
     fn reject_join(&mut self, slot: u32, reason: &str, now: u64) {
@@ -2893,7 +2957,9 @@ impl Server {
     }
 
     fn allow_ip(&mut self, ip: IpAddr, now: u64) -> bool {
-        if self.cfg.handshakes_per_ip == 0 {
+        // The server's own host (a load test or a gateway on the same box) is
+        // not a flood: 8,000 bots on loopback took 250 s to join at 32/s.
+        if self.cfg.handshakes_per_ip == 0 || ip.is_loopback() {
             return true;
         }
         let entry = self.ip_rate.entry(ip).or_insert((now, 0));

@@ -71,6 +71,11 @@ pub struct JoinTicket {
 /// threads can call it; an implementation uses its own lock.
 pub trait GameBackend: Send + Sync {
     fn join(&self, slot: u32, name: &str, token: &str) -> Result<JoinTicket, String>;
+    /// For how many milliseconds a join refused for this reason is worth trying
+    /// again before the player hears of it. At most 8,000 count.
+    fn join_retry_ms(&self, _reason: &str) -> u64 {
+        0
+    }
     fn leave(&self, player_id: u64) -> Vec<AppFrame>;
     /// Handles a decoded protocol-8 client message (Player, Vehicle, Event,
     /// voice or NPC data).

@@ -31,7 +31,9 @@ pub const NPC_TIMEOUT_MS: u64 = 3_000;
 pub const NPC_DUPLICATE_PED: f32 = 2.0;
 pub const NPC_DUPLICATE_VEHICLE: f32 = 4.0;
 pub const NPC_MAX_SEAT: u8 = 15;
-pub const NPC_TAKEOVER_RANGE: f32 = 15.0;
+/// How far from the claim position an NPC vehicle a player takes over may be (0.10.6: 30 m, was 15; see the legacy
+/// server's npc.rs).
+pub const NPC_TAKEOVER_RANGE: f32 = 30.0;
 const MAINTAIN_INTERVAL_MS: u64 = 500;
 const MAX_PED_SPEED: f32 = 60.0;
 const MAX_VEHICLE_SPEED: f32 = 150.0;

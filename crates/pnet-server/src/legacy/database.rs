@@ -13,7 +13,8 @@ use crate::protocol::Vec3;
 use anyhow::{Context, Result};
 use mysql::prelude::*;
 use mysql::{params, Opts, Pool};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+#[cfg(test)]
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::info;
 
@@ -86,6 +87,19 @@ const MIGRATIONS: &[(i32, &str)] = &[
         6,
         "ALTER TABLE characters ADD COLUMN account_id BIGINT UNSIGNED NULL, ADD UNIQUE KEY characters_account (account_id)",
     ),
+    // Which account plays on which server right now, renewed every two seconds
+    // (shard_sync.rs). It keeps one account from playing on two servers at once.
+    (
+        7,
+        r#"CREATE TABLE IF NOT EXISTS online_accounts (
+            shard VARCHAR(96) NOT NULL,
+            account_id BIGINT UNSIGNED NOT NULL,
+            since_ms BIGINT UNSIGNED NOT NULL,
+            seen_ms BIGINT UNSIGNED NOT NULL,
+            PRIMARY KEY (shard, account_id),
+            KEY online_accounts_seen (seen_ms)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"#,
+    ),
 ];
 
 /// One server account. `password_hash` is an Argon2 string and never leaves
@@ -116,7 +130,7 @@ pub struct StoredSession {
     pub expires_at_ms: u64,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CharacterRow {
     pub id: u64,
@@ -147,6 +161,9 @@ pub struct CharacterSave {
     pub position: Vec3,
     pub health: f32,
     pub armor: f32,
+    /// When the game loop took these values. The newest one wins in the
+    /// database, whichever server wrote it.
+    pub saved_ms: u64,
 }
 
 /// The 13 selected columns. A struct is used because mysql implements
@@ -251,7 +268,9 @@ impl Database {
     /// Upsert one account-owned character. Called on the writer thread, never
     /// on the game loop. If the row is missing (database restored or wiped),
     /// this recreates it. The guard stops a save from writing stats into a
-    /// legacy row that happens to hold the same name.
+    /// legacy row that happens to hold the same name, and from replacing newer
+    /// values that another server wrote. `last_seen_ms` is set last: every line
+    /// above it compares with the old value.
     pub fn save(&self, save: &CharacterSave) -> Result<bool> {
         let mut conn = self.pool.get_conn()?;
         let name_key = save.name.trim().to_lowercase();
@@ -264,18 +283,18 @@ impl Database {
                        :character_hash, :model, :position_x, :position_y, :position_z,
                        :health, :armor, CURRENT_TIMESTAMP, :last_seen_ms)
                ON DUPLICATE KEY UPDATE
-                 xp = IF(characters.account_id <=> VALUES(account_id), VALUES(xp), xp),
-                 level = IF(characters.account_id <=> VALUES(account_id), VALUES(level), level),
-                 balance = IF(characters.account_id <=> VALUES(account_id), VALUES(balance), balance),
-                 character_hash = IF(characters.account_id <=> VALUES(account_id), VALUES(character_hash), character_hash),
-                 model = IF(characters.account_id <=> VALUES(account_id), VALUES(model), model),
-                 position_x = IF(characters.account_id <=> VALUES(account_id), VALUES(position_x), position_x),
-                 position_y = IF(characters.account_id <=> VALUES(account_id), VALUES(position_y), position_y),
-                 position_z = IF(characters.account_id <=> VALUES(account_id), VALUES(position_z), position_z),
-                 health = IF(characters.account_id <=> VALUES(account_id), VALUES(health), health),
-                 armor = IF(characters.account_id <=> VALUES(account_id), VALUES(armor), armor),
-                 last_seen = IF(characters.account_id <=> VALUES(account_id), CURRENT_TIMESTAMP, last_seen),
-                 last_seen_ms = IF(characters.account_id <=> VALUES(account_id), VALUES(last_seen_ms), last_seen_ms)"#,
+                 xp = IF(characters.account_id <=> VALUES(account_id) AND VALUES(last_seen_ms) >= characters.last_seen_ms, VALUES(xp), xp),
+                 level = IF(characters.account_id <=> VALUES(account_id) AND VALUES(last_seen_ms) >= characters.last_seen_ms, VALUES(level), level),
+                 balance = IF(characters.account_id <=> VALUES(account_id) AND VALUES(last_seen_ms) >= characters.last_seen_ms, VALUES(balance), balance),
+                 character_hash = IF(characters.account_id <=> VALUES(account_id) AND VALUES(last_seen_ms) >= characters.last_seen_ms, VALUES(character_hash), character_hash),
+                 model = IF(characters.account_id <=> VALUES(account_id) AND VALUES(last_seen_ms) >= characters.last_seen_ms, VALUES(model), model),
+                 position_x = IF(characters.account_id <=> VALUES(account_id) AND VALUES(last_seen_ms) >= characters.last_seen_ms, VALUES(position_x), position_x),
+                 position_y = IF(characters.account_id <=> VALUES(account_id) AND VALUES(last_seen_ms) >= characters.last_seen_ms, VALUES(position_y), position_y),
+                 position_z = IF(characters.account_id <=> VALUES(account_id) AND VALUES(last_seen_ms) >= characters.last_seen_ms, VALUES(position_z), position_z),
+                 health = IF(characters.account_id <=> VALUES(account_id) AND VALUES(last_seen_ms) >= characters.last_seen_ms, VALUES(health), health),
+                 armor = IF(characters.account_id <=> VALUES(account_id) AND VALUES(last_seen_ms) >= characters.last_seen_ms, VALUES(armor), armor),
+                 last_seen = IF(characters.account_id <=> VALUES(account_id) AND VALUES(last_seen_ms) >= characters.last_seen_ms, CURRENT_TIMESTAMP, last_seen),
+                 last_seen_ms = IF(characters.account_id <=> VALUES(account_id) AND VALUES(last_seen_ms) >= characters.last_seen_ms, VALUES(last_seen_ms), last_seen_ms)"#,
             params! {
                 "name" => &save.name,
                 "name_key" => name_key,
@@ -290,7 +309,7 @@ impl Database {
                 "position_z" => save.position.z as f64,
                 "health" => save.health,
                 "armor" => save.armor,
-                "last_seen_ms" => now_ms(),
+                "last_seen_ms" => save.saved_ms,
             },
         )?;
         Ok(conn.affected_rows() > 0)
@@ -318,8 +337,66 @@ impl Database {
         Ok(rows.into_iter().map(CharacterDbRow::into_row).collect())
     }
 
-    /// Unexpired sessions, loaded once at startup into an in-memory cache. The
-    /// auth routes update the same cache, so a join never queries the database.
+    /// Characters that some server wrote in the last `seconds`, by the clock of
+    /// the database.
+    pub fn load_recent_characters(&self, seconds: u64) -> Result<Vec<CharacterRow>> {
+        let mut conn = self.pool.get_conn()?;
+        let rows: Vec<CharacterDbRow> = conn.exec(
+            "SELECT id, name, xp, level, balance, character_hash, model,
+                    position_x, position_y, position_z, health, armor, last_seen_ms, account_id
+             FROM characters WHERE last_seen >= NOW() - INTERVAL ? SECOND",
+            (seconds,),
+        )?;
+        Ok(rows.into_iter().map(CharacterDbRow::into_row).collect())
+    }
+
+    /// Say which accounts are on this server now: (account, since when). Rows
+    /// of players who left go, and so do rows of servers that died an hour ago.
+    pub fn announce_online(
+        &self,
+        shard: &str,
+        accounts: &[(u64, u64)],
+        now_ms: u64,
+    ) -> Result<()> {
+        let mut conn = self.pool.get_conn()?;
+        for part in accounts.chunks(500) {
+            let marks = vec!["(?, ?, ?, ?)"; part.len()].join(", ");
+            let mut values: Vec<mysql::Value> = Vec::with_capacity(part.len() * 4);
+            for (account_id, since_ms) in part {
+                values.push(shard.into());
+                values.push((*account_id).into());
+                values.push((*since_ms).into());
+                values.push(now_ms.into());
+            }
+            conn.exec_drop(
+                format!(
+                    "INSERT INTO online_accounts (shard, account_id, since_ms, seen_ms)
+                     VALUES {marks}
+                     ON DUPLICATE KEY UPDATE since_ms = VALUES(since_ms), seen_ms = VALUES(seen_ms)"
+                ),
+                values,
+            )?;
+        }
+        conn.exec_drop(
+            "DELETE FROM online_accounts WHERE (shard = ? AND seen_ms <> ?) OR seen_ms < ?",
+            (shard, now_ms, now_ms.saturating_sub(3_600_000)),
+        )?;
+        Ok(())
+    }
+
+    /// Accounts that other servers announced at or after `since_ms`:
+    /// (account, shard, since when).
+    pub fn online_elsewhere(&self, shard: &str, since_ms: u64) -> Result<Vec<(u64, String, u64)>> {
+        let mut conn = self.pool.get_conn()?;
+        Ok(conn.exec(
+            "SELECT account_id, shard, since_ms FROM online_accounts
+             WHERE shard <> ? AND seen_ms >= ?",
+            (shard, since_ms),
+        )?)
+    }
+
+    /// Unexpired sessions, loaded at startup into an in-memory cache and every
+    /// two seconds after that. A join never queries the database.
     pub fn load_active_sessions(&self, now_ms: u64) -> Result<Vec<StoredSession>> {
         let mut conn = self.pool.get_conn()?;
         let rows: Vec<(String, u64, String, String, u64)> = conn.exec(
@@ -557,6 +634,7 @@ impl Database {
     }
 }
 
+#[cfg(test)]
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -624,6 +702,7 @@ mod tests {
                 position: Vec3::new(1.0, 2.0, 3.0),
                 health: 88.0,
                 armor: 12.0,
+                saved_ms: now_ms(),
             })
             .expect("save test character");
         assert!(saved);
@@ -655,6 +734,7 @@ mod tests {
                 position: Vec3::new(4.0, 5.0, 6.0),
                 health: 70.0,
                 armor: 30.0,
+                saved_ms: now_ms(),
             })
             .expect("recreate test character"));
         let rows = database.load_all_characters().expect("load characters");
@@ -677,5 +757,78 @@ mod tests {
             .any(|session| session.account_id == account.id));
 
         database.delete_account_for_test(&user_key);
+    }
+
+    /// Two servers on one database: the newest save wins, whoever writes it.
+    #[test]
+    fn newest_save_wins_and_online_accounts_are_per_shard() {
+        let Ok(url) = std::env::var("PRAETOR_TEST_DATABASE_URL") else {
+            return;
+        };
+        let database = Database::connect(&url).expect("connect test database");
+        let stamp = now_ms() % 100_000_000 + 1;
+        let name = format!("Shd{stamp}");
+        let username = format!("shu{stamp}");
+        let account = database
+            .create_account(&username, &username, "Shard Test", "not-a-real-hash")
+            .expect("create test account");
+        let mut save = CharacterSave {
+            account_id: account.id,
+            name: name.clone(),
+            xp: 10,
+            level: 1,
+            balance: 500,
+            character_hash: 1,
+            model: 1,
+            position: Vec3::new(0.0, 0.0, 0.0),
+            health: 100.0,
+            armor: 0.0,
+            saved_ms: 2_000,
+        };
+        database.save(&save).expect("first save");
+        save.balance = 900;
+        save.saved_ms = 1_000;
+        database.save(&save).expect("a late save of older values");
+        let row = |database: &Database| {
+            database
+                .load_character_for_account(account.id)
+                .expect("load")
+                .expect("row")
+        };
+        assert_eq!((row(&database).balance, row(&database).last_seen_ms), (500, 2_000));
+        save.balance = 700;
+        save.saved_ms = 3_000;
+        database.save(&save).expect("a newer save");
+        assert_eq!((row(&database).balance, row(&database).last_seen_ms), (700, 3_000));
+        // Read by the time of writing, not by the age of the values.
+        assert!(database
+            .load_recent_characters(5)
+            .expect("recent")
+            .iter()
+            .any(|row| row.account_id == Some(account.id) && row.balance == 700));
+
+        let (a, b) = (format!("a{stamp}"), format!("b{stamp}"));
+        let many: Vec<(u64, u64)> = (0..1_200).map(|n| (1_000_000_000 + n, 5)).collect();
+        database.announce_online(&a, &many, 10_000).expect("announce");
+        database
+            .announce_online(&b, &[(account.id, 7)], 10_001)
+            .expect("announce");
+        let seen = |shard: &str, since| {
+            database
+                .online_elsewhere(shard, since)
+                .expect("elsewhere")
+                .into_iter()
+                .filter(|(_, shard, _)| *shard == a || *shard == b)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(seen(&b, 10_000).len(), 1_200);
+        assert_eq!(seen(&a, 10_000), vec![(account.id, b.clone(), 7)]);
+        assert!(seen(&a, 10_002).is_empty());
+        database.announce_online(&a, &many[..1], 12_000).expect("announce");
+        assert_eq!(seen(&b, 0).len(), 1);
+        database.announce_online(&a, &[], 13_000).expect("announce");
+        database.announce_online(&b, &[], 13_000).expect("announce");
+        assert!(seen("x", 0).is_empty());
+        database.delete_account_for_test(&username);
     }
 }

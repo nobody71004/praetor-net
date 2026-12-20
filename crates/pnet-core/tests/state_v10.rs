@@ -34,12 +34,12 @@ fn car(id: u64, x: f32, y: f32) -> VehicleSnapshot {
         id,
         model: 0x65a4_6d35_b8a9_cfad,
         position: Vec3::new(x, y, 30.0),
-        rotation: Quat {
+        rotation: adapter_rotation(Quat {
             x: 0.0,
             y: 0.0,
             z: 0.6,
             w: 0.8,
-        },
+        }),
         velocity: Vec3::new(20.0, 0.0, 0.0),
         health: 987.0,
         doors: 2,
@@ -212,11 +212,8 @@ fn keyframe_carries_every_protocol_9_field() {
     }
     let (sent, got) = (&state.vehicles[0], &snap.vehicles[0]);
     assert!(close(got.position, sent.position, 0.0101));
-    let dot = got.rotation.x * sent.rotation.x
-        + got.rotation.y * sent.rotation.y
-        + got.rotation.z * sent.rotation.z
-        + got.rotation.w * sent.rotation.w;
-    assert!(dot.abs() > 0.99999, "{dot}");
+    let off = degrees_apart(true_rotation(got.rotation), true_rotation(sent.rotation));
+    assert!(off < 0.2, "{off}");
     assert_eq!(
         (got.id, got.model, got.health),
         (sent.id, sent.model, sent.health)
@@ -307,6 +304,54 @@ fn an_unreported_state_keeps_its_never_updated_age() {
     state.server_time_ms += 50;
     link.step(state);
     assert_eq!(link.dec.latest().unwrap().vehicles[0].age, u16::MAX);
+}
+
+fn degrees_apart(a: Quat, b: Quat) -> f32 {
+    let norm = |q: Quat| (q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w).sqrt();
+    let dot = (a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w).abs() / (norm(a) * norm(b));
+    2.0 * dot.min(1.0).acos().to_degrees()
+}
+
+/// q = Rz(yaw) * Rx(pitch) * Ry(roll), angles in degrees: what both adapters build.
+fn euler(pitch: f64, roll: f64, yaw: f64) -> Quat {
+    let mul = |a: [f64; 4], b: [f64; 4]| {
+        [
+            a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+            a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+            a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+            a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+        ]
+    };
+    let (sx, cx) = (pitch.to_radians() / 2.0).sin_cos();
+    let (sy, cy) = (roll.to_radians() / 2.0).sin_cos();
+    let (sz, cz) = (yaw.to_radians() / 2.0).sin_cos();
+    let q = mul(mul([0.0, 0.0, sz, cz], [sx, 0.0, 0.0, cx]), [0.0, sy, 0.0, cy]);
+    Quat { x: q[0] as f32, y: q[1] as f32, z: q[2] as f32, w: q[3] as f32 }
+}
+
+/// Cars keep their heading and tilt over the state wire. The adapter's
+/// quaternion is the game's radians taken for degrees; packed as it came, a
+/// heading moved in steps of 9 degrees.
+#[test]
+fn a_car_keeps_its_heading_and_tilt() {
+    for turn in 0..720 {
+        let yaw = turn as f64 * 0.5 - 180.0;
+        let (pitch, roll) = (25.0 * (yaw / 31.0).sin(), 40.0 * (yaw / 17.0).cos());
+        let real = euler(pitch, roll, yaw);
+        // A 0.10.2 adapter: radians as degrees, roll always there.
+        let sent = euler(pitch.to_radians(), roll.to_radians(), yaw.to_radians());
+        assert!(degrees_apart(true_rotation(sent), real) < 0.1, "{yaw} {sent:?}");
+        let back = adapter_rotation(unpack_quat(pack_quat(true_rotation(sent))));
+        assert!(degrees_apart(true_rotation(back), real) < 0.25, "{yaw} {back:?}");
+        // Flat ground: still a 0.10.2 adapter's, not an old one's.
+        let flat = adapter_rotation(euler(pitch, 0.0, yaw));
+        assert!(degrees_apart(true_rotation(flat), euler(pitch, 0.0, yaw)) < 0.1);
+        // A 0.10.0 adapter: no roll, the pitch in real degrees, the heading from 0 to one turn.
+        let old = euler(pitch, 0.0, yaw.to_radians().rem_euclid(std::f64::consts::TAU));
+        assert!(degrees_apart(true_rotation(old), euler(pitch, 0.0, yaw)) < 0.1, "{yaw} {old:?}");
+    }
+    let broken = Quat { x: f32::NAN, y: 0.0, z: 0.0, w: 0.0 };
+    assert_eq!(true_rotation(broken), Quat::IDENTITY);
 }
 
 #[test]

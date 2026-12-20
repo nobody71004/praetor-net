@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <em>Public preview · version 0.1.0 · Rust 2021 · GPL-3.0-or-later</em>
+  <em>Public preview · version 0.1.0 · Rust 2021 · AGPL-3.0-or-later</em>
 </p>
 
 > **pnet — Praetor Net — is the game networking stack of the future. It supports and syncs thousands of game clients effortlessly over raw UDP.**
@@ -605,7 +605,16 @@ pnet-server join-keygen [--out keys]
 pnet-server token [--join-key keys/join.key] [--name NAME] [--ttl-seconds 3600]
 pnet-server rendezvous [--bind 127.0.0.1] [--port 39080]
 pnet-server serve [options]
+pnet-server cluster-keygen [--out keys]      # zone cluster prototype, docs/ZONE_SERVERS.md
+pnet-server zone --id N --port PORT --map ... --peer ... --gateway-key ... --peer-key ...
+pnet-server gateway --zone ... --map ... --gateway-key ... [serve's client options]
 ```
+
+`zone` and `gateway` are the multi-zone prototype: one gateway keeps every
+client session and several zone processes each run a part of the map. It is
+off unless you run those subcommands; `serve` is unchanged. See
+[docs/ZONE_SERVERS.md](docs/ZONE_SERVERS.md), which also covers how LeonidaMP
+runs it on a test shard and the 8,000-bot load test.
 
 ### `serve` options
 
@@ -631,7 +640,7 @@ pnet-server serve [options]
 | `--no-state-v10` | off | Refuse protocol 10 clients. By default a game shard serves protocols 9 and 10 side by side |
 | `--snap-threads` | `8` | Parallel snapshot build/seal/send threads |
 | `--handshake-workers` | `8` | Handshake worker threads |
-| `--hs-per-ip` | `100000` | Handshake attempts per IP per second |
+| `--hs-per-ip` | `100000` | Handshake attempts per IP per second; loopback addresses are not counted |
 | `--seconds` | `0` | Stop after N seconds; 0 runs forever |
 | `--name` | `Praetor Official` | Server name in Welcome |
 | `--report` | — | Write a JSON report on exit |
@@ -644,7 +653,9 @@ pnet-server serve [options]
 | `--master-interval` | `30` | Registry heartbeat interval, seconds |
 
 For a public shard, lower `--hs-per-ip` to 16–64. The default is high because
-the loopback load generator opens thousands of sockets from one address. A
+the loopback load generator opens thousands of sockets from one address; since
+0.10.7 loopback is never charged to the budget, so a load test on the server's
+own box works with a public shard's setting too. A
 non-loopback bind now refuses to start without `--join-public-key`; use
 `--allow-open` only for a deliberate open test shard. Without this, the
 handshake is open to anyone with `server.pub`.
@@ -989,6 +1000,11 @@ The load generator reports a client as **synced** only when its own
 authoritative echo is within `--sync-radius` of the position it sent. A socket
 that only completes a handshake cannot pass.
 
+By default the bots walk on a 20 m grid in the x/z plane around the origin.
+`--plane xy --center X,Y --height Z --spacing M --wander R` puts them on the
+game's map plane instead, standing at a real spot, so a game client there sees
+them; see [docs/ZONE_SERVERS.md](docs/ZONE_SERVERS.md#load-test-with-real-bots).
+
 ---
 
 ## Benchmarks
@@ -1147,7 +1163,7 @@ read-only mode and client configuration.
 │   ├── pnet-load/          encrypted client swarm and sync verifier
 │   └── pnet-mcp/           MCP control plane and network guard tools
 ├── vendor/
-│   └── praetor-rs/         vendored hybrid post-quantum primitives (GPL)
+│   └── praetor-rs/         vendored hybrid post-quantum primitives (AGPL)
 ├── docs/
 │   ├── ARCHITECTURE.md     one-shard design and packet flow
 │   ├── CAPACITY.md         benchmark method and capacity analysis
@@ -1163,7 +1179,7 @@ read-only mode and client configuration.
 │   └── praetor-pnet.service  official shard unit
 ├── scripts/                scale, late-join, soak and MCP tunnel wrappers
 ├── Cargo.toml              workspace
-├── LICENSE                 GPL-3.0
+├── LICENSE                 AGPL-3.0
 ├── NOTICE.md               copyright and scope
 ├── SECURITY.md             security policy
 └── README.md
@@ -1255,11 +1271,13 @@ Yes. Link `pnet-core`, implement a game adapter for your state, and use either
 the compact protocol or the generic game protocol. The client API is a
 non-blocking state machine.
 
-**Why GPL?**
+**What licence?**
 
-The vendored Praetor crate is GPL-3.0-or-later. Keep that license in mind before
-combining pnet with code under an incompatible license, or isolate it behind a
-process boundary.
+PRAETOR NET/1, the vendored Praetor crate and `pnet-script` included, is under
+the GNU AGPL v3.0 or later (GPL-3.0-or-later before December 2026, like the game
+project it serves). One licence covers the server and the transport, so they can
+be linked into one binary; a server you offer over a network must offer its
+source to its players.
 
 **Where are the keys and reports?**
 
@@ -1270,14 +1288,14 @@ them. Benchmark reports are copied into `docs/benchmarks/` after review.
 
 ## License and credits
 
-PRAETOR NET/1 is licensed under **GPL-3.0-or-later**. See [`LICENSE`](LICENSE)
+PRAETOR NET/1 is licensed under the **GNU AGPL v3.0 or later**. See [`LICENSE`](LICENSE)
 and [`NOTICE.md`](NOTICE.md).
 
 The hybrid post-quantum construction and primitives come from the Praetor
 protocol crate, vendored at `vendor/praetor-rs`:
 
 - Copyright (C) 2026 PRAETOR contributors
-- GPL-3.0-or-later
+- AGPL-3.0-or-later here (GPL-3.0-or-later upstream at the vendored commit)
 
 The datagram record profile, game-protocol schema, server, client, world,
 snapshot pipeline and load generator are part of PRAETOR NET/1.

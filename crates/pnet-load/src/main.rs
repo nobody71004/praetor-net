@@ -110,6 +110,23 @@ struct Cli {
     /// instead of the classic grid.
     #[arg(long)]
     spread: Option<f32>,
+    /// Ground plane: xz (the default: x and z vary, y = 0, as the benchmarks
+    /// always ran) or xy (a game map plane: x and y vary, z is --height), so a
+    /// game client at --center sees the swarm standing in the world.
+    #[arg(long, default_value = "xz")]
+    plane: String,
+    /// Grid centre on the plane, "X,Y" (with --plane xy).
+    #[arg(long, default_value = "0,0")]
+    center: String,
+    /// Metres between grid neighbours of the classic grid (100 per row).
+    #[arg(long, default_value_t = 20.0)]
+    spacing: f32,
+    /// Radius in metres of each classic-grid bot's walking circle.
+    #[arg(long, default_value_t = 6.0)]
+    wander: f32,
+    /// Height of the swarm with --plane xy (the ground there).
+    #[arg(long, default_value_t = 0.0)]
+    height: f32,
 }
 
 /// How one bot moves. `at` gives (x, z, yaw) at time `t` seconds.
@@ -117,6 +134,7 @@ struct Cli {
 enum Motion {
     Classic {
         center: [f32; 2],
+        radius: f32,
         phase: f32,
     },
     Wander {
@@ -140,11 +158,15 @@ enum Motion {
 impl Motion {
     fn at(&self, t: f32) -> (f32, f32, f32) {
         match *self {
-            Motion::Classic { center, phase } => {
+            Motion::Classic {
+                center,
+                radius,
+                phase,
+            } => {
                 let angle = phase + t * 0.15;
                 (
-                    center[0] + angle.cos() * 6.0,
-                    center[1] + angle.sin() * 6.0,
+                    center[0] + angle.cos() * radius,
+                    center[1] + angle.sin() * radius,
                     angle,
                 )
             }
@@ -191,6 +213,11 @@ fn parse_list(text: &str, parts: usize, what: &str) -> Result<Vec<f32>> {
         bail!("{what} needs {parts} comma-separated numbers, got '{text}'");
     }
     Ok(values)
+}
+
+fn parse_center(text: &str) -> Result<(f32, f32)> {
+    let v = parse_list(text, 2, "--center")?;
+    Ok((v[0], v[1]))
 }
 
 /// Every bot's motion, by global index: hotspots first, then movers, then
@@ -251,8 +278,20 @@ fn plan_motions(cli: &Cli) -> Result<Vec<Motion>> {
             None => {
                 let col = (global % 100) as f32;
                 let row = (global / 100) as f32;
+                let center = if cli.plane == "xy" {
+                    // Centred on --center: 100 per row, as many rows as needed.
+                    let (cx, cy) = parse_center(&cli.center)?;
+                    let rows = cli.clients.div_ceil(100) as f32;
+                    [
+                        cx + (col - 49.5) * cli.spacing,
+                        cy + (row - (rows - 1.0) / 2.0) * cli.spacing,
+                    ]
+                } else {
+                    [(col - 50.0) * cli.spacing, (row - 40.0) * cli.spacing]
+                };
                 Motion::Classic {
-                    center: [(col - 50.0) * 20.0, (row - 40.0) * 20.0],
+                    center,
+                    radius: cli.wander,
                     phase: global as f32 * 0.37,
                 }
             }
@@ -652,6 +691,14 @@ fn main() -> Result<()> {
         .server
         .parse()
         .with_context(|| format!("bad --server {}", cli.server))?;
+    let plane_xy = match cli.plane.as_str() {
+        "xz" => false,
+        "xy" => true,
+        other => bail!("unknown --plane '{other}' (xz|xy)"),
+    };
+    if !(cli.spacing.is_finite() && cli.spacing > 0.0) || !(cli.wander.is_finite() && cli.wander >= 0.0) {
+        bail!("--spacing must be > 0 and --wander >= 0");
+    }
     let motions = Arc::new(plan_motions(&cli)?);
     let directory = match &cli.directory {
         Some(addr) => Some(Arc::new(Directory::fetch(addr, &cli.region)?)),
@@ -682,6 +729,8 @@ fn main() -> Result<()> {
         priority: cli.priority,
         motions,
         directory,
+        plane_xy,
+        height: cli.height,
     });
 
     for index in 0..threads {
@@ -958,6 +1007,9 @@ struct Config {
     priority: bool,
     motions: Arc<Vec<Motion>>,
     directory: Option<Arc<Directory>>,
+    /// true: the game's map plane (x, y), height in z.
+    plane_xy: bool,
+    height: f32,
 }
 
 #[derive(Default)]
@@ -1003,6 +1055,7 @@ fn run_thread(
         let name = format!("bot-{global}");
         let motion = cfg.motions.get(global).copied().unwrap_or(Motion::Classic {
             center: [0.0, 0.0],
+            radius: 6.0,
             phase: global as f32,
         });
         let server = match &cfg.directory {
@@ -1192,11 +1245,19 @@ fn run_thread(
             if bot.crowd.is_none() && bot.client.welcomed && now >= bot.next_send_ms {
                 bot.seq = bot.seq.wrapping_add(1);
                 let t = now as f32 / 1000.0;
-                let (x, z, yaw) = bot.motion.at(t);
+                let (a, b, yaw) = bot.motion.at(t);
+                // The client sends y-up positions and turns them into the
+                // game's z-up ones (proto8::to_game_position): the map plane
+                // is x/z here and --height goes in y.
+                let (x, y, z) = if cfg.plane_xy {
+                    (a, cfg.height, b)
+                } else {
+                    (a, 0.0, b)
+                };
                 bot.client.send_input(&Input {
                     seq: bot.seq,
                     x,
-                    y: 0.0,
+                    y,
                     z,
                     yaw,
                     pitch: 0.0,

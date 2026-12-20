@@ -35,6 +35,7 @@ pub mod shard;
 pub mod vehicles;
 pub mod view;
 pub mod world;
+pub mod zone;
 
 pub const VERSION: &str = "PRAETOR-NET/1";
 /// The game protocol this core speaks and reports to the master

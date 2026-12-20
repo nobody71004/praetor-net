@@ -9,6 +9,7 @@
 //! a dependency on the game server and lets both sides use their existing
 //! types.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::proto10::StateFrame;
@@ -98,6 +99,16 @@ pub trait GameBackend: Send + Sync {
     /// protocol 10 session does not get the `NpcSnapshot` messages from here:
     /// its state frames carry the NPCs.
     fn periodic(&self) -> Vec<AppFrame>;
+    /// `periodic` for these players only: the joined sessions that are not on
+    /// protocol 10, the only ones that use the `NpcSnapshot` messages. The
+    /// default builds everything and the server drops the rest; a backend that
+    /// builds one batch per player should build only these (0.10.7: with two
+    /// protocol 9 game clients among 1,000 protocol 10 bots, the gateway built
+    /// and serialised 1,000 NPC batches ten times a second to send two).
+    fn periodic_for(&self, players: &HashSet<u64>) -> Vec<AppFrame> {
+        let _ = players;
+        self.periodic()
+    }
 
     /// A short label for status output.
     fn label(&self) -> &'static str {

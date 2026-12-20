@@ -2246,7 +2246,8 @@ impl Server {
             return;
         }
         let on_state10: HashSet<u64> = joined().filter(on10).map(|s| s.player_id).collect();
-        let mut frames = backend.periodic();
+        let legacy: HashSet<u64> = joined().filter(|s| !on10(s)).map(|s| s.player_id).collect();
+        let mut frames = backend.periodic_for(&legacy);
         if !on_state10.is_empty() {
             let tag = NPC_SNAPSHOT_TAG.to_le_bytes();
             frames.retain(|frame| {

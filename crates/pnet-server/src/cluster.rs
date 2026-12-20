@@ -2245,13 +2245,18 @@ fn legacy_snapshot_in(view: &MergedView, player_id: u64) -> Option<Vec<u8>> {
 }
 
 /// Protocol 9 periodic NPC batches built from the merged cached state.
-fn npc_periodic_frames(raw: &RawState) -> Vec<AppFrame> {
+/// `NpcSnapshot` messages for every player in the merged state, or only for
+/// `only` (the protocol 9 sessions: protocol 10 ones get NPCs in the frame).
+fn npc_periodic_frames(raw: &RawState, only: Option<&HashSet<u64>>) -> Vec<AppFrame> {
     if raw.npcs.is_empty() {
         return Vec::new();
     }
     let interest = 250.0f32 * 250.0;
     let mut frames = Vec::new();
     for player in &raw.players {
+        if only.is_some_and(|set| !set.contains(&player.id)) {
+            continue;
+        }
         let npcs: Vec<crate::protocol::NpcSnapshot> = raw
             .npcs
             .iter()
@@ -2889,7 +2894,17 @@ impl GameBackend for ClusterBackend {
         let Some(view) = self.merged_view() else {
             return Vec::new();
         };
-        npc_periodic_frames(&view.raw)
+        npc_periodic_frames(&view.raw, None)
+    }
+
+    fn periodic_for(&self, players: &HashSet<u64>) -> Vec<AppFrame> {
+        if players.is_empty() {
+            return Vec::new();
+        }
+        let Some(view) = self.merged_view() else {
+            return Vec::new();
+        };
+        npc_periodic_frames(&view.raw, Some(players))
     }
 
     fn label(&self) -> &'static str {
@@ -3812,9 +3827,18 @@ mod tests {
             vehicles: Vec::new(),
             npcs: vec![npc(11, 0.0)],
         };
-        let frames = npc_periodic_frames(&raw);
+        let frames = npc_periodic_frames(&raw, None);
         assert_eq!(frames.len(), 1);
         assert_eq!(frames[0].target, Some(1));
+        // Only protocol 9 players get batches: player 1 on protocol 10 gets none.
+        let mut near_both = raw.clone();
+        near_both.players = vec![player(1, 0.0), player(2, 10.0)];
+        assert_eq!(npc_periodic_frames(&near_both, None).len(), 2);
+        let only_two: HashSet<u64> = [2].into_iter().collect();
+        let frames_two = npc_periodic_frames(&near_both, Some(&only_two));
+        assert_eq!(frames_two.len(), 1);
+        assert_eq!(frames_two[0].target, Some(2));
+        assert!(npc_periodic_frames(&near_both, Some(&HashSet::new())).is_empty());
         let decoded: ServerMessage = bincode::deserialize(&frames[0].data).unwrap();
         match decoded {
             ServerMessage::NpcSnapshot(batch) => {

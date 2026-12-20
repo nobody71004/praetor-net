@@ -500,3 +500,52 @@ pnet-load --server 127.0.0.1:49250 --public-key keys/server.pub --protocol game 
   --clients 1000 --plane xy --center=-322.8,45.6 --spacing 3 --wander 1.5 --height 3.4 \
   --seconds 30 --steady --report load.json
 ```
+
+## Load test results (19 December 2026)
+
+The LeonidaMP VPS: two Xeon E5-2680 v4 (56 threads), shared with other
+services (load average 17–33 during the runs; one packet seal took 1,660 ns
+there against about 600 ns on a desktop). 8,000 `pnet-load` bots on the same
+box (nice 10), protocol 10, 10 movement samples a second, 3 m apart on the
+street at (-322.8, 45.6); zone border through the middle of the swarm. Two real
+game clients (protocol 9) stood in the swarm during the cluster run.
+
+| 8,000 bots | Cluster (gateway + 2 zones) | `serve` baseline |
+|---|---|---|
+| Connected / synced | 8,000 / 7,164 | 8,000 / 8,000 |
+| Join ramp | hit the 300 s limit | 2.7 s |
+| Snapshot rate | 3.9 Hz average, median 0 | 7.1 Hz (p05 7.1) |
+| CPU | gateway 5.8 cores (9.3 peak), zones 0.3 and 0.4 | 9.8 cores |
+| Loop | 87 % in the tick phase, stalls up to 8.7 s | 65 % snapshots, 34 % packets |
+| Receive drops | 3.9 million | 90,000 |
+| Round trip p50 | – | 139 ms |
+
+With about 1,000 bots (the first run, stopped by the shell's file limit) both
+held 19–20 Hz: the cluster at 19.3 Hz (2.7 gateway cores, 344 ms longest gap),
+`serve` at 20.0 Hz (1.7 cores, 70 ms).
+
+What the runs showed, in order of weight:
+
+1. **The gateway's tick is the cluster's limit at 8,000.** The zones stay
+   light; the gateway spends its loop applying zone events and frames. Next
+   step: count and time what `ClusterBackend::tick` and the frames it returns
+   cost per tick (broadcast versus targeted frames, handoff events), then cut
+   the fan-out of broadcast frames to 8,000 reliable channels.
+2. **Handoff contention at the border.** Both zones log "zone handoff busy"
+   retries when players cross both ways at once (bots walking circles across
+   the border); each retry is another round trip and its events.
+3. **`serve` on this box tops out near 7 Hz at 8,000**, CPU-bound in the
+   snapshot pass (95 ms a pass), with every bot in sync.
+4. **NPC batches for every player.** With any protocol 9 client present the
+   backends built and serialised an NPC batch for every player ten times a
+   second, then dropped all but the protocol 9 ones. Fixed:
+   `GameBackend::periodic_for` builds them only for protocol 9 sessions.
+5. **Player counts are per zone.** Games are told each zone's count, not the
+   cluster's total.
+6. **The game draws only players with an identity.** Each game client was sent
+   its 63–64 nearest bots (all within 30 m, 0 bad frames), but the adapter makes
+   a body only once a player has published a model or character, and the bots
+   publish none. To see a swarm rendered, the bots need a model (a `pnet-load`
+   option) or the adapter a placeholder body until the identity arrives.
+7. Two game instances at 1440p on one PC ran at 4–20 frames a second (the
+   title's world at 34–39 % of real time): a client-side limit, not the network.

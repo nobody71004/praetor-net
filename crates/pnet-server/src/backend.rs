@@ -4,7 +4,7 @@
 //! anti-cheat, vehicles, NPCs and snapshots are the same `Core` used by the
 //! legacy GNS listener. Praetor only moves the encoded messages.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
@@ -115,6 +115,33 @@ fn out_frames(core: &Core, outs: Vec<Out>) -> Vec<AppFrame> {
 }
 
 impl PraetorBackend {
+    /// `NpcSnapshot` messages for every player, or only for `only` (the
+    /// protocol 9 sessions; protocol 10 ones get NPCs in their state frames).
+    fn npc_batches(&self, only: Option<&HashSet<u64>>) -> Vec<AppFrame> {
+        if only.is_some_and(|set| set.is_empty()) {
+            return Vec::new();
+        }
+        let core = self.core.lock();
+        let now = now_ms();
+        let ids: Vec<u64> = match only {
+            Some(set) => set.iter().copied().collect(),
+            None => core.players_view().into_iter().map(|player| player.id).collect(),
+        };
+        let mut frames = Vec::new();
+        for id in ids {
+            let Some(batch) = core.npc_snapshot_for(id, now) else {
+                continue;
+            };
+            if batch.npcs.is_empty() {
+                continue;
+            }
+            if let Some(data) = encode(ServerMessage::NpcSnapshot(batch)) {
+                frames.push(AppFrame::to(id, data, false));
+            }
+        }
+        frames
+    }
+
     pub fn new(
         core: Arc<Mutex<Core>>,
         sessions: Option<Arc<Mutex<SessionCache>>>,
@@ -376,21 +403,11 @@ impl GameBackend for PraetorBackend {
     }
 
     fn periodic(&self) -> Vec<AppFrame> {
-        let core = self.core.lock();
-        let now = now_ms();
-        let mut frames = Vec::new();
-        for player in core.players_view() {
-            let Some(batch) = core.npc_snapshot_for(player.id, now) else {
-                continue;
-            };
-            if batch.npcs.is_empty() {
-                continue;
-            }
-            if let Some(data) = encode(ServerMessage::NpcSnapshot(batch)) {
-                frames.push(AppFrame::to(player.id, data, false));
-            }
-        }
-        frames
+        self.npc_batches(None)
+    }
+
+    fn periodic_for(&self, players: &HashSet<u64>) -> Vec<AppFrame> {
+        self.npc_batches(Some(players))
     }
 
     fn label(&self) -> &'static str {

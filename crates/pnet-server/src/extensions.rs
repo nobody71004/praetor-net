@@ -17,20 +17,98 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
 use crate::protocol::{
-    fnv1a64, Appearance, ClientEvent, ClientMessage, DamageReport, ServerMessage, Vec3, WorldEvent,
-    FLAG_DEAD, MAX_APPEARANCE_ITEMS, MAX_CLIENT_SCRIPT_BYTES, MAX_RESOURCE_NAME, MAX_SCRIPT_EVENT_NAME,
-    MAX_SCRIPT_PAYLOAD, RESOURCE_CHUNK_BYTES,
+    fnv1a64, Appearance, ClientEvent, ClientMessage, DamageReport, ServerMessage, Vec3, VehicleSnapshot,
+    WorldEvent, WorldSnapshot, FLAG_DEAD, MAX_APPEARANCE_ITEMS, MAX_CLIENT_SCRIPT_BYTES, MAX_RESOURCE_NAME,
+    MAX_SCRIPT_EVENT_NAME, MAX_SCRIPT_PAYLOAD, RESOURCE_CHUNK_BYTES,
 };
+
+/// The admin menu's request event (Eagle Eye, admins only). Its payload is a
+/// JSON array `[request_id, "op", ...args]`; the answer goes only to the
+/// sender as `ADMIN_REPLY_EVENT`: `{"id":N,"ok":true,"data":...}` or
+/// `{"id":N,"ok":false,"error":"..."}`. Every answer fits one script-event
+/// payload (`MAX_SCRIPT_PAYLOAD` bytes). The server stays authoritative: the
+/// client asks, the core decides, and every accepted or refused request is
+/// logged with the admin's player id and name.
+pub const ADMIN_EVENT: &str = "leonida:admin";
+pub const ADMIN_REPLY_EVENT: &str = "leonida:admin:reply";
+/// `{"rights": bits, "changed": bool}` to one player: see `rights`.
+pub const ADMIN_RIGHTS_EVENT: &str = "leonida:admin:rights";
+/// Rows per page of the admin player list (an answer must fit 760 bytes).
+pub const ADMIN_PAGE: usize = 8;
+/// Rows per page of the admin vehicle list.
+pub const ADMIN_VEHICLE_PAGE: usize = 6;
+const ADMIN_BUCKET: f32 = 40.0;
+const ADMIN_REFILL_PER_SEC: f32 = 20.0;
+/// Largest single money grant the admin menu may ask for.
+pub const ADMIN_MAX_GRANT: i64 = 1_000_000;
+
+/// What an admin may do. The menu in the game, the admin API and the Owners
+/// page of the website all check these.
+pub mod rights {
+    /// The F4 menu in the game, with Eagle Eye's tools: fly, teleport, spawn.
+    pub const TOOLS: u16 = 1;
+    /// Kick and ban.
+    pub const PLAYERS: u16 = 1 << 1;
+    /// The allowlist, and blocked names.
+    pub const JOINS: u16 = 1 << 2;
+    pub const MONEY: u16 = 1 << 3;
+    pub const VEHICLES: u16 = 1 << 4;
+    /// Time and weather.
+    pub const WORLD: u16 = 1 << 5;
+    pub const RESOURCES: u16 = 1 << 6;
+    /// Restart, stop and start the server.
+    pub const POWER: u16 = 1 << 7;
+    /// Sign in on the Owners page of the website.
+    pub const CONSOLE: u16 = 1 << 8;
+    /// The server log and the list of what admins did.
+    pub const LOGS: u16 = 1 << 9;
+    /// Add, change and remove admins.
+    pub const ADMINS: u16 = 1 << 10;
+
+    /// What `--admins` always gave: everything in the game.
+    pub const IN_GAME: u16 = 0xff;
+    pub const ALL: u16 = 0x7ff;
+
+    /// The right an operation of the admin menu needs. `None`: any admin.
+    pub fn needed(op: &str) -> Option<u16> {
+        Some(match op {
+            "kick" | "ban" => PLAYERS,
+            "allow" | "block" | "allowlist" => JOINS,
+            "grant" => MONEY,
+            "spawn_vehicle" | "remove_vehicle" => VEHICLES,
+            "set_time" | "set_weather" => WORLD,
+            "resource" => RESOURCES,
+            "restart" | "stop" => POWER,
+            _ => return None,
+        })
+    }
+}
 
 /// What the extensions see of one player in the server's core.
 #[derive(Clone, Debug)]
 pub struct WorldPlayer {
     pub id: u64,
     pub name: String,
+    /// Has any of the rights in the game.
     pub admin: bool,
+    /// `rights`.
+    pub rights: u16,
     pub position: Vec3,
     pub health: f32,
     pub flags: u32,
+}
+
+/// One row of the admin menu's player list, as the core sees it.
+#[derive(Clone, Debug, Default)]
+pub struct AdminPlayer {
+    pub id: u64,
+    pub name: String,
+    pub admin: bool,
+    pub health: f32,
+    pub armor: f32,
+    pub vehicle: u64,
+    pub seat: u8,
+    pub balance: i64,
 }
 
 /// The server core, as the extensions use it.
@@ -52,6 +130,83 @@ pub trait World {
     /// its game. Returns how many moved.
     fn npc_engage(&mut self, _player: u64, _ids: &[u32]) -> Result<usize, &'static str> {
         Err("NPCs are not handled here")
+    }
+    // ---- Admin menu (`ADMIN_EVENT`). Only called after the admin flag check.
+    /// Server name for the overview.
+    fn admin_server_name(&self) -> String {
+        String::new()
+    }
+    /// Everybody online, with the fields the admin menu shows.
+    fn admin_players(&self) -> Vec<AdminPlayer> {
+        self.players()
+            .into_iter()
+            .map(|p| AdminPlayer {
+                id: p.id,
+                name: p.name,
+                admin: p.admin,
+                health: p.health,
+                ..Default::default()
+            })
+            .collect()
+    }
+    /// Ban an online player (the core also removes them from the world).
+    fn admin_ban(&mut self, _player: u64) -> bool {
+        false
+    }
+    /// Allowlist / blocklist by player name.
+    fn admin_allow(&mut self, _name: &str) -> bool {
+        false
+    }
+    fn admin_block(&mut self, _name: &str) -> bool {
+        false
+    }
+    /// Join policy: only allowlisted names may join.
+    fn admin_allowlist(&self) -> bool {
+        false
+    }
+    fn admin_set_allowlist(&mut self, _on: bool) {}
+    /// Server-authoritative world time and weather.
+    fn admin_world(&self) -> WorldSnapshot {
+        WorldSnapshot::default()
+    }
+    fn admin_set_time(&mut self, _hour: u32, _minute: u32) -> bool {
+        false
+    }
+    fn admin_set_weather(&mut self, _weather: u8) -> bool {
+        false
+    }
+    /// Every vehicle on the server.
+    fn admin_vehicles(&self) -> Vec<VehicleSnapshot> {
+        Vec::new()
+    }
+    /// Spawn a server-owned vehicle (it belongs to nobody and stays until an
+    /// admin removes it).
+    fn admin_spawn_vehicle(&mut self, _model: u64, _at: Vec3) -> Option<VehicleSnapshot> {
+        None
+    }
+    /// Take any vehicle off the server; its occupants end up on foot.
+    fn admin_remove_vehicle(&mut self, _vehicle: u64) -> bool {
+        false
+    }
+    /// Add or remove money from an online player's balance.
+    fn admin_grant(&mut self, _player: u64, _amount: i64) -> bool {
+        false
+    }
+    /// Server tick counter and the number of shared NPCs.
+    fn admin_tick(&self) -> u64 {
+        0
+    }
+    fn admin_npcs(&self) -> usize {
+        0
+    }
+    /// Rebuild the whole shard: everyone is disconnected and a fresh world
+    /// starts. Servers that cannot restart themselves return false.
+    fn admin_restart(&mut self) -> bool {
+        false
+    }
+    /// Stop the shard and wait for a later start.
+    fn admin_stop(&mut self) -> bool {
+        false
     }
 }
 
@@ -88,6 +243,11 @@ pub struct ExtConfig {
     pub resource_data_dir: Option<PathBuf>,
     /// Player versus player damage on or off.
     pub pvp: bool,
+    /// The caller sends each look to the players who can see its owner (the
+    /// cluster gateway): a join does not list everybody else's.
+    pub looks_by_interest: bool,
+    /// What admins do in the game is written here too.
+    pub audit_log: Option<PathBuf>,
 }
 
 impl Default for ExtConfig {
@@ -97,6 +257,8 @@ impl Default for ExtConfig {
             resources_dir: None,
             resource_data_dir: None,
             pvp: true,
+            looks_by_interest: false,
+            audit_log: None,
         }
     }
 }
@@ -172,6 +334,7 @@ struct Limits {
     melee: HashMap<u64, Bucket>,
     appearance: HashMap<u64, Bucket>,
     script: HashMap<u64, Bucket>,
+    admin: HashMap<u64, Bucket>,
 }
 
 impl Limits {
@@ -184,6 +347,7 @@ impl Limits {
         self.melee.remove(&player);
         self.appearance.remove(&player);
         self.script.remove(&player);
+        self.admin.remove(&player);
     }
 }
 
@@ -844,6 +1008,10 @@ pub struct ExtStats {
     pub script_events_rejected: u64,
     pub commands_run: u64,
     pub npc_engage_refused: u64,
+    /// Admin menu requests carried out, and requests refused (not an admin,
+    /// bad arguments, over the rate limit).
+    pub admin_requests: u64,
+    pub admin_refused: u64,
 }
 
 impl Extensions {
@@ -872,6 +1040,11 @@ impl Extensions {
 
     pub fn resource_names(&self) -> Vec<String> {
         self.scripts.resources.clone()
+    }
+
+    /// Running resources and the resources on disk that can be started.
+    pub fn resource_lists(&self) -> (Vec<String>, Vec<String>) {
+        (self.scripts.resources.clone(), self.available_resources())
     }
 
     /// Loads every resource in the resources folder (sorted by name) and starts
@@ -960,7 +1133,8 @@ impl Extensions {
     pub fn on_join(&mut self, world: &mut dyn World, player: u64, name: &str) -> Vec<Out> {
         let mut out = Vec::new();
         self.names.insert(player, name.to_string());
-        for (other, appearance) in &self.appearances {
+        self.tell_rights(&*world, player, false, &mut out);
+        for (other, appearance) in self.appearances.iter().filter(|_| !self.config.looks_by_interest) {
             if *other != player {
                 out.push(Out::To(
                     player,
@@ -1000,6 +1174,7 @@ impl Extensions {
                 id: player,
                 name: name.to_string(),
                 admin: false,
+                rights: 0,
                 position: Vec3::default(),
                 health: 0.0,
                 flags: 0,
@@ -1048,6 +1223,10 @@ impl Extensions {
             }
             ClientMessage::ScriptEvent { name, payload } if name == NPC_ENGAGE_EVENT => {
                 self.npc_engage(world, player, payload);
+                true
+            }
+            ClientMessage::ScriptEvent { name, payload } if name == ADMIN_EVENT => {
+                self.admin_request(world, player, payload, &mut out);
                 true
             }
             ClientMessage::ScriptEvent { name, payload } => {
@@ -1272,6 +1451,457 @@ impl Extensions {
         }
     }
 
+    /// The admin menu: a JSON request from an admin player, answered to that
+    /// player only. The server checks the admin flag on every request; the
+    /// client cannot ask for it.
+    fn admin_request(&mut self, world: &mut dyn World, player: u64, payload: &str, out: &mut Vec<Out>) {
+        let parsed = (|| -> Result<(u64, String, Vec<Value>), String> {
+            if payload.len() > MAX_SCRIPT_PAYLOAD {
+                return Err("request too large".into());
+            }
+            let value: Value = serde_json::from_str(payload).map_err(|_| "not JSON".to_string())?;
+            let Value::Array(mut items) = value else {
+                return Err("not a request array".into());
+            };
+            if items.len() < 2 {
+                return Err("request needs an id and an operation".into());
+            }
+            let id = items.remove(0).as_u64().ok_or("request id must be a number")?;
+            let op = items
+                .remove(0)
+                .as_str()
+                .map(str::to_string)
+                .ok_or("operation must be a string")?;
+            if op.is_empty() || op.len() > 32 {
+                return Err("bad operation name".into());
+            }
+            Ok((id, op, items))
+        })();
+        let (id, op, args) = match parsed {
+            Ok(parts) => parts,
+            Err(error) => {
+                self.stats.admin_refused += 1;
+                warn!(target: "ext", "admin request from player {player} refused: {error}");
+                // No trustworthy request id: answer 0 so a client can still show the error.
+                self.admin_reply(player, 0, Err(error), out);
+                return;
+            }
+        };
+        let (admin, rights, name) = world.player(player).map(|p| (p.admin, p.rights, p.name)).unwrap_or_default();
+        // Operations with a leading underscore are the server's own.
+        let refused = if !admin || op.starts_with('_') {
+            Some("this server does not mark you as an admin")
+        } else if rights::needed(&op).is_some_and(|right| rights & right == 0) {
+            Some("you are an admin here, but without the right to do this; the server owner can give it to you")
+        } else {
+            None
+        };
+        if let Some(refused) = refused {
+            self.stats.admin_refused += 1;
+            warn!(target: "ext", "admin request '{op}' from player {player} ({name}) refused: {refused}");
+            self.admin_reply(player, id, Err(refused.into()), out);
+            return;
+        }
+        if !Limits::allow(&mut self.limits.admin, player, ADMIN_BUCKET, ADMIN_REFILL_PER_SEC) {
+            self.stats.admin_refused += 1;
+            warn!(target: "ext", "admin {player} ({name}): {op} refused: too many requests");
+            self.admin_reply(player, id, Err("too many admin requests; wait a moment".into()), out);
+            return;
+        }
+        match self.admin_execute(world, player, &op, &args, out) {
+            Ok(data) => {
+                self.stats.admin_requests += 1;
+                info!(target: "ext", "admin {player} ({name}): {op} -> {data}");
+                if rights::needed(&op).is_some() {
+                    self.write_audit(&op, &args, &name);
+                }
+                self.admin_reply(player, id, Ok(data), out);
+            }
+            Err(error) => {
+                self.stats.admin_refused += 1;
+                info!(target: "ext", "admin {player} ({name}): {op} refused: {error}");
+                self.admin_reply(player, id, Err(error), out);
+            }
+        }
+    }
+
+    fn admin_reply(&mut self, player: u64, id: u64, result: Result<Value, String>, out: &mut Vec<Out>) {
+        let mut text = match result {
+            Ok(data) => serde_json::json!({"id": id, "ok": true, "data": data}).to_string(),
+            Err(error) => serde_json::json!({"id": id, "ok": false, "error": error}).to_string(),
+        };
+        if text.len() > MAX_SCRIPT_PAYLOAD {
+            text = serde_json::json!({"id": id, "ok": false, "error": "the server's answer is too large"}).to_string();
+        }
+        out.push(Out::To(
+            player,
+            ServerMessage::ScriptEvent {
+                name: ADMIN_REPLY_EVENT.to_string(),
+                payload: text,
+            },
+        ));
+    }
+
+    /// What an admin did in the game goes into the same list as what was done
+    /// on the website.
+    fn write_audit(&self, op: &str, args: &[Value], name: &str) {
+        let Some(path) = &self.config.audit_log else {
+            return;
+        };
+        let text = |value: Option<&Value>| match value {
+            Some(Value::String(text)) => clean_text(text, 48),
+            Some(value) => value.to_string(),
+            None => String::new(),
+        };
+        let more: Vec<String> = args.iter().skip(1).map(|value| text(Some(value))).collect();
+        let entry = serde_json::json!({
+            "timestamp_ms": std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|at| at.as_millis() as u64)
+                .unwrap_or(0),
+            "action": op,
+            "target": text(args.first()),
+            "reason": format!("{} [in the game: {name}]", if more.is_empty() { "admin menu".into() } else { more.join(" ") }),
+        });
+        let written = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .and_then(|mut file| std::io::Write::write_all(&mut file, format!("{entry}\n").as_bytes()));
+        if let Err(error) = written {
+            warn!(target: "ext", "audit log {}: {error}", path.display());
+        }
+    }
+
+    /// Tells a player's game which rights he has now: when he joins, and when
+    /// an owner changes them while he plays.
+    fn tell_rights(&self, world: &dyn World, player: u64, changed: bool, out: &mut Vec<Out>) {
+        let rights = world.player(player).map(|p| p.rights).unwrap_or(0);
+        if rights == 0 && !changed {
+            return;
+        }
+        out.push(Out::To(
+            player,
+            ServerMessage::ScriptEvent {
+                name: ADMIN_RIGHTS_EVENT.to_string(),
+                payload: serde_json::json!({"rights": rights, "changed": changed}).to_string(),
+            },
+        ));
+        if !changed {
+            return;
+        }
+        let text = if rights == 0 {
+            "You are no longer an admin on this server."
+        } else if rights & rights::TOOLS != 0 {
+            "You are an admin on this server now. F4 opens the menu; your controls are on its Server page. If F4 does nothing, join again."
+        } else {
+            "You are an admin on this server now. Your controls are on the Owners page of the website."
+        };
+        out.push(Out::To(
+            player,
+            ServerMessage::Event(WorldEvent::Chat {
+                from: 0,
+                name: "server".into(),
+                text: text.into(),
+            }),
+        ));
+    }
+
+    /// One admin operation. Every one returns the JSON shown to the admin in
+    /// the reply, or the reason it was refused. The loopback admin API calls
+    /// this too, for owners who manage the server from the website.
+    pub fn admin_execute(
+        &mut self,
+        world: &mut dyn World,
+        player: u64,
+        op: &str,
+        args: &[Value],
+        out: &mut Vec<Out>,
+    ) -> Result<Value, String> {
+        let world_json = |world: &dyn World| -> Value {
+            let world = world.admin_world();
+            serde_json::json!({
+                "day": world.day,
+                "clock": world.clock_seconds,
+                "weather": world.weather,
+                "revision": world.revision,
+            })
+        };
+        match op {
+            "status" => {
+                let me = world.player(player);
+                let running = self.scripts.resources.len();
+                let available = self.available_resources().len();
+                Ok(serde_json::json!({
+                    "server": world.admin_server_name(),
+                    "players": world.players().len(),
+                    "vehicles": world.admin_vehicles().len(),
+                    "tick": world.admin_tick(),
+                    "npcs": world.admin_npcs(),
+                    "allowlist": world.admin_allowlist(),
+                    "resources": running,
+                    "available": available,
+                    "world": world_json(&*world),
+                    "id": me.as_ref().map(|p| p.id).unwrap_or(player),
+                    "name": me.as_ref().map(|p| p.name.clone()).unwrap_or_default(),
+                }))
+            }
+            "players" => {
+                let offset = arg_u64(args, 0).unwrap_or(0) as usize;
+                let all = world.admin_players();
+                let total = all.len();
+                let page: Vec<Value> = all
+                    .into_iter()
+                    .skip(offset)
+                    .take(ADMIN_PAGE)
+                    .map(|p| {
+                        serde_json::json!([
+                            p.id,
+                            clean_text(&p.name, 24),
+                            p.admin,
+                            p.health.round() as i64,
+                            p.vehicle,
+                            p.seat
+                        ])
+                    })
+                    .collect();
+                Ok(serde_json::json!({"total": total, "offset": offset, "page": ADMIN_PAGE, "players": page}))
+            }
+            "kick" => {
+                let target = arg_u64(args, 0).ok_or("kick expects (player id)")?;
+                let Some(victim) = world.player(target) else {
+                    return Err("that player is not online".into());
+                };
+                world.kick(target, "kicked by a server administrator");
+                Ok(serde_json::json!({"kicked": target, "name": clean_text(&victim.name, 24)}))
+            }
+            "ban" => {
+                let target = arg_u64(args, 0).ok_or("ban expects (player id)")?;
+                if target == player {
+                    return Err("you cannot ban yourself".into());
+                }
+                let Some(victim) = world.player(target) else {
+                    return Err("that player is not online".into());
+                };
+                if !world.admin_ban(target) {
+                    return Err("the server did not ban that player".into());
+                }
+                Ok(serde_json::json!({"banned": target, "name": clean_text(&victim.name, 24)}))
+            }
+            "allow" | "block" => {
+                let name = clean_text(&arg_text(args, 0), crate::protocol::MAX_NAME_LEN);
+                if name.is_empty() {
+                    return Err(format!("{op} expects (player name)"));
+                }
+                let ok = if op == "allow" {
+                    world.admin_allow(&name)
+                } else {
+                    world.admin_block(&name)
+                };
+                if !ok {
+                    return Err("the server refused that name".into());
+                }
+                Ok(serde_json::json!({"name": name, "allowed": op == "allow"}))
+            }
+            "grant" => {
+                let target = arg_u64(args, 0).ok_or("grant expects (player id, amount)")?;
+                let amount = arg_i64(args, 1).ok_or("grant expects (player id, amount)")?;
+                if amount == 0 || !(-ADMIN_MAX_GRANT..=ADMIN_MAX_GRANT).contains(&amount) {
+                    return Err(format!("amount must be between -{ADMIN_MAX_GRANT} and {ADMIN_MAX_GRANT}"));
+                }
+                if world.player(target).is_none() {
+                    return Err("that player is not online".into());
+                }
+                if !world.admin_grant(target, amount) {
+                    return Err("the server refused the grant".into());
+                }
+                Ok(serde_json::json!({"player": target, "amount": amount}))
+            }
+            "allowlist" => {
+                let on = args
+                    .first()
+                    .and_then(Value::as_bool)
+                    .ok_or("allowlist expects (true or false)")?;
+                world.admin_set_allowlist(on);
+                Ok(serde_json::json!({"allowlist": on}))
+            }
+            "world" => Ok(world_json(&*world)),
+            "set_time" => {
+                let hour = arg_u64(args, 0).ok_or("set_time expects (hour, minute)")?;
+                let minute = arg_u64(args, 1).unwrap_or(0);
+                if hour > 23 || minute > 59 {
+                    return Err("time must be hour 0-23 and minute 0-59".into());
+                }
+                if !world.admin_set_time(hour as u32, minute as u32) {
+                    return Err("the server refused that time".into());
+                }
+                Ok(world_json(&*world))
+            }
+            "set_weather" => {
+                let index = arg_u64(args, 0).ok_or("set_weather expects (weather index)")?;
+                if index > 255 || !world.admin_set_weather(index as u8) {
+                    return Err("weather must be 0-8".into());
+                }
+                Ok(world_json(&*world))
+            }
+            "vehicles" => {
+                let offset = arg_u64(args, 0).unwrap_or(0) as usize;
+                let mut all = world.admin_vehicles();
+                all.sort_by_key(|v| v.id);
+                let total = all.len();
+                let page: Vec<Value> = all
+                    .into_iter()
+                    .skip(offset)
+                    .take(ADMIN_VEHICLE_PAGE)
+                    .map(|v| {
+                        let seats = v.occupants.iter().filter(|o| o.player != 0).count();
+                        serde_json::json!([
+                            v.id,
+                            format!("{:016x}", v.model),
+                            v.driver,
+                            v.owner,
+                            seats
+                        ])
+                    })
+                    .collect();
+                Ok(serde_json::json!({"total": total, "offset": offset, "page": ADMIN_VEHICLE_PAGE, "vehicles": page}))
+            }
+            "spawn_vehicle" => {
+                let model = match args.first() {
+                    Some(Value::Number(number)) => number.as_u64().unwrap_or(0),
+                    Some(Value::String(text)) => crate::protocol::parse_model_key(text).unwrap_or(0),
+                    _ => 0,
+                };
+                if model == 0 {
+                    return Err("spawn_vehicle expects (model key in hex or decimal)".into());
+                }
+                let at = world
+                    .player(player)
+                    .map(|p| p.position)
+                    .ok_or("your player is not in the world")?;
+                let vehicle = world
+                    .admin_spawn_vehicle(model, at)
+                    .ok_or("the server refused the spawn (vehicle limit or missing spawn)")?;
+                Ok(serde_json::json!({
+                    "vehicle": vehicle.id,
+                    "model": format!("{:016x}", vehicle.model),
+                }))
+            }
+            "remove_vehicle" => {
+                let id = arg_u64(args, 0).ok_or("remove_vehicle expects (vehicle id)")?;
+                if !world.admin_remove_vehicle(id) {
+                    return Err("there is no such vehicle".into());
+                }
+                Ok(serde_json::json!({"removed": id}))
+            }
+            "resources" => {
+                let running = self.scripts.resources.clone();
+                let available = self.available_resources();
+                let total_available = available.len();
+                let mut data = serde_json::json!({
+                    "running": running,
+                    "available": available,
+                    "total_available": total_available,
+                });
+                // Two lists of up to 32-character names must stay inside one
+                // reply: drop the tail of the longer list until it fits.
+                while data.to_string().len() > 560 {
+                    let trimmed = {
+                        let Some(running) = data.get_mut("running").and_then(Value::as_array_mut) else {
+                            break;
+                        };
+                        if running.len() > 1 {
+                            running.pop();
+                            true
+                        } else if let Some(available) = data.get_mut("available").and_then(Value::as_array_mut) {
+                            if available.len() > 1 {
+                                available.pop();
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    };
+                    if !trimmed {
+                        break;
+                    }
+                }
+                Ok(data)
+            }
+            "restart" => {
+                if world.admin_restart() {
+                    Ok(serde_json::json!({"restarting": true}))
+                } else {
+                    Err("this server cannot restart itself".into())
+                }
+            }
+            "stop" => {
+                if world.admin_stop() {
+                    Ok(serde_json::json!({"stopping": true}))
+                } else {
+                    Err("this server cannot stop itself".into())
+                }
+            }
+            "resource" => {
+                let action = arg_text(args, 0);
+                let name = arg_text(args, 1);
+                let available = self.available_resources();
+                match action.as_str() {
+                    "start" | "restart" => {
+                        if !available.iter().any(|n| *n == name) {
+                            return Err(format!("no resource named {name:?} in the resources folder"));
+                        }
+                        out.extend(self.start_resource(world, &name));
+                        if self.scripts.resources.iter().any(|n| *n == name) {
+                            Ok(serde_json::json!({
+                                "resource": name,
+                                "action": if action == "restart" { "restarted" } else { "started" },
+                            }))
+                        } else {
+                            Err(format!("{name} did not start; the server log has the script error"))
+                        }
+                    }
+                    "stop" => {
+                        if !self.scripts.resources.iter().any(|n| *n == name) {
+                            return Err(format!("resource {name:?} is not running"));
+                        }
+                        out.extend(self.stop_resource(world, &name));
+                        Ok(serde_json::json!({"resource": name, "action": "stopped"}))
+                    }
+                    _ => Err("resource expects (start|stop|restart, name)".into()),
+                }
+            }
+            // From the admin API only: this player's rights changed.
+            "_rights" if player == 0 => {
+                let target = arg_u64(args, 0).ok_or("_rights expects (player id)")?;
+                self.tell_rights(&*world, target, true, out);
+                Ok(Value::Null)
+            }
+            _ => Err(format!("unknown admin operation {op:?}")),
+        }
+    }
+
+    /// Resource folders on disk (a folder with `resource.json`, not starting
+    /// with `_` or `.`), sorted; what the admin menu can start.
+    fn available_resources(&self) -> Vec<String> {
+        let Some(dir) = self.config.resources_dir.clone() else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = match fs::read_dir(&dir) {
+            Ok(entries) => entries
+                .filter_map(Result::ok)
+                .filter(|entry| entry.path().join("resource.json").is_file())
+                .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
+                .filter(|name| !name.starts_with('_') && !name.starts_with('.'))
+                .collect(),
+            Err(_) => return Vec::new(),
+        };
+        names.sort();
+        names
+    }
+
     /// The scripts' answer goes out with a later `tick`.
     fn script_event(&mut self, player: u64, name: &str, payload: &str) {
         let args = if name.is_empty() || name.len() > MAX_SCRIPT_EVENT_NAME || payload.len() > MAX_SCRIPT_PAYLOAD {
@@ -1296,10 +1926,10 @@ impl Extensions {
 
     fn chat(&mut self, world: &mut dyn World, player: u64, text: &str, out: &mut Vec<Out>) -> bool {
         let text = text.trim();
-        let (admin, name) = world.player(player).map(|p| (p.admin, p.name)).unwrap_or_default();
+        let (rights, name) = world.player(player).map(|p| (p.rights, p.name)).unwrap_or_default();
         if let Some(command_line) = text.strip_prefix('/') {
             let command = command_line.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
-            if let Some(reply) = self.builtin_command(world, player, admin, &command, command_line, out) {
+            if let Some(reply) = self.builtin_command(world, player, rights, &command, command_line, out) {
                 out.push(Out::To(
                     player,
                     ServerMessage::Event(WorldEvent::Chat {
@@ -1311,7 +1941,7 @@ impl Extensions {
                 return true;
             }
             if let Some(info) = self.scripts.commands.get(&command).cloned() {
-                if info.restricted && !admin {
+                if info.restricted && rights & rights::IN_GAME == 0 {
                     out.push(Out::To(
                         player,
                         ServerMessage::Event(WorldEvent::Chat {
@@ -1349,7 +1979,7 @@ impl Extensions {
         &mut self,
         world: &mut dyn World,
         player: u64,
-        admin: bool,
+        rights: u16,
         command: &str,
         line: &str,
         out: &mut Vec<Out>,
@@ -1357,11 +1987,15 @@ impl Extensions {
         if !matches!(command, "resources" | "start" | "stop" | "restart") {
             return None;
         }
-        if !admin {
-            return Some(format!("/{command} is for server admins"));
+        if rights & rights::RESOURCES == 0 {
+            return Some(format!("/{command} is for server admins with the right to run resources"));
         }
         let target = line.split_whitespace().nth(1).unwrap_or("").to_string();
         info!(target: "ext", "admin {player} runs /{command} {target}");
+        if command != "resources" && !target.is_empty() {
+            let name = world.player(player).map(|p| p.name).unwrap_or_default();
+            self.write_audit("resource", &[Value::from(command), Value::from(target.clone())], &name);
+        }
         Some(match command {
             "resources" => {
                 let running = self.scripts.resources.clone();

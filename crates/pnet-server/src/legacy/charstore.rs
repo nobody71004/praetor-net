@@ -1,21 +1,31 @@
 //! Off-loop character persistence.
 //!
-//! The game loop only writes the latest row into a small map and wakes the
-//! writer. A dedicated thread owns every MariaDB call, so a slow or unavailable
+//! The game keeps every character in memory; that is what plays. The game loop
+//! only writes the latest row of a character into a small map and wakes a
+//! writer. Writer threads own every MariaDB call, so a slow or unavailable
 //! database cannot hold the state lock or stall a tick or a join.
 //!
-//! The map is keyed by account id, so a burst of saves for one account
-//! collapses to the newest row. Memory stays bounded by the number of
-//! characters, not by how long the database is down.
+//! A map is keyed by account id, so a burst of saves for one account collapses
+//! to the newest row. Memory stays bounded by the number of characters, not by
+//! how long the database is down.
+//!
+//! For 60,000 players (0.10.9): several writers, each with its own accounts,
+//! and up to a thousand characters in one transaction. One writer with one
+//! commit per character took minutes for one round of saves.
 
 use crate::database::{CharacterSave, Database};
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
 const RETRY: Duration = Duration::from_secs(2);
+const WRITERS: usize = 4;
+/// Characters in one transaction.
+const BATCH: usize = 1_000;
+/// Fewer than this go one by one, which also reports a refused row.
+const SMALL: usize = 16;
 
 #[derive(Default)]
 struct Pending {
@@ -30,11 +40,11 @@ struct Queue {
     signal: Condvar,
 }
 
-/// Handle for the character writer thread. `save` only updates the pending map
+/// Handle for the character writer threads. `save` only updates a pending map
 /// and never waits for MariaDB.
 pub struct CharacterStore {
-    queue: Arc<Queue>,
-    worker: Option<JoinHandle<()>>,
+    queues: Vec<Arc<Queue>>,
+    workers: Vec<JoinHandle<()>>,
 }
 
 fn lock_pending(queue: &Queue) -> std::sync::MutexGuard<'_, Pending> {
@@ -44,94 +54,140 @@ fn lock_pending(queue: &Queue) -> std::sync::MutexGuard<'_, Pending> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Writes one batch; returns what must be tried again.
+fn write(database: &Database, mut batch: Vec<CharacterSave>) -> Vec<CharacterSave> {
+    if batch.len() <= SMALL {
+        batch.retain(|save| match database.save(save) {
+            Ok(true) => false,
+            Ok(false) => {
+                warn!(
+                    "character save for {} (account {}) wrote no row; another row owns the name or is newer",
+                    save.name, save.account_id
+                );
+                false
+            }
+            Err(error) => {
+                warn!("character save failed for {}: {error}", save.name);
+                true
+            }
+        });
+        return batch;
+    }
+    // In key order, so two writers never wait for each other's rows in a circle.
+    batch.sort_unstable_by_key(|save| save.account_id);
+    for attempt in 1..=3 {
+        match database.save_many(&batch) {
+            Ok(()) => return Vec::new(),
+            Err(error) if attempt < 3 => {
+                tracing::debug!("character batch, attempt {attempt}: {error}");
+                thread::sleep(Duration::from_millis(20 * attempt));
+            }
+            Err(error) => warn!("{} character saves failed: {error}", batch.len()),
+        }
+    }
+    batch
+}
+
+fn run(database: Database, queue: Arc<Queue>, number: usize) {
+    loop {
+        let batch: Vec<CharacterSave> = {
+            let mut pending = lock_pending(&queue);
+            while pending.saves.is_empty() && !pending.closed {
+                pending = queue
+                    .signal
+                    .wait(pending)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+            if pending.closed && pending.saves.is_empty() {
+                break;
+            }
+            let batch: Vec<CharacterSave> = if pending.saves.len() <= BATCH {
+                std::mem::take(&mut pending.saves).into_values().collect()
+            } else {
+                let accounts: Vec<u64> = pending.saves.keys().take(BATCH).copied().collect();
+                accounts.iter().filter_map(|account| pending.saves.remove(account)).collect()
+            };
+            pending.writing = batch.iter().map(|save| save.account_id).collect();
+            batch
+        };
+        let count = batch.len();
+        let started = Instant::now();
+        let failed = write(&database, batch);
+        if started.elapsed() > Duration::from_secs(1) {
+            warn!("the character database is slow: {count} characters took {:.1} s", started.elapsed().as_secs_f32());
+        }
+        let mut pending = lock_pending(&queue);
+        pending.writing.clear();
+        // Try again in a moment, unless a newer row is waiting or the server
+        // stops: then progression.json has the values.
+        if !failed.is_empty() && !pending.closed {
+            for save in failed {
+                pending.saves.entry(save.account_id).or_insert(save);
+            }
+            drop(
+                queue
+                    .signal
+                    .wait_timeout_while(pending, RETRY, |pending| !pending.closed),
+            );
+        }
+    }
+    info!("character writer {number} stopped");
+}
+
 impl CharacterStore {
     pub fn start(database: Database) -> Self {
-        let queue = Arc::new(Queue {
-            pending: Mutex::new(Pending::default()),
-            signal: Condvar::new(),
-        });
-        let worker_queue = queue.clone();
-        let worker = thread::Builder::new()
-            .name("character-store".into())
-            .spawn(move || {
-                loop {
-                    let batch = {
-                        let mut pending = lock_pending(&worker_queue);
-                        while pending.saves.is_empty() && !pending.closed {
-                            pending = worker_queue
-                                .signal
-                                .wait(pending)
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        }
-                        if pending.closed && pending.saves.is_empty() {
-                            break;
-                        }
-                        let batch = std::mem::take(&mut pending.saves);
-                        pending.writing = batch.keys().copied().collect();
-                        batch
-                    };
-                    let mut failed = Vec::new();
-                    for (_, save) in batch {
-                        match database.save(&save) {
-                            Ok(true) => {}
-                            Ok(false) => warn!(
-                                "character save for {} (account {}) wrote no row; another row owns the name or is newer",
-                                save.name, save.account_id
-                            ),
-                            Err(error) => {
-                                warn!("character save failed for {}: {error}", save.name);
-                                failed.push(save);
-                            }
-                        }
-                    }
-                    let mut pending = lock_pending(&worker_queue);
-                    pending.writing.clear();
-                    // Try again in a moment, unless a newer row is waiting or
-                    // the server stops: then progression.json has the values.
-                    if !failed.is_empty() && !pending.closed {
-                        for save in failed {
-                            pending.saves.entry(save.account_id).or_insert(save);
-                        }
-                        drop(
-                            worker_queue
-                                .signal
-                                .wait_timeout_while(pending, RETRY, |pending| !pending.closed),
-                        );
-                    }
-                }
-                info!("character writer stopped");
+        let queues: Vec<Arc<Queue>> = (0..WRITERS)
+            .map(|_| {
+                Arc::new(Queue {
+                    pending: Mutex::new(Pending::default()),
+                    signal: Condvar::new(),
+                })
             })
-            .expect("spawn character writer");
-        Self {
-            queue,
-            worker: Some(worker),
-        }
+            .collect();
+        let workers = queues
+            .iter()
+            .enumerate()
+            .map(|(number, queue)| {
+                let (database, queue) = (database.clone(), queue.clone());
+                thread::Builder::new()
+                    .name(format!("character-store-{number}"))
+                    .spawn(move || run(database, queue, number))
+                    .expect("spawn character writer")
+            })
+            .collect();
+        Self { queues, workers }
     }
 
     /// Accounts with a save that is not in the database yet.
     pub fn unsaved(&self) -> Vec<u64> {
-        let pending = lock_pending(&self.queue);
-        let mut accounts: Vec<u64> = pending.saves.keys().copied().collect();
-        accounts.extend(&pending.writing);
+        let mut accounts = Vec::new();
+        for queue in &self.queues {
+            let pending = lock_pending(queue);
+            accounts.extend(pending.saves.keys());
+            accounts.extend(&pending.writing);
+        }
         accounts
     }
 
     /// Queue the newest row for this account. Older queued rows are replaced.
     pub fn save(&self, save: CharacterSave) {
-        let mut pending = lock_pending(&self.queue);
+        let queue = &self.queues[(save.account_id % self.queues.len() as u64) as usize];
+        let mut pending = lock_pending(queue);
+        let idle = pending.saves.is_empty();
         pending.saves.insert(save.account_id, save);
-        self.queue.signal.notify_one();
+        if idle {
+            queue.signal.notify_one();
+        }
     }
 }
 
 impl Drop for CharacterStore {
     fn drop(&mut self) {
-        {
-            let mut pending = lock_pending(&self.queue);
-            pending.closed = true;
+        for queue in &self.queues {
+            lock_pending(queue).closed = true;
+            queue.signal.notify_all();
         }
-        self.queue.signal.notify_all();
-        if let Some(worker) = self.worker.take() {
+        for worker in self.workers.drain(..) {
             let _ = worker.join();
         }
     }

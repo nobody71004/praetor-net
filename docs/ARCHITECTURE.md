@@ -208,31 +208,31 @@ end to end.
 
 ## Scale-out
 
-* One process = one shard = up to 8,192 sessions.
-* Run one shard per UDP port (or one process per core/area) and point clients
-  at the nearest one.
-* Multi-zone prototype: `pnet-server gateway` keeps client connections while
-  `pnet-server zone` processes own rectangular map regions, transfer live
-  player/vehicle/occupant state across borders, and merge protocol-10 state
-  frames at the gateway. Zones can optionally load the same progression backup
-  and account/character database as `serve`; the gateway forwards the client's
-  session token on join. Zone RPC uses an HMAC-SHA256 challenge-response
-  handshake, per-frame sequence MACs and separate gateway and peer keys with
-  role permissions; payloads are authenticated but not encrypted. The gateway
-  can serve a loopback admin endpoint that forwards player, kick, ban and
-  character requests to the zones. Client messages go to the zones in batches
-  from one forwarder thread per zone, never as a blocking call on the packet
-  loop, and the merged view is rebuilt once per new zone state with a grid
-  index. See [ZONE_SERVERS.md](ZONE_SERVERS.md).
-* On Linux, `SO_REUSEPORT` can spread several sockets over one port, but the
-  session table then has to be partitioned by a consistent hash; this build does
-  not implement that.
-* The world is per shard. For a seamless city, run shards as cells of one
-  region: the rendezvous plans a dynamic cell map (split, merge, rebalance,
-  failover), each shard hands players off at the border in two phases, ghosts
-  its border players to its neighbours, and applies cross-border events
-  exactly once. Viewers get prioritized snapshots (interest management, LOD
-  tiers, bounded staleness, protected baselines). See [SCALE.md](SCALE.md).
+* `pnet-server serve` runs a cluster: a gateway with the client sessions and a
+  zone process per part of the map. Zones hand live players, cars and occupants
+  to each other at the borders, the borders follow the players, and the gateway
+  merges the zones into one world for its snapshots.
+* One UDP front is one packet loop with up to 8,192 sessions. A gateway has 1 to
+  16 fronts. On Linux they share one port (`SO_REUSEPORT`): the kernel picks the
+  front by the client's address, so no session table is shared. A client whose
+  address changes reaches another front, which does not know it, and joins
+  again.
+* Zone RPC is TCP with a mutual HMAC-SHA256 handshake, separate gateway and peer
+  keys, and ChaCha20-Poly1305 frames with a sequence number. Client messages go
+  to the zones in batches from one thread per zone, never as a blocking call on
+  a packet loop.
+* The gateway runs what belongs to the whole server: voice, looks, scripts, chat
+  commands, the admin menu, accounts and the admin API.
+* The game plays from memory; characters go to the database in batches behind it.
+* `serve --legacy` is one process with one world and up to 8,192 sessions.
+
+See [ZONE_SERVERS.md](ZONE_SERVERS.md).
+* Shards as cells of one region are the other way to scale: the rendezvous plans a
+  dynamic cell map (split, merge, rebalance, failover), each shard hands players
+  off at the border in two phases, ghosts its border players to its neighbours,
+  and applies cross-border events exactly once. Viewers get prioritized snapshots
+  (interest management, LOD tiers, bounded staleness, protected baselines). See
+  [SCALE.md](SCALE.md).
 
 ## Boundaries
 

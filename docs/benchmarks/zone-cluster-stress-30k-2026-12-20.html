@@ -1,0 +1,280 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LeonidaMP stress test: zone cluster vs stock PNET vs GNS</title>
+<meta name="claude:search" content="A load-test report comparing a zone-clustered game server with a single-process server and a legacy GameNetworkingSockets server, from 250 to 30,000 bots that run across a map and drive cars. Interactive line charts of snapshot rate, sync, CPU, round trip and border crossings, with hover tooltips, a thread CPU breakdown, an in-game screenshot and a table of every step. A benchmark dashboard for multiplayer netcode.">
+<style>
+.viz-root {
+  color-scheme: light;
+  --page: #f9f9f9; --surface-1: #ffffff; --text-primary: #191919; --text-secondary: #666666;
+  --grid: #e7e7e7; --axis: #c2c2c2; --ring: rgba(11,11,11,0.10);
+  --series-1: #257de0; --series-2: #f47230; --series-3: #00b894; --series-1-earlier: #84b9f3;
+}
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) .viz-root {
+    color-scheme: dark;
+    --page: #0b0b0b; --surface-1: #191919; --text-primary: #efefef; --text-secondary: #9c9c9c;
+    --grid: #303030; --axis: #474747; --ring: rgba(255,255,255,0.10);
+    --series-1: #338ced; --series-2: #e76624; --series-3: #00a888; --series-1-earlier: #1757ac;
+  }
+}
+:root[data-theme="dark"] .viz-root {
+  color-scheme: dark;
+  --page: #0b0b0b; --surface-1: #191919; --text-primary: #efefef; --text-secondary: #9c9c9c;
+  --grid: #303030; --axis: #474747; --ring: rgba(255,255,255,0.10);
+  --series-1: #338ced; --series-2: #e76624; --series-3: #00a888; --series-1-earlier: #1757ac;
+}
+* { box-sizing: border-box; }
+body { margin: 0; }
+.viz-root { background: var(--page); color: var(--text-primary); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; padding: 28px 32px 48px; min-height: 100vh; }
+h1 { font-size: 24px; font-weight: 600; margin: 0 0 6px; letter-spacing: -0.01em; }
+.sub { color: var(--text-secondary); max-width: 1100px; margin: 0 0 18px; }
+.legend { display: flex; flex-wrap: wrap; gap: 8px 22px; margin: 0 0 20px; }
+.legend span { display: inline-flex; align-items: center; gap: 8px; color: var(--text-secondary); }
+.legend i { width: 18px; height: 3px; border-radius: 2px; display: inline-block; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; margin: 0 0 22px; }
+.tile { background: var(--surface-1); border-radius: 12px; box-shadow: 0 0 0 1px var(--ring); padding: 14px 16px; }
+.tile b { display: block; font-size: 26px; font-weight: 600; letter-spacing: -0.01em; }
+.tile span { color: var(--text-secondary); font-size: 13px; }
+.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 16px; }
+.card { background: var(--surface-1); border-radius: 12px; box-shadow: 0 0 0 1px var(--ring); padding: 16px 16px 10px; position: relative; }
+.two { margin-top: 16px; }
+.card img { width: 100%; border-radius: 8px; display: block; margin: 8px 0 4px; }
+.bars .row { display: grid; grid-template-columns: 150px 1fr 120px; align-items: center; gap: 10px; font-size: 12.5px; margin: 6px 0; }
+.bars .track { height: 14px; background: var(--grid); border-radius: 4px; overflow: hidden; display: flex; }
+.bars .user { background: var(--series-1); height: 100%; }
+.bars .kern { background: var(--series-1-earlier); height: 100%; border-left: 2px solid var(--surface-1); }
+.bars .v { color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.kv { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px 16px; margin-top: 8px; font-size: 12.5px; }
+.kv b { display: block; font-size: 18px; font-weight: 600; }
+.kv span { color: var(--text-secondary); }
+.card h2 { font-size: 15px; font-weight: 600; margin: 0 0 2px; }
+.card p { margin: 0 0 6px; color: var(--text-secondary); font-size: 12.5px; }
+svg { display: block; width: 100%; height: auto; overflow: visible; }
+svg text { fill: var(--text-secondary); font-size: 11px; font-variant-numeric: tabular-nums; }
+svg .lbl { fill: var(--text-primary); font-size: 11px; }
+.tip { position: absolute; pointer-events: none; background: var(--surface-1); box-shadow: 0 0 0 1px var(--ring), 0 6px 18px rgba(0,0,0,.14); border-radius: 8px; padding: 8px 10px; font-size: 12px; display: none; min-width: 170px; z-index: 5; }
+.tip .row { display: flex; align-items: center; gap: 8px; }
+.tip .row i { width: 12px; height: 2px; border-radius: 1px; }
+.tip .row b { font-weight: 600; min-width: 54px; }
+.tip .row span { color: var(--text-secondary); }
+.tip .hd { color: var(--text-secondary); margin-bottom: 4px; }
+details { margin-top: 22px; background: var(--surface-1); border-radius: 12px; box-shadow: 0 0 0 1px var(--ring); padding: 12px 16px; }
+summary { cursor: pointer; font-weight: 600; }
+table { border-collapse: collapse; width: 100%; margin-top: 10px; font-variant-numeric: tabular-nums; font-size: 12.5px; }
+th, td { text-align: right; padding: 5px 8px; border-bottom: 1px solid var(--grid); white-space: nowrap; }
+th:first-child, td:first-child, th:nth-child(2), td:nth-child(2) { text-align: left; }
+th { color: var(--text-secondary); font-weight: 500; }
+.notes { color: var(--text-secondary); font-size: 13px; max-width: 1100px; margin-top: 18px; }
+.notes li { margin: 4px 0; }
+.theme { position: absolute; top: 24px; right: 32px; background: var(--surface-1); color: var(--text-primary); border: 0; box-shadow: 0 0 0 1px var(--ring); border-radius: 8px; padding: 6px 10px; cursor: pointer; font: inherit; }
+</style>
+</head>
+<body>
+<div class="viz-root" id="root">
+<button class="theme" id="theme" type="button">Theme</button>
+<h1>LeonidaMP stress test: zone cluster vs stock PNET vs GNS</h1>
+<p class="sub">20 December 2026, LeonidaMP VPS (2x Xeon E5-2680 v4, 56 threads, shared). The bots run on the same box at nice 10 and use protocol 10 with 10 inputs a second. Every bot runs between waypoints over a 12 x 14 km map; 400 of them run around the corner where the cluster&#x27;s 4 zones meet. 15% claim a car and drive at 9-38 m/s. Dashed light blue: the same cluster with bots strolling in place, earlier the same day.</p>
+<div class="legend" id="legend"></div>
+<div class="tiles" id="tiles"></div>
+<div class="grid" id="charts"></div>
+<div class="grid two" id="extra"></div>
+<details><summary>Every measured step (table)</summary><div id="table"></div></details>
+<ul class="notes" id="notes"></ul>
+</div>
+<script>
+const ROWS = [{"system": "cluster", "clients": 30000, "connected": 30000, "welcomed": 30000, "synced": 30000, "hz_avg": 6.7115426553706685, "hz_p05": 6.1327772767298745, "hz_p50": 6.648332790164544, "below_15hz": 30000, "gap_p50_ms": 1262, "gap_max_ms": 6546, "rtt_p50_ms": 175, "rtt_p95_ms": 312, "down_kbps": 36.90396660983482, "server_cores": 25.0, "bots_cores": 20.57, "ramp_ms": 9691, "machine_busy_cores": 53.5, "gateway_kernel_pct": 24.0, "gateway_threads": {"pnet-snapshot": {"threads": 40, "cores": 11.52, "kernel_pct": 24.1}, "gateway-front": {"threads": 7, "cores": 4.36, "kernel_pct": 24.6}, "zone-poll": {"threads": 4, "cores": 1.49, "kernel_pct": 2.4}, "pnet-receive": {"threads": 8, "cores": 1.42, "kernel_pct": 67.4}, "zone-forward": {"threads": 4, "cores": 1.02, "kernel_pct": 8.2}, "cluster-merger": {"threads": 1, "cores": 0.78, "kernel_pct": 1.3}, "pnet-server": {"threads": 13, "cores": 0.64, "kernel_pct": 25.6}}, "roam": true, "drivers": 4406, "driving": 4406, "claims_refused": 0, "travelled_km": 275060.78647368244, "handoffs_per_s": 25.3, "targeted_frames_per_s": 987.5, "broadcast_frames_per_s": 0.1, "vehicles": 4406}, {"system": "cluster", "clients": 24000, "connected": 24000, "welcomed": 24000, "synced": 24000, "hz_avg": 9.338546056526607, "hz_p05": 8.344432647178284, "hz_p50": 8.811098654077735, "below_15hz": 24000, "gap_p50_ms": 437, "gap_max_ms": 1382, "rtt_p50_ms": 118, "rtt_p95_ms": 163, "down_kbps": 50.485369009531425, "server_cores": 25.84, "bots_cores": 19.44, "ramp_ms": 8478, "machine_busy_cores": 52.7, "gateway_kernel_pct": 25.2, "gateway_threads": {"pnet-snapshot": {"threads": 40, "cores": 12.79, "kernel_pct": 25.3}, "gateway-front": {"threads": 7, "cores": 4.42, "kernel_pct": 26.0}, "zone-poll": {"threads": 4, "cores": 1.39, "kernel_pct": 2.8}, "pnet-receive": {"threads": 8, "cores": 1.37, "kernel_pct": 67.4}, "zone-forward": {"threads": 4, "cores": 0.89, "kernel_pct": 10.8}, "cluster-merger": {"threads": 1, "cores": 0.82, "kernel_pct": 1.0}, "pnet-server": {"threads": 13, "cores": 0.63, "kernel_pct": 27.5}}, "roam": true, "drivers": 3533, "driving": 3533, "claims_refused": 0, "travelled_km": 14883.238372183143, "handoffs_per_s": 27.0, "targeted_frames_per_s": 11763.2, "broadcast_frames_per_s": 0.1, "vehicles": 7939}, {"system": "cluster", "clients": 16000, "connected": 16000, "welcomed": 16000, "synced": 16000, "hz_avg": 19.677952471390203, "hz_p05": 19.33319657674515, "hz_p50": 19.722082714783124, "below_15hz": 0, "gap_p50_ms": 170, "gap_max_ms": 495, "rtt_p50_ms": 52, "rtt_p95_ms": 115, "down_kbps": 68.78184321016842, "server_cores": 26.01, "bots_cores": 17.92, "ramp_ms": 4662, "machine_busy_cores": 51.1, "gateway_kernel_pct": 29.9, "gateway_threads": {"pnet-snapshot": {"threads": 40, "cores": 14.09, "kernel_pct": 32.2}, "gateway-front": {"threads": 7, "cores": 4.17, "kernel_pct": 28.5}, "zone-poll": {"threads": 4, "cores": 1.39, "kernel_pct": 3.2}, "pnet-receive": {"threads": 8, "cores": 1.28, "kernel_pct": 64.1}, "cluster-merger": {"threads": 1, "cores": 0.87, "kernel_pct": 0.7}, "zone-forward": {"threads": 4, "cores": 0.62, "kernel_pct": 17.0}, "pnet-server": {"threads": 13, "cores": 0.61, "kernel_pct": 28.4}}, "roam": true, "drivers": 2340, "driving": 2340, "claims_refused": 0, "travelled_km": 9681.388991945634, "handoffs_per_s": 22.1, "targeted_frames_per_s": 6571.9, "broadcast_frames_per_s": 0.0, "vehicles": 10279}, {"system": "cluster", "clients": 8000, "connected": 8000, "welcomed": 8000, "synced": 8000, "hz_avg": 19.998223937771296, "hz_p05": 19.988861450622974, "hz_p50": 19.99997254648213, "below_15hz": 0, "gap_p50_ms": 77, "gap_max_ms": 225, "rtt_p50_ms": 27, "rtt_p95_ms": 34, "down_kbps": 42.83671694343502, "server_cores": 11.05, "bots_cores": 7.09, "ramp_ms": 2353, "machine_busy_cores": 23.5, "gateway_kernel_pct": 31.0, "gateway_threads": {"pnet-snapshot": {"threads": 40, "cores": 4.39, "kernel_pct": 36.7}, "gateway-front": {"threads": 7, "cores": 1.75, "kernel_pct": 30.2}, "pnet-receive": {"threads": 8, "cores": 1.02, "kernel_pct": 55.9}, "zone-poll": {"threads": 4, "cores": 0.97, "kernel_pct": 4.4}, "cluster-merger": {"threads": 1, "cores": 0.67, "kernel_pct": 0.2}, "zone-forward": {"threads": 4, "cores": 0.31, "kernel_pct": 24.7}, "pnet-server": {"threads": 13, "cores": 0.3, "kernel_pct": 31.5}}, "roam": true, "drivers": 1156, "driving": 1156, "claims_refused": 0, "travelled_km": 4690.025871989764, "handoffs_per_s": 19.0, "targeted_frames_per_s": 1857.4, "broadcast_frames_per_s": 0.0, "vehicles": 11435}, {"system": "cluster", "clients": 4000, "connected": 4000, "welcomed": 4000, "synced": 4000, "hz_avg": 19.999770064248363, "hz_p05": 19.988867298247026, "hz_p50": 19.999978397356667, "below_15hz": 0, "gap_p50_ms": 72, "gap_max_ms": 209, "rtt_p50_ms": 25, "rtt_p95_ms": 26, "down_kbps": 32.97131385325153, "server_cores": 6.61, "bots_cores": 3.22, "ramp_ms": 1352, "machine_busy_cores": 14.3, "gateway_kernel_pct": 29.5, "gateway_threads": {"pnet-snapshot": {"threads": 40, "cores": 2.01, "kernel_pct": 37.2}, "gateway-front": {"threads": 7, "cores": 1.03, "kernel_pct": 32.4}, "zone-poll": {"threads": 4, "cores": 0.81, "kernel_pct": 4.9}, "pnet-receive": {"threads": 8, "cores": 0.67, "kernel_pct": 52.2}, "cluster-merger": {"threads": 1, "cores": 0.51, "kernel_pct": 0.1}, "zone-forward": {"threads": 4, "cores": 0.19, "kernel_pct": 34.2}, "pnet-server": {"threads": 13, "cores": 0.14, "kernel_pct": 33.0}}, "roam": true, "drivers": 559, "driving": 559, "claims_refused": 0, "travelled_km": 2264.3719153269158, "handoffs_per_s": 14.3, "targeted_frames_per_s": 542.8, "broadcast_frames_per_s": 0.0, "vehicles": 11994}, {"system": "cluster", "clients": 2000, "connected": 2000, "welcomed": 2000, "synced": 2000, "hz_avg": 19.998998009601422, "hz_p05": 19.98887024127184, "hz_p50": 19.999981342017406, "below_15hz": 0, "gap_p50_ms": 66, "gap_max_ms": 197, "rtt_p50_ms": 22, "rtt_p95_ms": 25, "down_kbps": 35.22114349775079, "server_cores": 4.69, "bots_cores": 1.71, "ramp_ms": 1351, "machine_busy_cores": 10.8, "gateway_kernel_pct": 27.1, "gateway_threads": {"pnet-snapshot": {"threads": 40, "cores": 0.9, "kernel_pct": 34.7}, "gateway-front": {"threads": 7, "cores": 0.8, "kernel_pct": 32.3}, "zone-poll": {"threads": 4, "cores": 0.72, "kernel_pct": 5.4}, "pnet-receive": {"threads": 8, "cores": 0.57, "kernel_pct": 51.4}, "cluster-merger": {"threads": 1, "cores": 0.45, "kernel_pct": 0.1}, "zone-forward": {"threads": 4, "cores": 0.13, "kernel_pct": 41.8}, "pnet-server": {"threads": 13, "cores": 0.11, "kernel_pct": 34.2}}, "roam": true, "drivers": 280, "driving": 280, "claims_refused": 0, "travelled_km": 1085.6031568562016, "handoffs_per_s": 13.3, "targeted_frames_per_s": 250.1, "broadcast_frames_per_s": 0.0, "vehicles": 12274}, {"system": "cluster", "clients": 1000, "connected": 1000, "welcomed": 1000, "synced": 1000, "hz_avg": 19.997974049740073, "hz_p05": 19.98886295045193, "hz_p50": 19.99997404714479, "below_15hz": 0, "gap_p50_ms": 66, "gap_max_ms": 109, "rtt_p50_ms": 21, "rtt_p95_ms": 23, "down_kbps": 51.62244581241998, "server_cores": 3.75, "bots_cores": 1.13, "ramp_ms": 1351, "machine_busy_cores": 15.1, "gateway_kernel_pct": 27.3, "gateway_threads": {"gateway-front": {"threads": 7, "cores": 0.82, "kernel_pct": 33.4}, "pnet-receive": {"threads": 8, "cores": 0.56, "kernel_pct": 51.1}, "zone-poll": {"threads": 4, "cores": 0.53, "kernel_pct": 7.0}, "pnet-snapshot": {"threads": 40, "cores": 0.44, "kernel_pct": 27.7}, "cluster-merger": {"threads": 1, "cores": 0.42, "kernel_pct": 0.1}, "zone-forward": {"threads": 4, "cores": 0.12, "kernel_pct": 50.6}, "pnet-server": {"threads": 13, "cores": 0.11, "kernel_pct": 35.3}}, "roam": true, "drivers": 129, "driving": 129, "claims_refused": 0, "travelled_km": 481.72230922739203, "handoffs_per_s": 12.6, "targeted_frames_per_s": 569.8, "broadcast_frames_per_s": 0.0, "vehicles": 12403}, {"system": "stock_pnet", "clients": 8000, "connected": 8000, "welcomed": 7968, "synced": 7937, "hz_avg": 1.868243532887228, "hz_p05": 0.0, "hz_p50": 0.0, "below_15hz": 8000, "gap_p50_ms": 119993, "gap_max_ms": 120016, "rtt_p50_ms": 159, "rtt_p95_ms": 857, "down_kbps": 2.5672281055317328, "server_cores": 1.34, "bots_cores": 2.73, "ramp_ms": 360003, "machine_busy_cores": 8.6, "gateway_kernel_pct": 48.5, "gateway_threads": {"pnet-server": {"threads": 1, "cores": 0.47, "kernel_pct": 47.7}, "pnet-receive": {"threads": 1, "cores": 0.31, "kernel_pct": 50.6}}, "roam": true, "drivers": 1156, "driving": 1142, "claims_refused": 0, "travelled_km": 13435.310207887222}, {"system": "stock_pnet", "clients": 4000, "connected": 4000, "welcomed": 4000, "synced": 4000, "hz_avg": 18.381521154444425, "hz_p05": 18.31108791035236, "hz_p50": 18.377754492550242, "below_15hz": 0, "gap_p50_ms": 1497, "gap_max_ms": 2586, "rtt_p50_ms": 22, "rtt_p95_ms": 42, "down_kbps": 30.43800416736745, "server_cores": 4.65, "bots_cores": 2.57, "ramp_ms": 146458, "machine_busy_cores": 11.7, "gateway_kernel_pct": 31.7, "gateway_threads": {"pnet-server": {"threads": 1, "cores": 0.8, "kernel_pct": 26.6}, "pnet-receive": {"threads": 1, "cores": 0.21, "kernel_pct": 51.2}}, "roam": true, "drivers": 559, "driving": 559, "claims_refused": 0, "travelled_km": 4006.824878702209}, {"system": "stock_pnet", "clients": 2000, "connected": 2000, "welcomed": 2000, "synced": 2000, "hz_avg": 19.933680819629544, "hz_p05": 19.922197500545987, "hz_p50": 19.933308597869214, "below_15hz": 0, "gap_p50_ms": 178, "gap_max_ms": 241, "rtt_p50_ms": 21, "rtt_p95_ms": 23, "down_kbps": 39.243701079833066, "server_cores": 1.72, "bots_cores": 1.53, "ramp_ms": 67346, "machine_busy_cores": 7.7, "gateway_kernel_pct": 33.0, "gateway_threads": {"pnet-server": {"threads": 1, "cores": 0.35, "kernel_pct": 24.4}, "pnet-receive": {"threads": 1, "cores": 0.16, "kernel_pct": 52.0}}, "roam": true, "drivers": 280, "driving": 280, "claims_refused": 0, "travelled_km": 1435.730647441566}, {"system": "stock_pnet", "clients": 1000, "connected": 1000, "welcomed": 1000, "synced": 1000, "hz_avg": 19.985543055746103, "hz_p05": 19.977754176058994, "hz_p50": 19.988865274043455, "below_15hz": 0, "gap_p50_ms": 102, "gap_max_ms": 145, "rtt_p50_ms": 21, "rtt_p95_ms": 23, "down_kbps": 60.78021468314327, "server_cores": 0.99, "bots_cores": 0.84, "ramp_ms": 33255, "machine_busy_cores": 6.4, "gateway_kernel_pct": 35.6, "gateway_threads": {"pnet-server": {"threads": 1, "cores": 0.21, "kernel_pct": 27.3}, "pnet-receive": {"threads": 1, "cores": 0.1, "kernel_pct": 54.5}}, "roam": true, "drivers": 129, "driving": 129, "claims_refused": 0, "travelled_km": 563.938440482609}, {"system": "gns", "clients": 2000, "connected": 1670, "welcomed": 1670, "synced": 1235, "hz_avg": 0.17, "hz_p05": 0.0, "hz_p50": 0.03, "below_15hz": 2000, "gap_p50_ms": 47991, "gap_max_ms": 90087, "server_cores": 1.1, "bots_cores": 24.56, "machine_busy_cores": 27.5, "roam": true, "drivers": 288, "driving": 80, "claims_refused": 34, "travelled_km": 725.8, "disconnected": 765}, {"system": "gns", "clients": 1000, "connected": 991, "welcomed": 991, "synced": 967, "hz_avg": 3.56, "hz_p05": 0.0, "hz_p50": 4.8, "below_15hz": 1000, "gap_p50_ms": 38298, "gap_max_ms": 64804, "server_cores": 1.48, "bots_cores": 2.96, "machine_busy_cores": 8.4, "roam": true, "drivers": 142, "driving": 100, "claims_refused": 79, "travelled_km": 699.9, "disconnected": 33}, {"system": "gns", "clients": 500, "connected": 500, "welcomed": 500, "synced": 500, "hz_avg": 20.0, "hz_p05": 20.0, "hz_p50": 20.0, "below_15hz": 0, "gap_p50_ms": 80, "gap_max_ms": 100, "server_cores": 1.08, "bots_cores": 1.55, "machine_busy_cores": 6.9, "roam": true, "drivers": 72, "driving": 67, "claims_refused": 33, "travelled_km": 454.3, "disconnected": 0}, {"system": "gns", "clients": 250, "connected": 250, "welcomed": 250, "synced": 250, "hz_avg": 20.0, "hz_p05": 20.0, "hz_p50": 20.0, "below_15hz": 0, "gap_p50_ms": 60, "gap_max_ms": 80, "server_cores": 0.36, "bots_cores": 0.64, "machine_busy_cores": 5.3, "roam": true, "drivers": 36, "driving": 36, "claims_refused": 0, "travelled_km": 239.2, "disconnected": 0}, {"system": "cluster_still", "clients": 30000, "connected": 30000, "welcomed": 30000, "synced": 30000, "hz_avg": 10.184221349959577, "hz_p05": 9.113331293374879, "hz_p50": 10.258886592505519, "below_15hz": 30000, "gap_p50_ms": 311, "gap_max_ms": 455, "rtt_p50_ms": 132, "rtt_p95_ms": 178, "down_kbps": 49.23242442972408, "server_cores": 26.17, "bots_cores": 20.14, "ramp_ms": 10782, "machine_busy_cores": 53.4, "gateway_kernel_pct": 31.3, "gateway_threads": {"pnet-snapshot": {"threads": 40, "cores": 12.3, "kernel_pct": 35.2}, "gateway-front": {"threads": 7, "cores": 4.56, "kernel_pct": 29.3}, "zone-poll": {"threads": 4, "cores": 1.48, "kernel_pct": 2.6}, "pnet-receive": {"threads": 8, "cores": 1.41, "kernel_pct": 67.1}, "zone-forward": {"threads": 4, "cores": 1.02, "kernel_pct": 9.1}, "cluster-merger": {"threads": 1, "cores": 0.79, "kernel_pct": 0.8}, "pnet-server": {"threads": 13, "cores": 0.65, "kernel_pct": 30.9}}}, {"system": "cluster_still", "clients": 24000, "connected": 24000, "welcomed": 24000, "synced": 24000, "hz_avg": 16.05815277680726, "hz_p05": 14.066437129607822, "hz_p50": 16.288623090051395, "below_15hz": 9000, "gap_p50_ms": 207, "gap_max_ms": 369, "rtt_p50_ms": 69, "rtt_p95_ms": 147, "down_kbps": 67.0088442415087, "server_cores": 26.56, "bots_cores": 19.68, "ramp_ms": 7472, "machine_busy_cores": 53.5, "gateway_kernel_pct": 34.2, "gateway_threads": {"pnet-snapshot": {"threads": 40, "cores": 13.59, "kernel_pct": 38.6}, "gateway-front": {"threads": 7, "cores": 4.41, "kernel_pct": 31.1}, "zone-poll": {"threads": 4, "cores": 1.41, "kernel_pct": 3.0}, "pnet-receive": {"threads": 8, "cores": 1.3, "kernel_pct": 67.0}, "zone-forward": {"threads": 4, "cores": 0.83, "kernel_pct": 12.4}, "cluster-merger": {"threads": 1, "cores": 0.76, "kernel_pct": 1.1}, "pnet-server": {"threads": 13, "cores": 0.64, "kernel_pct": 32.0}}}, {"system": "cluster_still", "clients": 16000, "connected": 16000, "welcomed": 16000, "synced": 16000, "hz_avg": 20.00115300760312, "hz_p05": 19.988862745899503, "hz_p50": 19.999973842478656, "below_15hz": 0, "gap_p50_ms": 95, "gap_max_ms": 161, "rtt_p50_ms": 32, "rtt_p95_ms": 48, "down_kbps": 56.57771832548171, "server_cores": 17.91, "bots_cores": 11.28, "ramp_ms": 5108, "machine_busy_cores": 34.9, "gateway_kernel_pct": 40.6, "gateway_threads": {"pnet-snapshot": {"threads": 40, "cores": 8.61, "kernel_pct": 48.1}, "gateway-front": {"threads": 7, "cores": 3.06, "kernel_pct": 36.5}, "pnet-receive": {"threads": 8, "cores": 1.25, "kernel_pct": 59.5}, "zone-poll": {"threads": 4, "cores": 1.01, "kernel_pct": 4.4}, "cluster-merger": {"threads": 1, "cores": 0.63, "kernel_pct": 0.3}, "zone-forward": {"threads": 4, "cores": 0.5, "kernel_pct": 19.5}, "pnet-server": {"threads": 13, "cores": 0.44, "kernel_pct": 35.6}}}, {"system": "cluster_still", "clients": 8000, "connected": 8000, "welcomed": 8000, "synced": 8000, "hz_avg": 19.999875099967976, "hz_p05": 19.98885845007734, "hz_p50": 19.999969544268602, "below_15hz": 0, "gap_p50_ms": 75, "gap_max_ms": 103, "rtt_p50_ms": 24, "rtt_p95_ms": 29, "down_kbps": 35.42718337410102, "server_cores": 7.77, "bots_cores": 4.71, "ramp_ms": 2153, "machine_busy_cores": 17.2, "gateway_kernel_pct": 44.0, "gateway_threads": {"pnet-snapshot": {"threads": 40, "cores": 2.99, "kernel_pct": 54.5}, "gateway-front": {"threads": 7, "cores": 1.46, "kernel_pct": 38.6}, "pnet-receive": {"threads": 8, "cores": 0.91, "kernel_pct": 55.7}, "zone-poll": {"threads": 4, "cores": 0.52, "kernel_pct": 7.4}, "zone-forward": {"threads": 4, "cores": 0.28, "kernel_pct": 27.1}, "cluster-merger": {"threads": 1, "cores": 0.21, "kernel_pct": 0.3}, "pnet-server": {"threads": 13, "cores": 0.18, "kernel_pct": 39.5}}}, {"system": "cluster_still", "clients": 4000, "connected": 4000, "welcomed": 4000, "synced": 4000, "hz_avg": 19.99994779565557, "hz_p05": 19.988850594693115, "hz_p50": 19.99996168451785, "below_15hz": 0, "gap_p50_ms": 70, "gap_max_ms": 115, "rtt_p50_ms": 22, "rtt_p95_ms": 27, "down_kbps": 28.0798662274385, "server_cores": 4.42, "bots_cores": 2.05, "ramp_ms": 1354, "machine_busy_cores": 11.0, "gateway_kernel_pct": 43.4, "gateway_threads": {"pnet-snapshot": {"threads": 40, "cores": 1.48, "kernel_pct": 55.1}, "gateway-front": {"threads": 7, "cores": 0.88, "kernel_pct": 37.4}, "pnet-receive": {"threads": 8, "cores": 0.66, "kernel_pct": 50.7}, "zone-poll": {"threads": 4, "cores": 0.27, "kernel_pct": 11.4}, "zone-forward": {"threads": 4, "cores": 0.18, "kernel_pct": 36.4}, "cluster-merger": {"threads": 1, "cores": 0.14, "kernel_pct": 0.3}, "pnet-server": {"threads": 13, "cores": 0.12, "kernel_pct": 37.7}}}, {"system": "cluster_still", "clients": 2000, "connected": 2000, "welcomed": 2000, "synced": 2000, "hz_avg": 20.000273287114634, "hz_p05": 19.99996773205206, "hz_p50": 19.99996773205206, "below_15hz": 0, "gap_p50_ms": 65, "gap_max_ms": 107, "rtt_p50_ms": 22, "rtt_p95_ms": 23, "down_kbps": 30.681615564948114, "server_cores": 2.72, "bots_cores": 1.24, "ramp_ms": 1352, "machine_busy_cores": 8.0, "gateway_kernel_pct": 43.2, "gateway_threads": {"gateway-front": {"threads": 7, "cores": 0.68, "kernel_pct": 38.6}, "pnet-snapshot": {"threads": 40, "cores": 0.64, "kernel_pct": 52.6}, "pnet-receive": {"threads": 8, "cores": 0.53, "kernel_pct": 49.8}, "zone-poll": {"threads": 4, "cores": 0.15, "kernel_pct": 16.9}, "zone-forward": {"threads": 4, "cores": 0.13, "kernel_pct": 44.6}, "pnet-server": {"threads": 13, "cores": 0.09, "kernel_pct": 40.4}, "cluster-merger": {"threads": 1, "cores": 0.06, "kernel_pct": 0.2}}}, {"system": "cluster_still", "clients": 1000, "connected": 1000, "welcomed": 1000, "synced": 1000, "hz_avg": 19.999901236992518, "hz_p05": 19.98886791523608, "hz_p50": 19.999979014688684, "below_15hz": 0, "gap_p50_ms": 63, "gap_max_ms": 105, "rtt_p50_ms": 21, "rtt_p95_ms": 21, "down_kbps": 44.09541346548583, "server_cores": 1.93, "bots_cores": 0.68, "ramp_ms": 1351, "machine_busy_cores": 6.6, "gateway_kernel_pct": 43.8, "gateway_threads": {"gateway-front": {"threads": 7, "cores": 0.62, "kernel_pct": 39.4}, "pnet-receive": {"threads": 8, "cores": 0.49, "kernel_pct": 49.7}, "pnet-snapshot": {"threads": 40, "cores": 0.23, "kernel_pct": 53.6}, "zone-forward": {"threads": 4, "cores": 0.11, "kernel_pct": 50.8}, "zone-poll": {"threads": 4, "cores": 0.09, "kernel_pct": 25.0}, "pnet-server": {"threads": 13, "cores": 0.07, "kernel_pct": 43.3}, "cluster-merger": {"threads": 1, "cores": 0.03, "kernel_pct": 0.7}}}];
+const META = {"title": "LeonidaMP stress test: zone cluster vs stock PNET vs GNS", "subtitle": "20 December 2026, LeonidaMP VPS (2x Xeon E5-2680 v4, 56 threads, shared). The bots run on the same box at nice 10 and use protocol 10 with 10 inputs a second. Every bot runs between waypoints over a 12 x 14 km map; 400 of them run around the corner where the cluster's 4 zones meet. 15% claim a car and drive at 9-38 m/s. Dashed light blue: the same cluster with bots strolling in place, earlier the same day.", "systems": [{"key": "cluster", "name": "Zone cluster, stress (4 zones, 8 UDP fronts)", "color": "var(--series-1)"}, {"key": "stock_pnet", "name": "Stock PNET 0.10.7, stress (one serve shard)", "color": "var(--series-2)"}, {"key": "gns", "name": "GNS (legacy LeonidaMP server), stress", "color": "var(--series-3)"}, {"key": "cluster_still", "name": "Zone cluster, bots strolling in place (earlier run)", "color": "var(--series-1-earlier)", "earlier": true}], "tiles": [{"value": "30,000", "label": "roaming bots, all in sync, 6.7 Hz (strolling: 10.2 Hz)"}, {"value": "16,000", "label": "at a full 20 Hz with bots running and driving"}, {"value": "4,406", "label": "cars driven at 30,000, 0 claims refused"}, {"value": "25 / s", "label": "zone border crossings at 30,000, 0 failed"}, {"value": "1.9 Hz", "label": "stock PNET at 8,000 with cars (it sends every car event to everyone)"}, {"value": "500", "label": "GNS: most players at 20 Hz"}], "threads": {"title": "Where the gateway's CPU went at 30,000 (stress)", "note": "Cores per kind of thread over the 30-minute hold, from /proc; the lighter part is kernel time.", "rows": [{"kind": "pnet-snapshot", "threads": 40, "cores": 11.52, "kernel_pct": 24.1}, {"kind": "gateway-front", "threads": 7, "cores": 4.36, "kernel_pct": 24.6}, {"kind": "zone-poll", "threads": 4, "cores": 1.49, "kernel_pct": 2.4}, {"kind": "pnet-receive", "threads": 8, "cores": 1.42, "kernel_pct": 67.4}, {"kind": "zone-forward", "threads": 4, "cores": 1.02, "kernel_pct": 8.2}, {"kind": "cluster-merger", "threads": 1, "cores": 0.78, "kernel_pct": 1.3}, {"kind": "pnet-server", "threads": 13, "cores": 0.64, "kernel_pct": 25.6}], "perf": "Profile (15 s): StateEncoder::encode 26% (16% with strolling bots), PlayerQ::mask 2.6%, VehicleQ::mask + write 2.8%, put_vec3i 2.0%, Poly1305 1.6%, SHA-256 for the zone RPC about 6% over the poll and forward threads. The merger made 14 merges a second at 68 ms each (34 ms strolling, 9 ms on an idle machine)."}, "ingame": {"title": "In game: one client in the running crowd at 30,000", "note": "Round 1 (0.10.5 adapter): name tags without bodies, and a car the bots drive at a fixed height floating over lower ground. The server sent 70-80 players with 0 bad frames; the game built bodies far slower than players ran through its view.", "image": "zone-cluster-stress-30k-ingame-2026-12-20.jpg", "alt": "Game client in the 30,000-bot stress test: name tags with few bodies, a car floating", "facts": [{"value": "5.7 \u2192 9.8", "label": "bodies drawn on average, round 1 \u2192 round 2 (with the queue fix)"}, {"value": "29 \u2192 60", "label": "most bodies at once"}, {"value": "6.1 \u2192 8.5 /s", "label": "snapshots received"}, {"value": "80 / 121", "label": "most players sent, 0 bad frames"}, {"value": "~5 /s", "label": "players entering the view in the running crowd"}, {"value": "~1 /s", "label": "bodies the game builds, then its create task times out"}, {"value": "FAIL", "label": "both rounds (need 24 visible); strolling bots: PASS with 56-64"}]}, "notes": ["Zone cluster: one gateway with 8 UDP fronts and 4 zones in a 2 x 2 grid. Stock PNET: the released official server binary as one serve shard (8,192 slots). GNS: the legacy LeonidaMP server on GameNetworkingSockets with its own bots (2,048 players at most).", "Every step starts from an empty server; the first holds 30 minutes, the others 90 s after every bot is in. Hz is snapshots per client per second; p05 is the slowest 5% of clients.", "At 30,000 the machine is the limit: 53.5 of 56 threads busy (gateway and zones 25.0, bots 20.6). About 57 \u00b5s of gateway CPU per client snapshot; 20 Hz would need about 34 snapshot cores on top of the rest.", "Stock PNET at 8,000 with cars: its loop stalled up to 31 s and dropped 27 million datagrams. Every car claim went to all 8,000 players as reliable messages. The cluster now sends vehicle events only to players near the car (Core::event_scope).", "Border crossings: the median 5 s rate of the gateway's route moves. The first seconds after a join carry thousands of moves to the joiners' own zones and are left out.", "In game, the limit is how fast the title builds bodies for players running through the view (about one a second), not the network. Next: reuse a leaving player's body for an arriving one instead of delete-and-create."], "search": "A load-test report comparing a zone-clustered game server with a single-process server and a legacy GameNetworkingSockets server, from 250 to 30,000 bots that run across a map and drive cars. Interactive line charts of snapshot rate, sync, CPU, round trip and border crossings, with hover tooltips, a thread CPU breakdown, an in-game screenshot and a table of every step. A benchmark dashboard for multiplayer netcode."};
+const SYSTEMS_ALL = META.systems || [
+  {key: "cluster", name: "Zone cluster (4 zones, 8 UDP fronts)", color: "var(--series-1)"},
+  {key: "stock_pnet", name: "Stock PNET 0.10.7 (one serve shard)", color: "var(--series-2)"},
+  {key: "gns", name: "GNS (legacy LeonidaMP server)", color: "var(--series-3)"},
+  // The cluster before this round: a lighter step of its own blue, dashed.
+  {key: "cluster_v1", name: "Zone cluster, first 30k run (4 fronts)", color: "var(--series-1-earlier)", earlier: true},
+];
+const SYSTEMS = SYSTEMS_ALL.filter(s => ROWS.some(r => r.system === s.key));
+const el = (tag, attrs = {}, parent) => {
+  const ns = ["svg","g","line","path","circle","text","rect"].includes(tag) ? "http://www.w3.org/2000/svg" : null;
+  const node = ns ? document.createElementNS(ns, tag) : document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === "text") node.textContent = v; else node.setAttribute(k, v);
+  }
+  if (parent) parent.appendChild(node);
+  return node;
+};
+for (const r of ROWS) {
+  if (r.server_cores != null && r.clients) r.cores_per_1k = r.server_cores / r.clients * 1000;
+  if (r.synced != null) r.synced_pct = 100 * r.synced / r.clients;
+  if (r.ramp_ms != null) r.ramp_s = r.ramp_ms / 1000;
+}
+const fmtK = v => v >= 1000 ? (v / 1000).toLocaleString(undefined, {maximumFractionDigits: 1}) + "k" : String(v);
+const fmt = (v, d = 1) => v == null ? "–" : Number(v).toLocaleString(undefined, {maximumFractionDigits: d, minimumFractionDigits: 0});
+
+const legend = document.getElementById("legend");
+for (const s of SYSTEMS) {
+  const span = el("span", {}, legend); const i = el("i", {}, span); i.style.background = s.color;
+  if (s.earlier) i.style.background = `repeating-linear-gradient(90deg, ${s.color} 0 5px, transparent 5px 8px)`;
+  span.appendChild(document.createTextNode(s.name));
+}
+const tiles = document.getElementById("tiles");
+for (const t of META.tiles) {
+  const d = el("div", {class: "tile"}, tiles); el("b", {text: t.value}, d); el("span", {text: t.label}, d);
+}
+
+const CHARTS = [
+  {key: "hz_avg", dash: "hz_p05", title: "Snapshot rate per client", note: "Solid: average. Dashed: p05 (the slowest 5% of clients). Target 20 Hz.", unit: "Hz", d: 1, zero: true},
+  {key: "synced_pct", title: "Clients in sync", note: "Bots whose own position came back from the server within 3 m.", unit: "%", d: 1, zero: true, max: 100},
+  {key: "server_cores", title: "Server CPU (all server processes)", note: "Cluster: gateway + 4 zones. Cores over the measured window, from /proc.", unit: "cores", d: 2, zero: true},
+  {key: "cores_per_1k", title: "Server CPU per 1,000 clients", note: "Lower is better.", unit: "cores", d: 3, zero: true},
+  {key: "gap_max_ms", dash: "gap_p50_ms", title: "Longest wait for a snapshot", note: "Solid: worst client. Dashed: median client. Log scale.", unit: "ms", d: 0, log: true},
+  {key: "rtt_p95_ms", dash: "rtt_p50_ms", title: "Round trip", note: "Solid: p95. Dashed: p50. The GNS bots do not report a round trip.", unit: "ms", d: 0, zero: true},
+  {key: "down_kbps", title: "Downlink per client", note: "Snapshots and events, after encryption.", unit: "kbit/s", d: 0, zero: true},
+  {key: "ramp_s", title: "Join ramp", note: "From the first bot's connect until every bot was in and in sync.", unit: "s", d: 1, zero: true},
+  {key: "bots_cores", title: "Load generator CPU (bots, same machine)", note: "The bots ran on the server's own machine at nice 10.", unit: "cores", d: 1, zero: true},
+  {key: "handoffs_per_s", title: "Zone border crossings per second", note: "Median 5 s rate of players (with their cars) the gateway saw change zone. Most cross at the corner where 400 bots run. Cluster only.", unit: "/s", d: 0, zero: true},
+  {key: "driving", title: "Bots driving a car", note: "Drivers in their claimed car at the end of the step (15% of the bots). Stock PNET keeps at most 1,000 cars.", unit: "cars", d: 0, zero: true},
+  {key: "machine_busy_cores", title: "Whole machine busy", note: "All 56 hardware threads of the VPS: servers, bots and everything else on it.", unit: "cores", d: 1, zero: true, max: 56},
+];
+const W = 520, H = 260, M = {l: 52, r: 64, t: 12, b: 34};
+const xs = [...new Set(ROWS.map(r => r.clients))].sort((a, b) => a - b);
+const xMin = Math.log(Math.min(800, ...xs) * 0.85), xMax = Math.log(Math.max(34000, ...xs) * 1.1);
+const X = v => M.l + (Math.log(v) - xMin) / (xMax - xMin) * (W - M.l - M.r);
+
+function series(sys, key) {
+  return ROWS.filter(r => r.system === sys && typeof r[key] === "number").map(r => [r.clients, r[key]]).sort((a, b) => a[0] - b[0]);
+}
+function niceStep(raw) { const p = Math.pow(10, Math.floor(Math.log10(raw || 1))); for (const m of [1, 2, 2.5, 5, 10]) if (m * p >= raw) return m * p; return 10 * p; }
+function niceMax(v) { const p = Math.pow(10, Math.floor(Math.log10(v || 1))); for (const m of [1, 2, 2.5, 5, 10]) if (m * p >= v) return m * p; return 10 * p; }
+
+const charts = document.getElementById("charts");
+for (const c of CHARTS) {
+  const all = SYSTEMS.flatMap(s => [...series(s.key, c.key), ...(c.dash ? series(s.key, c.dash) : [])]).map(p => p[1]);
+  if (!all.length) continue;
+  const card = el("div", {class: "card"}, charts);
+  el("h2", {text: c.title}, card); el("p", {text: c.note}, card);
+  const svg = el("svg", {viewBox: `0 0 ${W} ${H}`, role: "img", "aria-label": c.title}, card);
+  let yMin = c.zero ? 0 : Math.min(...all), yMax = c.max || niceMax(Math.max(...all) * 1.08);
+  let Y;
+  const ticks = [];
+  const step = niceStep((yMax - yMin) / 4);
+  if (!c.max) yMax = yMin + Math.ceil((Math.max(...all) * 1.04 - yMin) / step) * step;
+  if (c.log) {
+    yMin = Math.pow(10, Math.floor(Math.log10(Math.max(1, Math.min(...all)))));
+    yMax = Math.pow(10, Math.ceil(Math.log10(Math.max(...all) * 1.05)));
+    Y = v => H - M.b - (Math.log10(Math.max(v, yMin)) - Math.log10(yMin)) / (Math.log10(yMax) - Math.log10(yMin)) * (H - M.t - M.b);
+    for (let v = yMin; v <= yMax; v *= 10) ticks.push(v);
+  } else {
+    Y = v => H - M.b - (v - yMin) / (yMax - yMin) * (H - M.t - M.b);
+    for (let v = yMin; v <= yMax + step / 1000; v += step) ticks.push(v);
+  }
+  for (const t of ticks) {
+    el("line", {x1: M.l, x2: W - M.r, y1: Y(t), y2: Y(t), stroke: "var(--grid)", "stroke-width": 1}, svg);
+    el("text", {x: M.l - 8, y: Y(t) + 4, "text-anchor": "end", text: fmt(t, Number.isInteger(t) ? 0 : 1)}, svg);
+  }
+  el("line", {x1: M.l, x2: W - M.r, y1: H - M.b, y2: H - M.b, stroke: "var(--axis)"}, svg);
+  // Tick labels that would touch are left out (24k sits close to 30k on a log axis).
+  let lastLabel = -1e9;
+  for (const x of [...xs].reverse()) {
+    if (lastLabel - X(x) < 30) { if (lastLabel > 0) continue; }
+    el("text", {x: X(x), y: H - M.b + 18, "text-anchor": "middle", text: fmtK(x)}, svg);
+    lastLabel = X(x);
+  }
+  el("text", {x: (M.l + W - M.r) / 2, y: H - 2, "text-anchor": "middle", text: "clients (log scale)"}, svg);
+  if (c.key === "hz_avg") {
+    el("line", {x1: M.l, x2: W - M.r, y1: Y(20), y2: Y(20), stroke: "var(--axis)", "stroke-dasharray": "2 4"}, svg);
+  }
+  for (const s of SYSTEMS) {
+    const draw = (key, dashed) => {
+      const pts = series(s.key, key);
+      if (!pts.length) return;
+      const thin = dashed || s.earlier;
+      el("path", {d: pts.map((p, i) => (i ? "L" : "M") + X(p[0]) + "," + Y(p[1])).join(""), fill: "none", stroke: s.color, "stroke-width": thin ? 1.6 : 2, "stroke-dasharray": thin ? "5 4" : "none", "stroke-linejoin": "round"}, svg);
+      for (const p of pts) el("circle", {cx: X(p[0]), cy: Y(p[1]), r: thin ? 3 : 4.5, fill: s.color, stroke: "var(--surface-1)", "stroke-width": 2}, svg);
+      if (!dashed && !s.earlier) { const p = pts[pts.length - 1]; el("text", {class: "lbl", x: X(p[0]) + 8, y: Y(p[1]) + 4, text: fmt(p[1], c.d)}, svg); }
+    };
+    draw(c.key, false); if (c.dash && !s.earlier) draw(c.dash, true);
+  }
+  // Crosshair + one tooltip with every series at that x.
+  const hair = el("line", {y1: M.t, y2: H - M.b, stroke: "var(--axis)", "stroke-width": 1, visibility: "hidden"}, svg);
+  const tip = el("div", {class: "tip"}, card);
+  const hit = el("rect", {x: M.l, y: M.t, width: W - M.l - M.r, height: H - M.t - M.b, fill: "transparent", tabindex: 0}, svg);
+  const show = (cx) => {
+    let best = xs[0];
+    for (const x of xs) if (Math.abs(X(x) - cx) < Math.abs(X(best) - cx)) best = x;
+    hair.setAttribute("x1", X(best)); hair.setAttribute("x2", X(best)); hair.setAttribute("visibility", "visible");
+    tip.textContent = "";
+    el("div", {class: "hd", text: best.toLocaleString() + " clients"}, tip);
+    for (const s of SYSTEMS) {
+      const r = ROWS.find(r => r.system === s.key && r.clients === best);
+      const row = el("div", {class: "row"}, tip); const i = el("i", {}, row); i.style.background = s.color;
+      const v = r && typeof r[c.key] === "number" ? fmt(r[c.key], c.d) + " " + c.unit : (s.key === "gns" && best > 2048 ? "over its 2,048 limit" : s.key === "stock_pnet" && best > 8192 ? "over its 8,192 slots" : "–");
+      el("b", {text: v}, row);
+      if (c.dash && r && typeof r[c.dash] === "number") el("span", {text: "· " + fmt(r[c.dash], c.d)}, row);
+      el("span", {text: s.name.split(" (")[0]}, row);
+    }
+    const box = svg.getBoundingClientRect(), cardBox = card.getBoundingClientRect();
+    const px = box.left - cardBox.left + X(best) / W * box.width;
+    tip.style.display = "block";
+    tip.style.left = Math.min(px + 12, cardBox.width - tip.offsetWidth - 8) + "px";
+    tip.style.top = (box.top - cardBox.top + 10) + "px";
+  };
+  hit.addEventListener("pointermove", e => { const b = svg.getBoundingClientRect(); show((e.clientX - b.left) / b.width * W); });
+  hit.addEventListener("pointerleave", () => { tip.style.display = "none"; hair.setAttribute("visibility", "hidden"); });
+  hit.addEventListener("focus", () => show(X(xs[xs.length - 1])));
+  hit.addEventListener("blur", () => { tip.style.display = "none"; hair.setAttribute("visibility", "hidden"); });
+}
+
+const extra = document.getElementById("extra");
+if (META.threads) {
+  const card = el("div", {class: "card bars"}, extra);
+  el("h2", {text: META.threads.title}, card); el("p", {text: META.threads.note}, card);
+  const max = Math.max(...META.threads.rows.map(r => r.cores));
+  for (const r of META.threads.rows) {
+    const row = el("div", {class: "row"}, card);
+    el("span", {text: r.kind + " ×" + r.threads}, row);
+    const track = el("div", {class: "track"}, row);
+    const user = el("div", {class: "user", title: "user " + fmt(r.cores * (1 - r.kernel_pct / 100), 2) + " cores"}, track);
+    user.style.width = (100 * r.cores * (1 - r.kernel_pct / 100) / max) + "%";
+    const kern = el("div", {class: "kern", title: "kernel " + fmt(r.cores * r.kernel_pct / 100, 2) + " cores"}, track);
+    kern.style.width = (100 * r.cores * r.kernel_pct / 100 / max) + "%";
+    el("span", {class: "v", text: fmt(r.cores, 2) + " cores · " + fmt(r.kernel_pct, 0) + "% kernel"}, row);
+  }
+  if (META.threads.perf) {
+    el("p", {text: META.threads.perf}, card);
+  }
+}
+if (META.ingame) {
+  const card = el("div", {class: "card"}, extra);
+  el("h2", {text: META.ingame.title}, card); el("p", {text: META.ingame.note}, card);
+  if (META.ingame.image) { const img = el("img", {src: META.ingame.image, alt: META.ingame.alt || META.ingame.title}, card); }
+  const kv = el("div", {class: "kv"}, card);
+  for (const k of META.ingame.facts) { const d = el("div", {}, kv); el("b", {text: k.value}, d); el("span", {text: k.label}, d); }
+}
+
+const cols = [["system", "System"], ["clients", "Clients"], ["connected", "Connected"], ["synced", "Synced"], ["driving", "Driving"], ["handoffs_per_s", "Crossings/s"], ["hz_avg", "Hz avg"], ["hz_p05", "Hz p05"], ["hz_p50", "Hz p50"], ["below_15hz", "< 15 Hz"], ["gap_p50_ms", "Gap p50 ms"], ["gap_max_ms", "Gap max ms"], ["rtt_p50_ms", "RTT p50"], ["rtt_p95_ms", "RTT p95"], ["down_kbps", "kbit/s down"], ["server_cores", "Server cores"], ["bots_cores", "Bot cores"], ["ramp_s", "Ramp s"], ["machine_busy_cores", "Machine busy cores"]];
+const table = el("table", {}, document.getElementById("table"));
+const hr = el("tr", {}, el("thead", {}, table));
+for (const [, h] of cols) el("th", {text: h}, hr);
+const tb = el("tbody", {}, table);
+const order = Object.fromEntries(SYSTEMS_ALL.map((s, i) => [s.key, i]));
+for (const r of [...ROWS].sort((a, b) => order[a.system] - order[b.system] || b.clients - a.clients)) {
+  const tr = el("tr", {}, tb);
+  for (const [k] of cols) {
+    let v = r[k];
+    if (k === "system") v = SYSTEMS.find(s => s.key === v).name.split(" (")[0];
+    else if (typeof v === "number") v = fmt(v, Number.isInteger(v) ? 0 : 2);
+    el("td", {text: v == null ? "–" : String(v)}, tr);
+  }
+}
+const notes = document.getElementById("notes");
+for (const n of META.notes) el("li", {text: n}, notes);
+document.getElementById("theme").addEventListener("click", () => {
+  const root = document.documentElement;
+  const dark = root.dataset.theme ? root.dataset.theme === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
+  root.dataset.theme = dark ? "light" : "dark";
+});
+</script>
+</body>
+</html>

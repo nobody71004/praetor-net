@@ -44,6 +44,12 @@ Include:
   that address. The session switches only after the echo; the old address stays
   authoritative until then. An off-path attacker cannot forge either message.
 - **Replay:** 32-packet window per epoch; a replay is rejected before decrypt.
+- **Liveness:** only a packet the player's key opens counts as a sign of life. A
+  forged packet with a player's address and session number does not keep a dead
+  session open.
+- **Overload:** per-player log lines and old state packets are thinned out before
+  they can hold up the packet loop, so a flood costs snapshot rate, not
+  sessions ([docs/ZONE_SERVERS.md](docs/ZONE_SERVERS.md#when-the-machine-is-too-small)).
 
 ## Exposure that remains
 
@@ -84,7 +90,12 @@ and [`SECURITY.md`](SECURITY.md) for reporting.
   valid until it expires. Use a different join key per shard; there is no
   audience field.
 - Use a firewall; open only the UDP game port.
-- Lower `--hs-per-ip` to 16–64 on a public address.
+- Keep `--hs-per-ip` low on a public address (the default is 32; until 0.10.8
+  it was 100,000).
+- Zone RPC is encrypted and authenticated, but keep its ports on loopback or a
+  private network all the same. Give the peer key to zones only.
+- `moderation.json` holds the bans. A server that finds it damaged does not
+  start, so a ban never disappears unnoticed.
 - Do not run as root.
 - Use a DDoS scrubbing layer before a public launch.
 - Keep the metrics and admin ports on loopback. They require the admin token

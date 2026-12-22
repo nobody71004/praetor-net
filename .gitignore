@@ -2,3 +2,6 @@
 /out
 /keys
 *.log
+
+# What a server writes when it runs from a source folder (the tests do).
+moderation.json

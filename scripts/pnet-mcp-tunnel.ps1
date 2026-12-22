@@ -19,7 +19,8 @@ param(
     [int]$RemotePort = 39002,
     [int]$MaxPlayers = 2048,
     [switch]$ReadOnly,
-    [string]$McpPath = (Join-Path (Split-Path -Parent $PSScriptRoot) "target\release\pnet-mcp.exe")
+    # Next to this script (the devkit), or the build of this folder.
+    [string]$McpPath = $(if (Test-Path -LiteralPath (Join-Path $PSScriptRoot "pnet-mcp.exe")) { Join-Path $PSScriptRoot "pnet-mcp.exe" } else { Join-Path (Split-Path -Parent $PSScriptRoot) "target\release\pnet-mcp.exe" })
 )
 
 Set-StrictMode -Version Latest

@@ -1,4 +1,4 @@
-//! Multi-zone game cluster prototype.
+//! The multi-zone game cluster: the default way to run a server since 0.10.9.
 //!
 //! One `pnet-server gateway` keeps every client connection alive while one or
 //! more `pnet-server zone` processes run the authoritative `Core` simulation
@@ -9,9 +9,16 @@
 //! source zone transfers the full player/vehicle/occupant state to the target
 //! zone before removing its copy.
 //!
-//! Gateway and zone RPC uses an HMAC-SHA256 challenge-response handshake and
-//! per-frame MAC with sequence numbers. The gateway and zones still need a
-//! trusted network: payloads are authenticated but not encrypted.
+//! The gateway also carries what crosses a border: hits, voice, boarding a car,
+//! vehicle events and players' looks (see "Across the borders" below), moves the
+//! borders when a place gets crowded (`borders.rs`), and lets the other zones
+//! take over the area and the players of one that died.
+//!
+//! Gateway and zone RPC uses an HMAC-SHA256 challenge-response handshake with a
+//! shared key, then ChaCha20-Poly1305 frames with a key per connection and
+//! direction and a sequence number: encrypted, authenticated and replay-proof.
+
+mod control;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Write};
@@ -23,13 +30,15 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
+use chacha20poly1305::aead::{AeadInPlace, KeyInit};
+use chacha20poly1305::{ChaCha20Poly1305, Nonce, Tag};
 use hmac::{Hmac, Mac};
-use parking_lot::{Condvar, Mutex};
+use parking_lot::{Condvar, Mutex, RwLock};
 use pnet_core::client::Protocol;
 use pnet_core::crypto;
-use pnet_core::game_backend::{AppFrame, GameBackend, JoinTicket};
+use pnet_core::game_backend::{AppFrame, GameBackend, JoinTicket, Near, JOIN_PENDING};
 use pnet_core::game_protocol::{NpcSnapshot, Vec3, VehicleSnapshot, WorldSnapshot};
-use pnet_core::proto10::{PlayerState, RawState, StateFrame};
+use pnet_core::proto10::{PlayerState, RawState, StateFrame, StateLimits};
 use pnet_core::server::{Server, ServerConfig};
 use pnet_core::zone::{parse_rect_spec, ZoneId, ZoneMap};
 use serde::{Deserialize, Serialize};
@@ -42,39 +51,60 @@ use crate::auth::{self, AuthError};
 use crate::backend::PraetorBackend;
 use crate::database::{self, CharacterRow};
 use crate::protocol::{
-    PlayerSnapshot as ProtoPlayerSnapshot, Quat as ProtoQuat, SeatOccupant as ProtoSeatOccupant,
+    ClientMessage, PlayerSnapshot as ProtoPlayerSnapshot, Quat as ProtoQuat, SeatOccupant as ProtoSeatOccupant,
     ServerMessage, ServerSnapshot, Vec3 as ProtoVec3,
 };
 use crate::shard_sync;
-use crate::state::{
-    Core, JoinError, PlayerAdminView, ZoneTransfer, MAX_SNAPSHOT_PLAYERS, MAX_SNAPSHOT_VEHICLES,
-    PLAYER_INTEREST_RADIUS, VEHICLE_INTEREST_RADIUS,
-};
+use crate::borders::Borders;
+use crate::extensions::{ExtConfig, Extensions, Out, World, WorldPlayer};
+use crate::state::{Core, Guest, JoinError, PlayerAdminView, ZoneTransfer, VEHICLE_INTEREST_RADIUS};
+use control::{spawn_control, words, ClusterRealm, Control, ControlConfig, OrderReply, Words, ZoneOrder};
+#[cfg(test)]
+use crate::state::{MAX_SNAPSHOT_PLAYERS, MAX_SNAPSHOT_VEHICLES, PLAYER_INTEREST_RADIUS};
 
 const RPC_MAGIC: [u8; 4] = *b"PNZ1";
 // 3: MessageBatch (0.10.7 review): the gateway forwards client messages in batches from a per-zone thread instead of
 // one blocking round trip per message on its packet loop.
-const RPC_VERSION: u8 = 3;
-const RPC_HEADER_LEN: usize = 49;
+// 5: a whole-state poll sends each player's name once per connection; an empty
+// name repeats the one sent before (`RawStateNames`).
+// 6: zone load balancing by player id (0.10.8).
+// 7 (0.10.9): encrypted frames; `SetMap` moves the borders (replaces 6's
+// `Balance` and `BalanceBatch`); client messages say how they reach the zone.
+const RPC_VERSION: u8 = 8;
+/// Magic, version, length and sequence: authenticated, not encrypted.
+const RPC_HEADER_LEN: usize = 17;
+const RPC_TAG_LEN: usize = 16;
 const MAX_RPC_BYTES: usize = 64 * 1024 * 1024;
 const RPC_KEY_LEN: usize = 32;
-const RPC_FRAME_MAC_LEN: usize = 32;
 const RPC_AUTH_MAGIC: [u8; 8] = *b"PNZAUTH2";
-const RPC_AUTH_VERSION: u8 = 1;
+const RPC_AUTH_VERSION: u8 = 2;
 const RPC_AUTH_CHALLENGE_LEN: usize = 8 + 1 + 32;
 const RPC_AUTH_CLIENT_LEN: usize = 1 + 32 + 32;
 const RPC_AUTH_REPLY_LEN: usize = 1 + 32;
 const RPC_ROLE_GATEWAY: u8 = 1;
 const RPC_ROLE_PEER: u8 = 2;
-const RPC_LABEL_CLIENT_AUTH: &[u8] = b"PNET/ZONE-RPC/v2/client-auth";
-const RPC_LABEL_SERVER_AUTH: &[u8] = b"PNET/ZONE-RPC/v2/server-auth";
-const RPC_LABEL_REQUEST_KEY: &[u8] = b"PNET/ZONE-RPC/v2/request-key";
-const RPC_LABEL_REPLY_KEY: &[u8] = b"PNET/ZONE-RPC/v2/reply-key";
-const RPC_LABEL_FRAME: &[u8] = b"PNET/ZONE-RPC/v2/frame";
+const RPC_LABEL_CLIENT_AUTH: &[u8] = b"PNET/ZONE-RPC/v3/client-auth";
+const RPC_LABEL_SERVER_AUTH: &[u8] = b"PNET/ZONE-RPC/v3/server-auth";
+const RPC_LABEL_REQUEST_KEY: &[u8] = b"PNET/ZONE-RPC/v3/request-key";
+const RPC_LABEL_REPLY_KEY: &[u8] = b"PNET/ZONE-RPC/v3/reply-key";
 const MAX_ZONE_RPC_CONNECTIONS: usize = 512;
 const GATEWAY_ADMIN_CHARACTER_LIMIT: u32 = 200;
 const GATEWAY_ADMIN_DEFAULT_PORT: u16 = 39010;
 const ZONE_TICK_MS: u64 = 33;
+/// Transfers in one `ImportBatch`: stays well under the peer link timeout even
+/// when the target zone is busy.
+const IMPORT_BATCH_TRANSFERS: usize = 256;
+/// A zone keeps a player until he is this far outside its rectangle, so
+/// somebody standing on a border does not change zones with every step.
+const HANDOFF_MARGIN_M: f32 = 1.5;
+/// A zone whose process is gone (its port refuses, or its connection broke) for
+/// this long is dead: the others take over its area, and its players join again.
+const ZONE_DEAD_AFTER: Duration = Duration::from_secs(3);
+/// A zone that is there and does not answer in time gets this long. It holds
+/// thousands of players, and on a busy machine it is only slow: on 22 December
+/// 2026 two such zones were given up after 3 s and 8,235 players sent to join
+/// again, which made the machine busier.
+const ZONE_STUCK_AFTER: Duration = Duration::from_secs(15);
 
 // ---------------------------------------------------------------------------
 // CLI arguments
@@ -115,6 +145,14 @@ pub struct ZoneArgs {
     /// Comma-separated names that get admin menus.
     #[arg(long, default_value = "")]
     pub admins: String,
+    /// Anti-cheat violations inside the window that kick a player. 0 logs only.
+    #[arg(long, default_value_t = 5)]
+    pub ac_strikes: u32,
+    #[arg(long, default_value_t = 60)]
+    pub ac_window_seconds: u64,
+    /// Turn player versus player damage off.
+    #[arg(long)]
+    pub no_pvp: bool,
     /// Shared account-database name for this cluster. Every zone in one
     /// cluster must use the same id. Default: cluster.
     #[arg(long, default_value = "cluster")]
@@ -131,6 +169,14 @@ pub struct ZoneArgs {
     pub admin_bind: String,
     #[arg(long, default_value = "logs/admin-audit.log")]
     pub audit_log: PathBuf,
+    /// Data-only JSON mods: their welcome text, and their vehicles in this
+    /// zone's area.
+    #[arg(long)]
+    pub mods_dir: Option<PathBuf>,
+    /// Stop, with a save, when standard input closes: the parent process has
+    /// ended. `pnet-server serve` starts its zones like this.
+    #[arg(long, hide = true)]
+    pub with_parent: bool,
     /// Stop after this many seconds. 0 runs forever.
     #[arg(long, default_value_t = 0)]
     pub seconds: u64,
@@ -158,8 +204,43 @@ pub struct GatewayArgs {
     /// First zone for new players. Default: the zone that contains (0, 0).
     #[arg(long)]
     pub initial_zone: Option<u16>,
+    /// Sessions per UDP front (at most 8,192).
     #[arg(long, default_value_t = 2048)]
     pub sessions: usize,
+    /// UDP fronts: separate pnet servers on --port, --port + 1, ... that share
+    /// the zones, the routes and the merged world. One front holds at most
+    /// 8,192 sessions; four hold 32,768.
+    #[arg(long, default_value_t = 1)]
+    pub fronts: usize,
+    /// UDP ports of fronts 1, 2, ... (comma-separated), when the ports after
+    /// --port are taken. Front 0 is always --port.
+    #[arg(long, value_delimiter = ',')]
+    pub front_ports: Vec<u16>,
+    /// Every front on --port itself (Linux): the system shares the clients out
+    /// by their address, so a game only needs the one address.
+    #[arg(long)]
+    pub shared_port: bool,
+    /// New players join the initial zone until it holds this many, then the
+    /// zone with the fewest players. A zone refuses joins at 8,192.
+    #[arg(long, default_value_t = 4096)]
+    pub join_spread_at: usize,
+    /// Keep the configured zone borders where they are. By default the borders
+    /// move when players crowd into one zone's area, so every zone gets its
+    /// share; people who stand together stay in one zone.
+    #[arg(long)]
+    pub fixed_borders: bool,
+    /// Accepted for scripts from 0.10.8, where it was off by default.
+    #[arg(long, hide = true)]
+    pub balance_zones: bool,
+    /// How often the borders and the zones' health are checked (ms).
+    #[arg(long, default_value_t = 1000)]
+    pub balance_interval_ms: u64,
+    /// Voice range in metres (0: off).
+    #[arg(long, default_value_t = 60.0)]
+    pub voice_range: f32,
+    /// Every character's look, for the whole cluster.
+    #[arg(long, default_value = "appearances.json")]
+    pub appearance_store: PathBuf,
     #[arg(long, default_value_t = 30)]
     pub tick_hz: u32,
     #[arg(long, default_value_t = 20)]
@@ -192,13 +273,20 @@ pub struct GatewayArgs {
     /// Most vehicles in one snapshot. Default 128.
     #[arg(long)]
     pub vehicles: Option<usize>,
+    /// Most players one protocol 9 snapshot (a real game client through the bridge) carries. Default: --entities.
+    /// The load bots use protocol 10 and stay at --entities.
+    #[arg(long)]
+    pub legacy_entities: Option<usize>,
+    /// Most vehicles one protocol 9 snapshot carries. Default: --vehicles.
+    #[arg(long)]
+    pub legacy_vehicles: Option<usize>,
     /// Parallel snapshot build+seal+send threads.
     #[arg(long, default_value_t = 8)]
     pub snap_threads: usize,
     #[arg(long, default_value_t = 8)]
     pub handshake_workers: usize,
-    /// Per-IP handshake attempts per second. A public gateway should use 16-64.
-    #[arg(long, default_value_t = 100_000)]
+    /// Handshakes per IP address and second. Loopback is not counted.
+    #[arg(long, default_value_t = 32)]
     pub hs_per_ip: u32,
     /// Ed25519 join-token verification key. Required on a public bind unless --allow-open.
     #[arg(long)]
@@ -238,6 +326,34 @@ pub struct GatewayArgs {
     /// Write the run report (JSON) here when the gateway stops.
     #[arg(long)]
     pub report: Option<PathBuf>,
+    /// Refuse protocol 10 clients.
+    #[arg(long)]
+    pub no_state_v10: bool,
+    /// Offer the optional snapshot compressor.
+    #[arg(long)]
+    pub compress_snapshots: bool,
+    /// MariaDB/MySQL URL for account sign-ins through this gateway's admin
+    /// API. Also PRAETOR_DATABASE_URL.
+    #[arg(long)]
+    pub database_url: Option<String>,
+    /// Lua/JavaScript resources, for the whole cluster.
+    #[arg(long, default_value = "resources")]
+    pub resources: PathBuf,
+    /// Saved data of the resources.
+    #[arg(long, default_value = "resource-data")]
+    pub resource_data: PathBuf,
+    /// Bans, blocked names and the allowlist, for the whole cluster.
+    #[arg(long, default_value = "moderation.json")]
+    pub moderation: PathBuf,
+    /// Turn player versus player damage off (give the zones the same flag).
+    #[arg(long)]
+    pub no_pvp: bool,
+    /// Comma-separated player names with the admin menu.
+    #[arg(long, default_value = "")]
+    pub admins: String,
+    /// Comma-separated account usernames that may use the website owner panel.
+    #[arg(long, default_value = "")]
+    pub owners: String,
 }
 
 fn parse_map(specs: &[String]) -> Result<ZoneMap> {
@@ -286,6 +402,8 @@ struct WireAppFrame {
     data: Vec<u8>,
     reliable: bool,
     close: bool,
+    /// `AppFrame::near`: x, y, radius, also.
+    near: Option<(f32, f32, f32, u64)>,
 }
 
 impl From<AppFrame> for WireAppFrame {
@@ -295,6 +413,7 @@ impl From<AppFrame> for WireAppFrame {
             data: frame.data,
             reliable: frame.reliable,
             close: frame.close,
+            near: frame.near.map(|n| (n.x, n.y, n.radius, n.also)),
         }
     }
 }
@@ -306,6 +425,7 @@ impl From<WireAppFrame> for AppFrame {
             data: frame.data,
             reliable: frame.reliable,
             close: frame.close,
+            near: frame.near.map(|(x, y, radius, also)| Near { x, y, radius, also }),
         }
     }
 }
@@ -400,6 +520,90 @@ struct WireRawState {
     players: Vec<WirePlayerState>,
     vehicles: Vec<VehicleSnapshot>,
     npcs: Vec<NpcSnapshot>,
+    /// Filled in by the gateway's poller, never sent: every player's name,
+    /// in `players` order, one shared string per player across polls.
+    #[serde(skip)]
+    names: Vec<Arc<str>>,
+}
+
+/// The names a zone connection has sent in whole-state polls. A name goes out
+/// once per connection; after that an empty name means "the same as before".
+/// 7,500 names a poll, 30 polls a second, were 225,000 strings a second to
+/// copy, send, decode and compare per zone.
+#[derive(Default)]
+struct RawStateNames {
+    sent: HashMap<u64, (Arc<str>, u64)>,
+    round: u64,
+}
+
+impl RawStateNames {
+    /// The state for the wire, with the names this connection already sent
+    /// left empty. A player missing from a poll is forgotten, so it gets its
+    /// name again if it comes back.
+    fn wire(&mut self, raw: RawState) -> WireRawState {
+        self.round = self.round.wrapping_add(1);
+        let round = self.round;
+        let players: Vec<WirePlayerState> = raw
+            .players
+            .into_iter()
+            .map(|player| {
+                let known = self
+                    .sent
+                    .get(&player.id)
+                    .is_some_and(|(name, _)| Arc::ptr_eq(name, &player.name) || **name == *player.name);
+                let name = player.name.clone();
+                let mut wire = WirePlayerState::from(player);
+                if known {
+                    wire.name = String::new();
+                }
+                self.sent.insert(wire.id, (name, round));
+                wire
+            })
+            .collect();
+        if self.sent.len() > players.len() {
+            self.sent.retain(|_, (_, seen)| *seen == round);
+        }
+        WireRawState {
+            tick: raw.tick,
+            server_time_ms: raw.server_time_ms,
+            world: raw.world,
+            players,
+            vehicles: raw.vehicles,
+            npcs: raw.npcs,
+            names: Vec::new(),
+        }
+    }
+}
+
+/// The gateway side of `RawStateNames`: one zone's names, as shared strings.
+#[derive(Default)]
+struct PolledNames {
+    names: HashMap<u64, (Arc<str>, u64)>,
+    round: u64,
+}
+
+impl PolledNames {
+    /// Fill `state.names` from the names in the poll and the ones before.
+    fn fill(&mut self, state: &mut WireRawState) {
+        self.round = self.round.wrapping_add(1);
+        let round = self.round;
+        let mut names = Vec::with_capacity(state.players.len());
+        for player in &state.players {
+            let entry = self
+                .names
+                .entry(player.id)
+                .or_insert_with(|| (Arc::from(""), round));
+            if !player.name.is_empty() && *entry.0 != *player.name {
+                entry.0 = player.name.as_str().into();
+            }
+            entry.1 = round;
+            names.push(entry.0.clone());
+        }
+        if self.names.len() > state.players.len() + 1024 {
+            self.names.retain(|_, (_, seen)| *seen == round);
+        }
+        state.names = names;
+    }
 }
 
 impl From<RawState> for WireRawState {
@@ -411,6 +615,7 @@ impl From<RawState> for WireRawState {
             players: raw.players.into_iter().map(WirePlayerState::from).collect(),
             vehicles: raw.vehicles,
             npcs: raw.npcs,
+            names: Vec::new(),
         }
     }
 }
@@ -421,6 +626,51 @@ struct RouteMove {
     zone: ZoneId,
 }
 
+/// One join the gateway's join thread asks a zone for. `key` matches the
+/// answer to the waiting session.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct JoinItem {
+    key: u64,
+    slot: u32,
+    name: String,
+    token: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct JoinedWire {
+    player_id: u64,
+    name: String,
+    /// The account behind the player: the gateway decides about admins too.
+    account: Option<u64>,
+    welcome: Vec<u8>,
+    frames: Vec<WireAppFrame>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct JoinResultWire {
+    key: u64,
+    outcome: Result<JoinedWire, String>,
+}
+
+/// How a client message reaches the zone that handles it.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+enum Via {
+    /// The sender is in this zone.
+    Own,
+    /// The sender is in another zone; the message is about a player of this one.
+    Guest(Guest),
+    /// The sender is in this zone, but wants something in the other one (a car
+    /// across the border): hand him over there first, then the message.
+    Follow(ZoneId),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ClientItem {
+    player_id: u64,
+    via: Via,
+    data: Vec<u8>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 enum ZoneRequest {
     Join {
@@ -428,8 +678,17 @@ enum ZoneRequest {
         name: String,
         token: String,
     },
+    /// Joins queued by the gateway's join thread, answered in order. The
+    /// gateway packet loops never wait for a zone to admit a player.
+    JoinBatch {
+        items: Vec<JoinItem>,
+    },
     Leave {
         player_id: u64,
+    },
+    /// Leaves the gateway queued since its last poll of this zone.
+    LeaveBatch {
+        player_ids: Vec<u64>,
     },
     Message {
         player_id: u64,
@@ -439,7 +698,7 @@ enum ZoneRequest {
     /// them for this zone. One reply carries every resulting frame and the
     /// route moves of the one rebalance after the batch.
     MessageBatch {
-        items: Vec<(u64, Vec<u8>)>,
+        items: Vec<ClientItem>,
     },
     Welcome {
         player_id: u64,
@@ -450,13 +709,27 @@ enum ZoneRequest {
     Import {
         transfer: ZoneTransfer,
     },
+    /// Every handoff from one source zone to this zone found by one
+    /// rebalance, in one round trip on the source's persistent peer link.
+    ImportBatch {
+        transfers: Vec<ZoneTransfer>,
+    },
+    /// The zone borders from now on. A map with an older epoch is ignored; a
+    /// zone that is not in the map takes no new players.
+    SetMap {
+        epoch: u64,
+        map: ZoneMap,
+    },
+    /// A client message handed on after its sender moved here (`Via::Follow`).
+    PlayerMessage {
+        player_id: u64,
+        data: Vec<u8>,
+    },
     AdminPlayers,
     AdminCharacters,
-    AdminKick {
-        player_id: u64,
-    },
-    AdminBan {
-        player_id: u64,
+    /// Something the gateway wants done in this zone (`cluster/control.rs`).
+    Order {
+        order: ZoneOrder,
     },
 }
 
@@ -465,35 +738,43 @@ impl ZoneRequest {
     /// handoff state and forward a leave to the target zone.
     fn allowed_for(&self, role: RpcRole) -> bool {
         match self {
-            ZoneRequest::Import { .. } => role == RpcRole::Peer,
+            ZoneRequest::Import { .. }
+            | ZoneRequest::ImportBatch { .. }
+            | ZoneRequest::PlayerMessage { .. } => role == RpcRole::Peer,
             ZoneRequest::Leave { .. } => true,
             ZoneRequest::Join { .. }
+            | ZoneRequest::JoinBatch { .. }
+            | ZoneRequest::LeaveBatch { .. }
             | ZoneRequest::Message { .. }
             | ZoneRequest::MessageBatch { .. }
             | ZoneRequest::Welcome { .. }
             | ZoneRequest::RawState
             | ZoneRequest::PollEvents
+            | ZoneRequest::SetMap { .. }
             | ZoneRequest::AdminPlayers
             | ZoneRequest::AdminCharacters
-            | ZoneRequest::AdminKick { .. }
-            | ZoneRequest::AdminBan { .. } => role == RpcRole::Gateway,
+            | ZoneRequest::Order { .. } => role == RpcRole::Gateway,
         }
     }
 
     fn label(&self) -> &'static str {
         match self {
             ZoneRequest::Join { .. } => "join",
+            ZoneRequest::JoinBatch { .. } => "join_batch",
             ZoneRequest::Leave { .. } => "leave",
+            ZoneRequest::LeaveBatch { .. } => "leave_batch",
             ZoneRequest::Message { .. } => "message",
             ZoneRequest::MessageBatch { .. } => "message_batch",
             ZoneRequest::Welcome { .. } => "welcome",
             ZoneRequest::RawState => "raw_state",
             ZoneRequest::PollEvents => "poll_events",
             ZoneRequest::Import { .. } => "import",
+            ZoneRequest::ImportBatch { .. } => "import_batch",
+            ZoneRequest::SetMap { .. } => "set_map",
+            ZoneRequest::PlayerMessage { .. } => "player_message",
             ZoneRequest::AdminPlayers => "admin_players",
             ZoneRequest::AdminCharacters => "admin_characters",
-            ZoneRequest::AdminKick { .. } => "admin_kick",
-            ZoneRequest::AdminBan { .. } => "admin_ban",
+            ZoneRequest::Order { .. } => "order",
         }
     }
 }
@@ -526,14 +807,22 @@ enum ZoneReply {
     Imported {
         player_ids: Vec<u64>,
     },
+    /// One result per transfer of an `ImportBatch`, in order.
+    ImportedBatch {
+        results: Vec<Result<Vec<u64>, String>>,
+    },
+    /// One result per item of a `JoinBatch`.
+    JoinedBatch {
+        results: Vec<JoinResultWire>,
+    },
     AdminPlayers {
         players: Vec<PlayerAdminView>,
     },
     AdminCharacters {
         characters: Vec<CharacterRow>,
     },
-    AdminResult {
-        ok: bool,
+    Order {
+        reply: OrderReply,
     },
     Error {
         message: String,
@@ -548,8 +837,21 @@ fn invalid_data(error: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error.to_string())
 }
 
+/// The zone is there, but its answer did not come in time.
+fn too_slow(error: &io::Error) -> bool {
+    matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)
+}
+
 fn connect_stream(addr: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
-    let stream = TcpStream::connect_timeout(&addr, timeout.min(Duration::from_secs(2)))?;
+    // The system answers a connection for a process that is only slow, so no answer here means the zone is gone
+    // (Windows reports a closed port this way).
+    let stream = TcpStream::connect_timeout(&addr, timeout.min(Duration::from_secs(2))).map_err(|error| {
+        if too_slow(&error) {
+            io::Error::new(io::ErrorKind::ConnectionRefused, format!("nobody answers there: {error}"))
+        } else {
+            error
+        }
+    })?;
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout.max(Duration::from_millis(500))))?;
@@ -627,16 +929,38 @@ fn derive_rpc_keys(
     (request, reply)
 }
 
-fn rpc_frame_mac(key: &[u8; RPC_KEY_LEN], seq: u64, payload: &[u8]) -> [u8; 32] {
-    rpc_hmac(
-        key,
-        &[
-            RPC_LABEL_FRAME,
-            &seq.to_be_bytes(),
-            &(payload.len() as u32).to_be_bytes(),
-            payload,
-        ],
-    )
+/// Encrypts or decrypts one direction of a connection. The sequence number is
+/// the nonce: a key is new for every connection, so a nonce never repeats.
+struct RpcCipher(ChaCha20Poly1305);
+
+impl RpcCipher {
+    fn new(key: &[u8; RPC_KEY_LEN]) -> Self {
+        Self(ChaCha20Poly1305::new(key.into()))
+    }
+
+    fn nonce(seq: u64) -> Nonce {
+        let mut nonce = [0u8; 12];
+        nonce[4..].copy_from_slice(&seq.to_be_bytes());
+        nonce.into()
+    }
+
+    fn seal(&self, seq: u64, header: &[u8], payload: &mut [u8]) -> io::Result<[u8; RPC_TAG_LEN]> {
+        self.0
+            .encrypt_in_place_detached(&Self::nonce(seq), header, payload)
+            .map(Into::into)
+            .map_err(|_| io::Error::other("zone RPC encryption failed"))
+    }
+
+    fn open(&self, seq: u64, header: &[u8], payload: &mut [u8], tag: &[u8]) -> io::Result<()> {
+        self.0
+            .decrypt_in_place_detached(&Self::nonce(seq), header, payload, Tag::from_slice(tag))
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "zone RPC frame authentication failed",
+                )
+            })
+    }
 }
 
 fn random_nonce() -> io::Result<[u8; 32]> {
@@ -646,16 +970,18 @@ fn random_nonce() -> io::Result<[u8; 32]> {
     Ok(nonce)
 }
 
-/// Authenticated, sequence-numbered RPC stream. `send_key` and `recv_key`
+/// Encrypted, sequence-numbered RPC stream. `send_key` and `recv_key`
 /// follow the connection direction: requests for gateway clients and peers,
 /// replies for zones.
 struct RpcStream {
     stream: TcpStream,
     role: RpcRole,
-    send_key: [u8; RPC_KEY_LEN],
-    recv_key: [u8; RPC_KEY_LEN],
+    send_key: RpcCipher,
+    recv_key: RpcCipher,
     send_seq: u64,
     recv_seq: u64,
+    /// Bytes read, for the gateway's poll statistics.
+    bytes_in: u64,
 }
 
 impl RpcStream {
@@ -705,10 +1031,11 @@ impl RpcStream {
         Ok(Self {
             stream,
             role,
-            send_key: request_key,
-            recv_key: reply_key,
+            send_key: RpcCipher::new(&request_key),
+            recv_key: RpcCipher::new(&reply_key),
             send_seq: 1,
             recv_seq: 1,
+            bytes_in: 0,
         })
     }
 
@@ -774,10 +1101,11 @@ impl RpcStream {
         Ok(Self {
             stream,
             role,
-            send_key: reply_key,
-            recv_key: request_key,
+            send_key: RpcCipher::new(&reply_key),
+            recv_key: RpcCipher::new(&request_key),
             send_seq: 1,
             recv_seq: 1,
+            bytes_in: 0,
         })
     }
 
@@ -785,20 +1113,32 @@ impl RpcStream {
         self.role
     }
 
-    fn write_payload(&mut self, payload: &[u8]) -> io::Result<()> {
-        if payload.len() > MAX_RPC_BYTES {
-            return Err(invalid_data("zone RPC payload is too large"));
-        }
-        let seq = self.send_seq;
+    fn header(len: usize, seq: u64) -> [u8; RPC_HEADER_LEN] {
         let mut header = [0u8; RPC_HEADER_LEN];
         header[..4].copy_from_slice(&RPC_MAGIC);
         header[4] = RPC_VERSION;
-        header[5..9].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+        header[5..9].copy_from_slice(&(len as u32).to_be_bytes());
         header[9..17].copy_from_slice(&seq.to_be_bytes());
-        let mac = rpc_frame_mac(&self.send_key, seq, payload);
-        header[17..17 + RPC_FRAME_MAC_LEN].copy_from_slice(&mac);
-        self.stream.write_all(&header)?;
-        self.stream.write_all(payload)?;
+        header
+    }
+
+    /// Serialises into the frame itself and encrypts it there: a whole-state
+    /// reply of a full zone is a megabyte, and every copy of it showed.
+    fn write_message(&mut self, message: &impl Serialize) -> io::Result<()> {
+        let mut frame = Vec::with_capacity(256);
+        frame.extend_from_slice(&[0u8; RPC_HEADER_LEN]);
+        bincode::serialize_into(&mut frame, message).map_err(invalid_data)?;
+        let len = frame.len() - RPC_HEADER_LEN;
+        if len > MAX_RPC_BYTES {
+            return Err(invalid_data("zone RPC payload is too large"));
+        }
+        let seq = self.send_seq;
+        let header = Self::header(len, seq);
+        frame[..RPC_HEADER_LEN].copy_from_slice(&header);
+        let tag = self.send_key.seal(seq, &header, &mut frame[RPC_HEADER_LEN..])?;
+        frame.extend_from_slice(&tag);
+        // One write: a small request is one segment.
+        self.stream.write_all(&frame)?;
         self.stream.flush()?;
         self.send_seq = seq
             .checked_add(1)
@@ -853,15 +1193,12 @@ impl RpcStream {
         if len > MAX_RPC_BYTES {
             return Err(invalid_data("zone RPC payload is too large"));
         }
-        let mut payload = vec![0u8; len];
+        let mut payload = vec![0u8; len + RPC_TAG_LEN];
         Self::read_frame_rest(&mut self.stream, &mut payload)?;
-        let expected = rpc_frame_mac(&self.recv_key, seq, &payload);
-        if !rpc_mac_eq(&header[17..17 + RPC_FRAME_MAC_LEN], &expected) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "zone RPC frame authentication failed",
-            ));
-        }
+        self.bytes_in += (RPC_HEADER_LEN + payload.len()) as u64;
+        let tag: [u8; RPC_TAG_LEN] = payload[len..].try_into().expect("tag length");
+        payload.truncate(len);
+        self.recv_key.open(seq, &header, &mut payload, &tag)?;
         self.recv_seq = seq
             .checked_add(1)
             .ok_or_else(|| io::Error::other("zone RPC sequence exhausted"))?;
@@ -869,8 +1206,7 @@ impl RpcStream {
     }
 
     fn write_request(&mut self, request: &ZoneRequest) -> io::Result<()> {
-        let payload = bincode::serialize(request).map_err(invalid_data)?;
-        self.write_payload(&payload)
+        self.write_message(request)
     }
 
     fn read_request(&mut self) -> io::Result<Option<ZoneRequest>> {
@@ -881,8 +1217,7 @@ impl RpcStream {
     }
 
     fn write_reply(&mut self, reply: &ZoneReply) -> io::Result<()> {
-        let payload = bincode::serialize(reply).map_err(invalid_data)?;
-        self.write_payload(&payload)
+        self.write_message(reply)
     }
 
     fn read_reply(&mut self) -> io::Result<ZoneReply> {
@@ -906,63 +1241,70 @@ fn connect_rpc(
     RpcStream::connect(stream, key, role)
 }
 
-/// One request on a fresh connection. Used for zone-to-zone handoffs so a
-/// zone's gateway connection can stay busy with snapshots.
-fn rpc_once(
-    addr: SocketAddr,
-    key: &[u8; RPC_KEY_LEN],
-    request: &ZoneRequest,
-) -> Result<ZoneReply, String> {
-    let mut stream = connect_rpc(addr, Duration::from_secs(5), key, RpcRole::Peer)
-        .map_err(|error| error.to_string())?;
-    stream
-        .write_request(request)
-        .map_err(|error| error.to_string())?;
-    stream.read_reply().map_err(|error| error.to_string())
-}
-
-/// Persistent gateway-to-zone connection. Reconnects once when the old stream
-/// closed, because a zone may restart.
+/// Persistent connection to a zone (from the gateway, or from a peer zone for
+/// handoffs). Reconnects once when the old stream closed, because a zone may
+/// restart. Every request it carries is safe to repeat: a zone answers a
+/// repeated handoff by refreshing the copy it already has.
 struct ZoneLink {
     addr: SocketAddr,
     timeout: Duration,
     secret: [u8; RPC_KEY_LEN],
+    role: RpcRole,
     stream: Mutex<Option<RpcStream>>,
+    /// Reply bytes received on this link.
+    bytes_in: AtomicU64,
+    /// The last request failed because the answer came too late (`too_slow`).
+    slow: AtomicBool,
 }
 
 impl ZoneLink {
-    /// Gateway request link: short enough that one unreachable zone cannot
-    /// hold the packet loop for long.
-    fn new(addr: SocketAddr, secret: [u8; RPC_KEY_LEN]) -> Self {
+    fn with(addr: SocketAddr, secret: [u8; RPC_KEY_LEN], timeout: Duration, role: RpcRole) -> Self {
         Self {
             addr,
-            timeout: Duration::from_millis(500),
+            timeout,
             secret,
+            role,
             stream: Mutex::new(None),
+            bytes_in: AtomicU64::new(0),
+            slow: AtomicBool::new(false),
         }
+    }
+
+    /// Gateway request link (admin calls): short enough that one unreachable
+    /// zone cannot hold a caller for long.
+    fn new(addr: SocketAddr, secret: [u8; RPC_KEY_LEN]) -> Self {
+        Self::with(addr, secret, Duration::from_millis(500), RpcRole::Gateway)
     }
 
     /// Message forwarder link. It is off the packet loop, so a batch may take
     /// longer (a zone busy with a join ramp and handoffs answered a 5,875
     /// message batch in 0.9 s); the poller, not this link, decides health.
     fn forwarder(addr: SocketAddr, secret: [u8; RPC_KEY_LEN]) -> Self {
-        Self {
-            addr,
-            timeout: Duration::from_secs(3),
-            secret,
-            stream: Mutex::new(None),
-        }
+        Self::with(addr, secret, Duration::from_secs(3), RpcRole::Gateway)
     }
 
     /// Dedicated background poll link. It must fail fast so the health flag
     /// clears before a message waits on a dead zone.
     fn poller(addr: SocketAddr, secret: [u8; RPC_KEY_LEN]) -> Self {
-        Self {
-            addr,
-            timeout: Duration::from_millis(750),
-            secret,
-            stream: Mutex::new(None),
-        }
+        Self::with(addr, secret, Duration::from_millis(750), RpcRole::Gateway)
+    }
+
+    /// The gateway's join thread: a batch of joins may wait on the zone's
+    /// account database.
+    fn joiner(addr: SocketAddr, secret: [u8; RPC_KEY_LEN]) -> Self {
+        Self::with(addr, secret, Duration::from_secs(5), RpcRole::Gateway)
+    }
+
+    /// Zone-to-zone handoff link. 0.10.7 opened a new authenticated TCP
+    /// connection for every single handoff.
+    fn peer(addr: SocketAddr, secret: [u8; RPC_KEY_LEN]) -> Self {
+        Self::with(addr, secret, Duration::from_secs(3), RpcRole::Peer)
+    }
+
+    /// The border thread: a new map is a small request, but the zone may be
+    /// busy with a crowd.
+    fn borders(addr: SocketAddr, secret: [u8; RPC_KEY_LEN]) -> Self {
+        Self::with(addr, secret, Duration::from_secs(2), RpcRole::Gateway)
     }
 
     fn request(&self, request: &ZoneRequest) -> Result<ZoneReply, String> {
@@ -970,9 +1312,10 @@ impl ZoneLink {
         let mut last_error = String::new();
         for attempt in 0..2 {
             if guard.is_none() {
-                match connect_rpc(self.addr, self.timeout, &self.secret, RpcRole::Gateway) {
+                match connect_rpc(self.addr, self.timeout, &self.secret, self.role) {
                     Ok(stream) => *guard = Some(stream),
                     Err(error) => {
+                        self.slow.store(too_slow(&error), Ordering::Relaxed);
                         last_error = error.to_string();
                         if attempt == 1 || error.kind() == io::ErrorKind::PermissionDenied {
                             break;
@@ -982,10 +1325,16 @@ impl ZoneLink {
                 }
             }
             let stream = guard.as_mut().expect("zone stream was just connected");
+            let before = stream.bytes_in;
             let result = stream.write_request(request).and_then(|_| stream.read_reply());
             match result {
-                Ok(reply) => return Ok(reply),
+                Ok(reply) => {
+                    self.bytes_in
+                        .fetch_add(stream.bytes_in - before, Ordering::Relaxed);
+                    return Ok(reply);
+                }
                 Err(error) => {
+                    self.slow.store(too_slow(&error), Ordering::Relaxed);
                     last_error = error.to_string();
                     *guard = None;
                 }
@@ -1034,6 +1383,14 @@ fn load_rpc_key(path: &Path, what: &str) -> Result<[u8; RPC_KEY_LEN]> {
 
 /// Create shared RPC key files for `pnet-server gateway` and zones.
 pub fn run_cluster_keygen(out: &Path) -> Result<()> {
+    for (label, path) in make_rpc_keys(out)? {
+        println!("{label} key: {}", path.display());
+    }
+    Ok(())
+}
+
+/// Both RPC key files in `out`; never replaces one that is there.
+pub(crate) fn make_rpc_keys(out: &Path) -> Result<Vec<(&'static str, PathBuf)>> {
     std::fs::create_dir_all(out).with_context(|| format!("create {}", out.display()))?;
     let files = [("rpc-gateway.key", "gateway"), ("rpc-peer.key", "peer")];
     for (name, label) in files {
@@ -1045,6 +1402,7 @@ pub fn run_cluster_keygen(out: &Path) -> Result<()> {
             );
         }
     }
+    let mut made = Vec::new();
     for (name, label) in files {
         let path = out.join(name);
         let mut key = [0u8; RPC_KEY_LEN];
@@ -1063,19 +1421,210 @@ pub fn run_cluster_keygen(out: &Path) -> Result<()> {
             .with_context(|| format!("write {}", path.display()))?;
         file.sync_all()
             .with_context(|| format!("sync {}", path.display()))?;
-        println!("{label} key: {}", path.display());
+        made.push((label, path));
     }
-    Ok(())
+    Ok(made)
 }
 
 // ---------------------------------------------------------------------------
 // Zone process
 // ---------------------------------------------------------------------------
 
+/// Names of the `ServerMessage` variants, by bincode tag, for the logs.
+const SERVER_MESSAGE_KINDS: [&str; 16] = [
+    "welcome",
+    "snapshot",
+    "event",
+    "kick",
+    "pong",
+    "voice_packet",
+    "voice_pcm",
+    "npc_claimed",
+    "npc_snapshot",
+    "appearance",
+    "damaged",
+    "damage_result",
+    "script_event",
+    "resource_start",
+    "resource_chunk",
+    "resource_stop",
+];
+
+/// Names of the `WorldEvent` variants, by bincode tag, for the logs.
+const WORLD_EVENT_KINDS: [&str; 14] = [
+    "player_joined",
+    "player_left",
+    "vehicle_spawned",
+    "vehicle_entered",
+    "vehicle_exited",
+    "vehicle_door",
+    "vehicle_honk",
+    "chat",
+    "announcement",
+    "vehicle_claimed",
+    "vehicle_enter_rejected",
+    "vehicle_removed",
+    "npc_owner",
+    "npc_removed",
+];
+
+/// A short name for an application frame's message (and world event) kind.
+fn frame_kind(data: &[u8]) -> &'static str {
+    let tag = |at: usize| {
+        data.get(at..at + 4)
+            .map(|bytes| u32::from_le_bytes(bytes.try_into().expect("four bytes")) as usize)
+    };
+    match tag(0) {
+        Some(2) => tag(4)
+            .and_then(|event| WORLD_EVENT_KINDS.get(event).copied())
+            .unwrap_or("event"),
+        Some(kind) => SERVER_MESSAGE_KINDS.get(kind).copied().unwrap_or("unknown"),
+        None => "empty",
+    }
+}
+
+/// The bincode prefix of a `leonida:population` script event.
+fn population_prefix() -> &'static [u8] {
+    static PREFIX: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    PREFIX.get_or_init(|| {
+        let mut bytes = bincode::serialize(&ServerMessage::ScriptEvent {
+            name: POPULATION_EVENT.into(),
+            payload: String::new(),
+        })
+        .expect("bincode of a script event cannot fail");
+        // Drop the empty payload's length.
+        bytes.truncate(bytes.len() - 8);
+        bytes
+    })
+}
+
+const POPULATION_EVENT: &str = "leonida:population";
+
+/// A zone's own population event counts only that zone's players (0.10.7
+/// games announced "963 players" and "1278 players" on one shard). The
+/// gateway sends the cluster's instead.
+fn is_population_frame(data: &[u8]) -> bool {
+    data.starts_with(population_prefix())
+}
+
+/// Request count, total and worst handler time.
+#[derive(Clone, Copy, Default)]
+struct Timing {
+    count: u64,
+    total_us: u64,
+    max_us: u64,
+}
+
+impl Timing {
+    fn add(&mut self, us: u64) {
+        self.count += 1;
+        self.total_us += us;
+        self.max_us = self.max_us.max(us);
+    }
+}
+
+/// What a zone did in the last 10 s; logged as "zone stats".
+#[derive(Default)]
+struct ZoneStats {
+    requests: Mutex<HashMap<&'static str, Timing>>,
+    messages: AtomicU64,
+    joins: AtomicU64,
+    join_failures: AtomicU64,
+    leaves: AtomicU64,
+    frames_queued: AtomicU64,
+    frames_dropped: AtomicU64,
+    population_dropped: AtomicU64,
+    rebalance: Mutex<Timing>,
+    handoff_rpc: Mutex<Timing>,
+    handoff_transfers: AtomicU64,
+    handoff_players: AtomicU64,
+    handoff_rejected: AtomicU64,
+    handoff_failed: AtomicU64,
+    imported_players: AtomicU64,
+    import_rejected: AtomicU64,
+    /// Players handed over to reach something across a border.
+    followed: AtomicU64,
+}
+
+impl ZoneStats {
+    fn request(&self, label: &'static str, us: u64) {
+        self.requests.lock().entry(label).or_default().add(us);
+    }
+
+    fn report(
+        &self,
+        zone: ZoneId,
+        players: usize,
+        vehicles: usize,
+        npcs: usize,
+        map_epoch: u64,
+        secs: f64,
+    ) {
+        let take = |counter: &AtomicU64| counter.swap(0, Ordering::Relaxed);
+        let per_s = |count: u64| (count as f64 / secs).round() as u64;
+        let mut requests: Vec<(&'static str, Timing)> =
+            std::mem::take(&mut *self.requests.lock()).into_iter().collect();
+        requests.sort_by(|a, b| b.1.total_us.cmp(&a.1.total_us));
+        let busiest: Vec<String> = requests
+            .iter()
+            .take(8)
+            .map(|(label, t)| {
+                format!(
+                    "{label}:{}/s avg {}us max {}us",
+                    per_s(t.count),
+                    t.total_us / t.count.max(1),
+                    t.max_us
+                )
+            })
+            .collect();
+        let busy_us: u64 = requests.iter().map(|(_, t)| t.total_us).sum();
+        let rebalance = std::mem::take(&mut *self.rebalance.lock());
+        let handoff = std::mem::take(&mut *self.handoff_rpc.lock());
+        let events = crate::backend::event_stats();
+        info!(
+            zone = %zone,
+            players,
+            vehicles,
+            npcs,
+            map_epoch,
+            followed = take(&self.followed),
+            messages_per_s = per_s(take(&self.messages)),
+            joins = take(&self.joins),
+            join_failures = take(&self.join_failures),
+            leaves = take(&self.leaves),
+            frames_per_s = per_s(take(&self.frames_queued)),
+            frames_dropped = take(&self.frames_dropped),
+            population_dropped = take(&self.population_dropped),
+            rpc_busy_pct = format_args!("{:.1}", busy_us as f64 / (secs * 10_000.0)),
+            rebalances_per_s = per_s(rebalance.count),
+            rebalance_avg_us = rebalance.total_us / rebalance.count.max(1),
+            rebalance_max_us = rebalance.max_us,
+            handoff_batches = handoff.count,
+            handoff_avg_rtt_us = handoff.total_us / handoff.count.max(1),
+            handoff_max_rtt_us = handoff.max_us,
+            handoff_transfers = take(&self.handoff_transfers),
+            handoff_players = take(&self.handoff_players),
+            handoff_rejected = take(&self.handoff_rejected),
+            handoff_failed = take(&self.handoff_failed),
+            imported_players = take(&self.imported_players),
+            import_rejected = take(&self.import_rejected),
+            events_all_total = events.0,
+            events_one_total = events.1,
+            vehicle_events_near_total = events.2,
+            vehicle_event_frames_total = events.3,
+            requests = %busiest.join(", "),
+            "zone stats"
+        );
+    }
+}
+
 struct ZoneContext {
     zone_id: ZoneId,
-    map: ZoneMap,
-    peers: HashMap<ZoneId, SocketAddr>,
+    /// The borders and their epoch (0: the ones from the command line).
+    map: RwLock<(u64, Arc<ZoneMap>)>,
+    /// Persistent handoff links to every peer zone.
+    peer_links: HashMap<ZoneId, ZoneLink>,
+    stats: ZoneStats,
     core: Arc<Mutex<Core>>,
     backend: Arc<PraetorBackend>,
     names: Mutex<HashMap<u64, Arc<str>>>,
@@ -1093,6 +1642,8 @@ struct ZoneContext {
     last_handoff: Mutex<HashMap<u64, ZoneId>>,
     /// Serialises border handoffs out of this zone.
     handoff: Mutex<()>,
+    /// When the last rebalance after a message batch ran.
+    last_rebalance: Mutex<Instant>,
     /// Shared key for gateway-role connections.
     gateway_key: [u8; RPC_KEY_LEN],
     /// Shared key for trusted peer-zone connections.
@@ -1109,10 +1660,15 @@ impl ZoneContext {
         gateway_key: [u8; RPC_KEY_LEN],
         peer_key: [u8; RPC_KEY_LEN],
     ) -> Self {
+        let peer_links = peers
+            .iter()
+            .map(|(zone, addr)| (*zone, ZoneLink::peer(*addr, peer_key)))
+            .collect();
         Self {
             zone_id,
-            map,
-            peers,
+            map: RwLock::new((0, Arc::new(map))),
+            peer_links,
+            stats: ZoneStats::default(),
             core,
             backend,
             gateway_key,
@@ -1123,6 +1679,7 @@ impl ZoneContext {
             uncertain: Mutex::new(HashMap::new()),
             last_handoff: Mutex::new(HashMap::new()),
             handoff: Mutex::new(()),
+            last_rebalance: Mutex::new(Instant::now()),
         }
     }
 
@@ -1169,12 +1726,32 @@ impl ZoneContext {
         if frames.is_empty() {
             return;
         }
+        let before = frames.len();
+        let frames: Vec<AppFrame> = frames
+            .into_iter()
+            .filter(|frame| !(frame.target.is_none() && is_population_frame(&frame.data)))
+            .collect();
+        let population = (before - frames.len()) as u64;
+        if population > 0 {
+            self.stats
+                .population_dropped
+                .fetch_add(population, Ordering::Relaxed);
+        }
+        if frames.is_empty() {
+            return;
+        }
+        self.stats
+            .frames_queued
+            .fetch_add(frames.len() as u64, Ordering::Relaxed);
         let mut events = self.events.lock();
-        const MAX_QUEUED_FRAMES: usize = 4096;
+        const MAX_QUEUED_FRAMES: usize = 16_384;
         if events.len() + frames.len() > MAX_QUEUED_FRAMES {
             let drop = events.len() + frames.len() - MAX_QUEUED_FRAMES;
             let current = events.len();
             events.drain(..drop.min(current));
+            self.stats
+                .frames_dropped
+                .fetch_add(drop.min(current) as u64, Ordering::Relaxed);
         }
         events.extend(frames.into_iter().map(WireAppFrame::from));
     }
@@ -1183,123 +1760,292 @@ impl ZoneContext {
         std::mem::take(&mut *self.events.lock())
     }
 
+    fn set_map(&self, epoch: u64, map: ZoneMap) {
+        let mut current = self.map.write();
+        if epoch <= current.0 {
+            return;
+        }
+        let rect = map.rect(self.zone_id).cloned();
+        *current = (epoch, Arc::new(map));
+        drop(current);
+        match rect {
+            Some(rect) => debug!(zone = %self.zone_id, epoch, ?rect, "zone borders moved"),
+            None => warn!(zone = %self.zone_id, epoch, "this zone has no area in the new map"),
+        }
+    }
+
     /// Move every player whose anchor is outside this zone's rectangle to the
     /// zone that owns the anchor. Vehicle occupants move together with the
     /// vehicle. New owner routes are queued in `moved` for the gateway.
     fn rebalance(&self) {
+        let started = Instant::now();
         let _handoff = self.handoff.lock();
+        let map = self.map.read().1.clone();
+        let mine = map.rect(self.zone_id).cloned();
         let mut handled: HashSet<u64> = HashSet::new();
-        for _round in 0..8 {
-            let crossings: Vec<(u64, ZoneId)> = {
-                let core = self.core.lock();
-                core.zone_anchors()
-                    .into_iter()
-                    .filter_map(|(player_id, position)| {
-                        if handled.contains(&player_id) {
-                            return None;
-                        }
-                        match self.map.owner_at(position.x, position.y) {
-                            Some(zone) if zone != self.zone_id => Some((player_id, zone)),
-                            _ => None,
-                        }
-                    })
-                    .collect()
-            };
-            if crossings.is_empty() {
+        for _round in 0..4 {
+            let crossings: Vec<(u64, ZoneId)> = self
+                .core
+                .lock()
+                .zone_anchors()
+                .into_iter()
+                .filter(|(player_id, _)| !handled.contains(player_id))
+                .filter_map(|(player_id, position)| {
+                    if mine.as_ref().is_some_and(|rect| {
+                        position.x >= rect.min_x - HANDOFF_MARGIN_M
+                            && position.x < rect.max_x + HANDOFF_MARGIN_M
+                            && position.y >= rect.min_y - HANDOFF_MARGIN_M
+                            && position.y < rect.max_y + HANDOFF_MARGIN_M
+                    }) {
+                        return None;
+                    }
+                    match map.owner_at(position.x, position.y) {
+                        Some(zone) if zone != self.zone_id => Some((player_id, zone)),
+                        _ => None,
+                    }
+                })
+                .collect();
+            if crossings.is_empty() || self.hand_over(crossings, &mut handled) == 0 {
                 break;
             }
-            let mut progress = false;
+        }
+        self.stats
+            .rebalance
+            .lock()
+            .add(started.elapsed().as_micros() as u64);
+    }
+
+    /// Hands players (each with the car he is in and everybody else in it) to
+    /// the given zones, in `ImportBatch` chunks on the persistent peer links.
+    /// The caller holds the `handoff` lock. Returns how many transfers went.
+    fn hand_over(&self, crossings: Vec<(u64, ZoneId)>, handled: &mut HashSet<u64>) -> usize {
+        let mut by_target: HashMap<ZoneId, Vec<(ZoneTransfer, Vec<u64>)>> = HashMap::new();
+        {
+            let core = self.core.lock();
             for (player_id, target_zone) in crossings {
-                if handled.contains(&player_id) {
+                // A vehicle's other occupants travel with the first of them.
+                if !handled.insert(player_id) {
                     continue;
                 }
-                let Some(addr) = self.peers.get(&target_zone).copied() else {
+                if !self.peer_links.contains_key(&target_zone) {
                     warn!(
                         zone = %self.zone_id,
                         player = player_id,
                         target = %target_zone,
                         "missing peer endpoint for zone handoff"
                     );
-                    handled.insert(player_id);
+                    continue;
+                }
+                let Some(transfer) = core.export_zone_transfer(player_id) else {
                     continue;
                 };
-                let Some(transfer) = self.core.lock().export_zone_transfer(player_id) else {
-                    handled.insert(player_id);
-                    continue;
-                };
-                let transfer_ids: Vec<u64> =
-                    transfer.players.iter().map(|p| p.profile.id).collect();
-                let request = ZoneRequest::Import {
-                    transfer: transfer.clone(),
-                };
-                let committed = match rpc_once(addr, &self.peer_key, &request) {
-                    Ok(ZoneReply::Imported { player_ids }) => {
-                        let removed = self.core.lock().remove_zone_transfer(&transfer);
-                        self.clear_uncertain(&transfer_ids);
-                        {
-                            let mut last = self.last_handoff.lock();
-                            for id in &transfer_ids {
-                                last.insert(*id, target_zone);
-                            }
+                let ids: Vec<u64> = transfer.players.iter().map(|p| p.profile.id).collect();
+                handled.extend(ids.iter().copied());
+                by_target.entry(target_zone).or_default().push((transfer, ids));
+            }
+        }
+        let mut committed = 0;
+        for (target_zone, batch) in by_target {
+            let link = &self.peer_links[&target_zone];
+            for chunk in batch.chunks(IMPORT_BATCH_TRANSFERS) {
+                let transfers: Vec<ZoneTransfer> =
+                    chunk.iter().map(|(transfer, _)| transfer.clone()).collect();
+                let rpc_started = Instant::now();
+                let reply = link.request(&ZoneRequest::ImportBatch { transfers });
+                self.stats
+                    .handoff_rpc
+                    .lock()
+                    .add(rpc_started.elapsed().as_micros() as u64);
+                let results = match reply {
+                    Ok(ZoneReply::ImportedBatch { results }) if results.len() == chunk.len() => {
+                        results
+                    }
+                    other => {
+                        let reason = match other {
+                            Ok(reply) => format!("unexpected handoff reply: {reply:?}"),
+                            Err(error) => error,
+                        };
+                        let earlier = self
+                            .stats
+                            .handoff_failed
+                            .fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                        if earlier < 8 {
+                            warn!(
+                                zone = %self.zone_id,
+                                target = %target_zone,
+                                transfers = chunk.len(),
+                                "zone handoff failed: {reason}"
+                            );
                         }
-                        let mut pending = self.moved.lock();
-                        for id in &transfer_ids {
-                            handled.insert(*id);
-                            pending.push(RouteMove {
+                        // The target may have imported them: remember it, so a
+                        // leave before the retry is forwarded there too.
+                        for (_, ids) in chunk {
+                            self.remember_uncertain(ids, target_zone);
+                        }
+                        continue;
+                    }
+                };
+                for ((transfer, ids), result) in chunk.iter().zip(results) {
+                    match result {
+                        Ok(player_ids) => {
+                            let removed = self.core.lock().remove_zone_transfer(transfer);
+                            self.clear_uncertain(ids);
+                            {
+                                let mut last = self.last_handoff.lock();
+                                for id in ids {
+                                    last.insert(*id, target_zone);
+                                }
+                            }
+                            self.moved.lock().extend(ids.iter().map(|id| RouteMove {
                                 player_id: *id,
                                 zone: target_zone,
-                            });
+                            }));
+                            self.stats.handoff_transfers.fetch_add(1, Ordering::Relaxed);
+                            self.stats
+                                .handoff_players
+                                .fetch_add(player_ids.len() as u64, Ordering::Relaxed);
+                            debug!(
+                                from = %self.zone_id,
+                                to = %target_zone,
+                                players = player_ids.len(),
+                                vehicles = transfer.vehicles.len(),
+                                removed,
+                                "zone handoff committed"
+                            );
+                            committed += 1;
                         }
-                        info!(
-                            from = %self.zone_id,
-                            to = %target_zone,
-                            players = player_ids.len(),
-                            vehicles = transfer.vehicles.len(),
-                            removed,
-                            "zone handoff committed"
-                        );
-                        true
-                    }
-                    Ok(ZoneReply::Error { message }) => {
-                        warn!(
-                            zone = %self.zone_id,
-                            player = player_id,
-                            target = %target_zone,
-                            "zone handoff rejected: {message}"
-                        );
-                        false
-                    }
-                    Ok(other) => {
-                        warn!(
-                            zone = %self.zone_id,
-                            player = player_id,
-                            target = %target_zone,
-                            "unexpected handoff reply: {other:?}"
-                        );
-                        self.remember_uncertain(&transfer_ids, target_zone);
-                        false
-                    }
-                    Err(error) => {
-                        warn!(
-                            zone = %self.zone_id,
-                            player = player_id,
-                            target = %target_zone,
-                            "zone handoff failed: {error}"
-                        );
-                        self.remember_uncertain(&transfer_ids, target_zone);
-                        false
-                    }
-                };
-                if committed {
-                    progress = true;
-                } else {
-                    for id in transfer_ids {
-                        handled.insert(id);
+                        Err(message) => {
+                            let earlier =
+                                self.stats.handoff_rejected.fetch_add(1, Ordering::Relaxed);
+                            if earlier < 8 {
+                                warn!(
+                                    zone = %self.zone_id,
+                                    players = ?ids,
+                                    target = %target_zone,
+                                    "zone handoff rejected: {message}"
+                                );
+                            }
+                        }
                     }
                 }
             }
-            if !progress {
-                break;
+        }
+        committed
+    }
+
+    /// `Via::Follow`: the player goes to the zone that has what he reached for
+    /// (a car across the border), and his message after him. If he does not get
+    /// it (the seat is taken), that zone hands him back by position.
+    fn follow(&self, player_id: u64, target: ZoneId, data: Vec<u8>) -> Vec<AppFrame> {
+        let moved = {
+            let _handoff = self.handoff.lock();
+            self.hand_over(vec![(player_id, target)], &mut HashSet::new()) > 0
+        };
+        if !moved {
+            // Still here: this zone answers as it can.
+            return self.backend.message(player_id, &data);
+        }
+        self.stats.followed.fetch_add(1, Ordering::Relaxed);
+        if let Some(link) = self.peer_links.get(&target) {
+            if let Err(error) = link.request(&ZoneRequest::PlayerMessage { player_id, data }) {
+                warn!(zone = %self.zone_id, player = player_id, target = %target, "message after a handoff was lost: {error}");
+            }
+        }
+        Vec::new()
+    }
+
+    /// Import one handoff. Never takes the handoff lock: 0.10.7 refused an
+    /// import while this zone handed someone off ("zone handoff busy"), and two
+    /// zones handing off in opposite directions refused each other over and
+    /// over at a busy border. The core lock alone keeps an import whole.
+    fn import(&self, transfer: ZoneTransfer) -> Result<Vec<u64>, String> {
+        let result = self.core.lock().import_zone_transfer(transfer);
+        match &result {
+            Ok(player_ids) => {
+                self.clear_last_handoff(player_ids);
+                self.stats
+                    .imported_players
+                    .fetch_add(player_ids.len() as u64, Ordering::Relaxed);
+            }
+            Err(message) => {
+                let earlier = self.stats.import_rejected.fetch_add(1, Ordering::Relaxed);
+                if earlier < 8 {
+                    warn!(zone = %self.zone_id, "zone import rejected: {message}");
+                }
+            }
+        }
+        result
+    }
+
+    /// One leave from the gateway (or forwarded by a peer zone).
+    fn leave(&self, player_id: u64) -> Vec<WireAppFrame> {
+        self.stats.leaves.fetch_add(1, Ordering::Relaxed);
+        // Wait for an in-flight outbound handoff to finish, so the leave sees
+        // its committed target and can forward to it when needed.
+        let (frames, targets) = {
+            let _handoff = self.handoff.lock();
+            let frames = wire_frames(self.backend.leave(player_id));
+            let mut targets = self.take_uncertain(player_id);
+            if let Some(last) = self.take_last_handoff(player_id) {
+                if last != self.zone_id && !targets.contains(&last) {
+                    targets.push(last);
+                }
+            }
+            (frames, targets)
+        };
+        for target in targets {
+            match self.peer_links.get(&target) {
+                Some(link) => {
+                    if let Err(error) = link.request(&ZoneRequest::Leave { player_id }) {
+                        warn!(
+                            zone = %self.zone_id,
+                            player = player_id,
+                            target = %target,
+                            "forwarded leave failed: {error}"
+                        );
+                        self.remember_uncertain(&[player_id], target);
+                    }
+                }
+                None => {
+                    warn!(
+                        zone = %self.zone_id,
+                        target = %target,
+                        "missing peer for forwarded leave"
+                    );
+                    self.remember_uncertain(&[player_id], target);
+                }
+            }
+        }
+        frames
+    }
+
+    fn join(&self, slot: u32, name: &str, token: &str) -> Result<JoinedWire, String> {
+        self.joined(self.backend.join(slot, name, token))
+    }
+
+    fn join_many(&self, items: Vec<JoinItem>) -> Vec<JoinResultWire> {
+        let (keys, asked): (Vec<_>, Vec<_>) = items.into_iter().map(|item| (item.key, (item.name, item.token))).unzip();
+        keys.into_iter()
+            .zip(self.backend.join_many(&asked))
+            .map(|(key, outcome)| JoinResultWire { key, outcome: self.joined(outcome) })
+            .collect()
+    }
+
+    fn joined(&self, outcome: Result<JoinTicket, String>) -> Result<JoinedWire, String> {
+        match outcome {
+            Ok(ticket) => {
+                self.stats.joins.fetch_add(1, Ordering::Relaxed);
+                Ok(JoinedWire {
+                    account: self.core.lock().player_account(ticket.player_id),
+                    player_id: ticket.player_id,
+                    name: ticket.name,
+                    welcome: ticket.welcome,
+                    frames: wire_frames(ticket.frames),
+                })
+            }
+            Err(message) => {
+                self.stats.join_failures.fetch_add(1, Ordering::Relaxed);
+                Err(message)
             }
         }
     }
@@ -1307,57 +2053,30 @@ impl ZoneContext {
 
 fn handle_zone_request(ctx: &ZoneContext, request: ZoneRequest) -> ZoneReply {
     match request {
-        ZoneRequest::Join { slot, name, token } => match ctx.backend.join(slot, &name, &token) {
-            Ok(ticket) => ZoneReply::Joined {
-                player_id: ticket.player_id,
-                name: ticket.name,
-                welcome: ticket.welcome,
-                frames: wire_frames(ticket.frames),
+        ZoneRequest::Join { slot, name, token } => match ctx.join(slot, &name, &token) {
+            Ok(joined) => ZoneReply::Joined {
+                player_id: joined.player_id,
+                name: joined.name,
+                welcome: joined.welcome,
+                frames: joined.frames,
             },
             Err(message) => ZoneReply::Error { message },
         },
-        ZoneRequest::Leave { player_id } => {
-            // Wait for an in-flight outbound handoff to finish, so the leave
-            // sees its committed target and can forward to it when needed.
-            let (frames, targets) = {
-                let _handoff = ctx.handoff.lock();
-                let frames = wire_frames(ctx.backend.leave(player_id));
-                let mut targets = ctx.take_uncertain(player_id);
-                if let Some(last) = ctx.take_last_handoff(player_id) {
-                    if last != ctx.zone_id && !targets.contains(&last) {
-                        targets.push(last);
-                    }
-                }
-                (frames, targets)
-            };
-            for target in targets {
-                match ctx.peers.get(&target).copied() {
-                    Some(addr) => {
-                        if let Err(error) =
-                            rpc_once(addr, &ctx.peer_key, &ZoneRequest::Leave { player_id })
-                        {
-                            warn!(
-                                zone = %ctx.zone_id,
-                                player = player_id,
-                                target = %target,
-                                "forwarded leave failed: {error}"
-                            );
-                            ctx.remember_uncertain(&[player_id], target);
-                        }
-                    }
-                    None => {
-                        warn!(
-                            zone = %ctx.zone_id,
-                            target = %target,
-                            "missing peer for forwarded leave"
-                        );
-                        ctx.remember_uncertain(&[player_id], target);
-                    }
-                }
+        ZoneRequest::JoinBatch { items } => ZoneReply::JoinedBatch {
+            results: ctx.join_many(items),
+        },
+        ZoneRequest::Leave { player_id } => ZoneReply::Ok {
+            frames: ctx.leave(player_id),
+        },
+        ZoneRequest::LeaveBatch { player_ids } => {
+            let mut frames = Vec::new();
+            for player_id in player_ids {
+                frames.extend(ctx.leave(player_id));
             }
             ZoneReply::Ok { frames }
         }
         ZoneRequest::Message { player_id, data } => {
+            ctx.stats.messages.fetch_add(1, Ordering::Relaxed);
             let frames = wire_frames(ctx.backend.message(player_id, &data));
             ctx.rebalance();
             let moved = ctx.take_moved();
@@ -1366,11 +2085,31 @@ fn handle_zone_request(ctx: &ZoneContext, request: ZoneRequest) -> ZoneReply {
         ZoneRequest::MessageBatch { items } => {
             // One rebalance per batch, not per message: a rebalance walks every
             // player of the zone, so per message it grew with players squared.
+            ctx.stats
+                .messages
+                .fetch_add(items.len() as u64, Ordering::Relaxed);
             let mut frames = Vec::new();
-            for (player_id, data) in items {
-                frames.extend(wire_frames(ctx.backend.message(player_id, &data)));
+            for item in items {
+                frames.extend(wire_frames(match item.via {
+                    Via::Own => ctx.backend.message(item.player_id, &item.data),
+                    Via::Guest(guest) => ctx.backend.guest_message(guest, &item.data),
+                    Via::Follow(target) => ctx.follow(item.player_id, target, item.data),
+                }));
             }
-            ctx.rebalance();
+            // At most every 20 ms: a border crossing still moves within one
+            // or two batches, and the zone tick reconciles every ~250 ms.
+            let due = {
+                let mut last = ctx.last_rebalance.lock();
+                if last.elapsed() >= Duration::from_millis(20) {
+                    *last = Instant::now();
+                    true
+                } else {
+                    false
+                }
+            };
+            if due {
+                ctx.rebalance();
+            }
             let moved = ctx.take_moved();
             ZoneReply::MessageResult { frames, moved }
         }
@@ -1389,22 +2128,25 @@ fn handle_zone_request(ctx: &ZoneContext, request: ZoneRequest) -> ZoneReply {
             frames: ctx.take_events(),
             moved: ctx.take_moved(),
         },
-        ZoneRequest::Import { transfer } => {
-            // Never wait for another zone's outbound handoff while holding our
-            // own lock: two zones handing off in opposite directions would
-            // deadlock. The source retries on the next tick or message.
-            let Some(_handoff) = ctx.handoff.try_lock() else {
-                return ZoneReply::Error {
-                    message: "zone handoff busy".into(),
-                };
-            };
-            match ctx.core.lock().import_zone_transfer(transfer) {
-                Ok(player_ids) => {
-                    ctx.clear_last_handoff(&player_ids);
-                    ZoneReply::Imported { player_ids }
-                }
-                Err(message) => ZoneReply::Error { message },
-            }
+        ZoneRequest::Import { transfer } => match ctx.import(transfer) {
+            Ok(player_ids) => ZoneReply::Imported { player_ids },
+            Err(message) => ZoneReply::Error { message },
+        },
+        ZoneRequest::ImportBatch { transfers } => ZoneReply::ImportedBatch {
+            results: transfers
+                .into_iter()
+                .map(|transfer| ctx.import(transfer))
+                .collect(),
+        },
+        ZoneRequest::SetMap { epoch, map } => {
+            ctx.set_map(epoch, map);
+            ZoneReply::Ok { frames: Vec::new() }
+        }
+        ZoneRequest::PlayerMessage { player_id, data } => {
+            let frames = ctx.backend.message(player_id, &data);
+            // The sender's gateway polls these; the peer that asked does not.
+            ctx.push_frames(frames);
+            ZoneReply::Ok { frames: Vec::new() }
         }
         ZoneRequest::AdminPlayers => ZoneReply::AdminPlayers {
             players: ctx.core.lock().players_view(),
@@ -1417,11 +2159,8 @@ fn handle_zone_request(ctx: &ZoneContext, request: ZoneRequest) -> ZoneReply {
             Ok(characters) => ZoneReply::AdminCharacters { characters },
             Err(message) => ZoneReply::Error { message },
         },
-        ZoneRequest::AdminKick { player_id } => ZoneReply::AdminResult {
-            ok: ctx.core.lock().admin_kick(player_id),
-        },
-        ZoneRequest::AdminBan { player_id } => ZoneReply::AdminResult {
-            ok: ctx.core.lock().admin_ban(player_id),
+        ZoneRequest::Order { order } => ZoneReply::Order {
+            reply: control::carry_out(&ctx.core, order),
         },
     }
 }
@@ -1444,6 +2183,7 @@ fn handle_zone_connection(stream: TcpStream, ctx: Arc<ZoneContext>, stop: Arc<At
     // the zone saves characters and closes the store.
     let _ = conn.stream.set_read_timeout(Some(Duration::from_millis(200)));
     let _ = conn.stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let mut raw_names = RawStateNames::default();
     loop {
         if stop.load(Ordering::Relaxed) {
             break;
@@ -1453,7 +2193,21 @@ fn handle_zone_connection(stream: TcpStream, ctx: Arc<ZoneContext>, stop: Arc<At
             Ok(Some(request)) => {
                 let request_name = request.label();
                 let reply = if request.allowed_for(role) {
-                    handle_zone_request(&ctx, request)
+                    let started = Instant::now();
+                    let reply = if matches!(request, ZoneRequest::RawState) {
+                        // Names once per connection (`RawStateNames`).
+                        let mut names = ctx.names.lock();
+                        let raw = ctx.core.lock().raw_state(&mut names);
+                        drop(names);
+                        ZoneReply::RawState {
+                            state: raw_names.wire(raw),
+                        }
+                    } else {
+                        handle_zone_request(&ctx, request)
+                    };
+                    ctx.stats
+                        .request(request_name, started.elapsed().as_micros() as u64);
+                    reply
                 } else {
                     warn!(
                         zone = %ctx.zone_id,
@@ -1488,18 +2242,40 @@ fn handle_zone_connection(stream: TcpStream, ctx: Arc<ZoneContext>, stop: Arc<At
 
 fn spawn_zone_tick(ctx: Arc<ZoneContext>, stop: Arc<AtomicBool>) -> JoinHandle<()> {
     thread::spawn(move || {
-        let mut last_periodic = Instant::now();
         let mut last_reconcile = Instant::now();
+        let mut last_report = Instant::now();
+        let mut tick = Timing::default();
         // Offset each zone's reconciliation so opposite border crossings do
         // not always retry in lockstep.
         let reconcile_every = Duration::from_millis(250 + (ctx.zone_id.0 as u64 % 7) * 23);
         while !stop.load(Ordering::Relaxed) {
+            let started = Instant::now();
             let frames = ctx.backend.tick();
             ctx.push_frames(frames);
-            if last_periodic.elapsed() >= Duration::from_millis(100) {
-                last_periodic = Instant::now();
-                let frames = ctx.backend.periodic();
-                ctx.push_frames(frames);
+            tick.add(started.elapsed().as_micros() as u64);
+            // No periodic NPC batches here. 0.10.7 built one for every player
+            // of the zone ten times a second and sent them through the gateway
+            // to protocol 10 bots that never read them (the 8,000 bot run: up
+            // to 80,000 frames a second on the gateway's tick). The gateway
+            // builds them from the merged state for its protocol 9 sessions;
+            // protocol 10 sessions get NPCs in their state frames.
+            if last_report.elapsed() >= Duration::from_secs(10) {
+                let secs = last_report.elapsed().as_secs_f64();
+                last_report = Instant::now();
+                let (players, vehicles, npcs) = {
+                    let core = ctx.core.lock();
+                    (core.player_count(), core.vehicle_count(), core.npc_count())
+                };
+                info!(
+                    zone = %ctx.zone_id,
+                    ticks_per_s = format_args!("{:.1}", tick.count as f64 / secs),
+                    tick_avg_us = tick.total_us / tick.count.max(1),
+                    tick_max_us = tick.max_us,
+                    "zone tick"
+                );
+                tick = Timing::default();
+                ctx.stats
+                    .report(ctx.zone_id, players, vehicles, npcs, ctx.map.read().0, secs);
             }
             // Retry a handoff whose reply was lost even when the player stops
             // sending messages after crossing the border.
@@ -1543,7 +2319,11 @@ pub fn run_zone(args: ZoneArgs) -> Result<()> {
 
     let mut initial_core = Core::new(format!("zone-{}", args.id), args.starting_balance);
     initial_core.set_admins(&args.admins);
+    initial_core.set_ac(args.ac_strikes, args.ac_window_seconds.saturating_mul(1_000));
     initial_core.set_zone_id(zone_id);
+    // 62 ids a second since the last start, and it starts over after two
+    // years.
+    initial_core.start_ids_at((crate::state::now_ms() / 16) as u32);
     // Parked vehicles stay in their zone while their owner is in another
     // zone. Normal claimed-vehicle idle cleanup still applies after 10
     // minutes; the 30-second missing-owner sweep would delete a parked car
@@ -1580,12 +2360,7 @@ pub fn run_zone(args: ZoneArgs) -> Result<()> {
         )?),
         _ => None,
     };
-    let admin_token = crate::env_token(&[
-        "PRAETOR_SERVER_TOKEN",
-        "PRAETOR_ADMIN_TOKEN",
-        "EAGLE_EYE_SERVER_TOKEN",
-        "EAGLE_EYE_ADMIN_TOKEN",
-    ]);
+    let admin_token = crate::admin_token();
     if args.no_admin && args.admin_port.is_some() {
         bail!("--no-admin cannot be used with --admin-port");
     }
@@ -1601,6 +2376,14 @@ pub fn run_zone(args: ZoneArgs) -> Result<()> {
                 .map(|_| 39002u16.saturating_add(args.id.saturating_sub(1)))
         })
     };
+    let mut manifests = args.mods_dir.as_deref().map(crate::mods::load).unwrap_or_default();
+    for manifest in &mut manifests {
+        manifest
+            .vehicles
+            .retain(|vehicle| map.owner_at(vehicle.x, vehicle.y) == Some(zone_id));
+    }
+    crate::backend::apply_mod_vehicles(&core, &manifests);
+    let backend_slot: Arc<Mutex<Option<Arc<PraetorBackend>>>> = Arc::new(Mutex::new(None));
     if let Some(port) = admin_port {
         let token = admin_token
             .context("--admin-port needs PRAETOR_SERVER_TOKEN (the admin token)")?;
@@ -1614,9 +2397,12 @@ pub fn run_zone(args: ZoneArgs) -> Result<()> {
                 port,
                 token,
                 audit_path: args.audit_log.clone(),
+                server_name: format!("PRAETOR zone {}", args.id),
+                owners: Vec::new(),
             },
             auth_db,
             auth_cache.clone(),
+            backend_slot.clone(),
         )
         .with_context(|| format!("start zone {} admin API on port {port}", args.id))?;
     } else if args.no_admin {
@@ -1627,7 +2413,14 @@ pub fn run_zone(args: ZoneArgs) -> Result<()> {
             "PRAETOR_SERVER_TOKEN is not set; zone admin HTTP API disabled"
         );
     }
-    let backend = Arc::new(PraetorBackend::new(core.clone(), auth_cache, &[], 60.0));
+    let backend = Arc::new(
+        // Voice, looks and resources are the gateway's; the zone checks hits.
+        PraetorBackend::new(core.clone(), auth_cache, &manifests, 0.0).with_extensions(ExtConfig {
+            pvp: !args.no_pvp,
+            ..Default::default()
+        }),
+    );
+    *backend_slot.lock() = Some(backend.clone());
     let ctx = Arc::new(ZoneContext::new(
         zone_id,
         map,
@@ -1645,6 +2438,18 @@ pub fn run_zone(args: ZoneArgs) -> Result<()> {
     info!(zone = %zone_id, "zone listening on {local}");
 
     let stop = Arc::new(AtomicBool::new(false));
+    // The zone admin API (players, kick, ban, characters) answers only while
+    // the shard state is Running; a zone has no supervisor loop of its own.
+    crate::lifecycle::begin_run(stop.clone());
+    // A stop from the system saves the players first.
+    ctrlc::set_handler(crate::lifecycle::request_exit).context("install shutdown handler")?;
+    if args.with_parent {
+        let stop = stop.clone();
+        thread::Builder::new().name("parent-watch".into()).spawn(move || {
+            let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
+            stop.store(true, Ordering::Relaxed);
+        })?;
+    }
     let tick = spawn_zone_tick(ctx.clone(), stop.clone());
     let deadline = (args.seconds > 0).then(|| Instant::now() + Duration::from_secs(args.seconds));
     let mut fatal: Option<io::Error> = None;
@@ -1706,71 +2511,200 @@ pub fn run_zone(args: ZoneArgs) -> Result<()> {
 /// Merge all zone RawStates into one frame input. An id that briefly exists
 /// in two zones during a handoff is taken from the zone named by the live
 /// gateway route; duplicate NPCs keep the first copy.
+fn player_state(player: &WirePlayerState, name: Arc<str>) -> PlayerState {
+    PlayerState {
+        id: player.id,
+        name,
+        position: player.position,
+        velocity: player.velocity,
+        yaw: player.yaw,
+        pitch: player.pitch,
+        health: player.health,
+        armor: player.armor,
+        weapon: player.weapon,
+        flags: player.flags,
+        vehicle_id: player.vehicle_id,
+        seat: player.seat,
+        seq: player.seq,
+        age_ms: player.age_ms,
+        character_hash: player.character_hash,
+        model: player.model,
+        level: player.level,
+        xp: player.xp,
+    }
+}
+
+/// Merge the zones' latest states into one world. A player or vehicle that
+/// two zones list (a handoff in flight) comes from the zone the gateway's
+/// route names. `names` keeps one shared name string per player between
+/// merges, so a merge of 30,000 players does not allocate 30,000 names.
 fn merge_raw_states(
-    states: Vec<(ZoneId, WireRawState)>,
+    states: &[(ZoneId, Arc<WireRawState>)],
     routes: &HashMap<u64, ZoneId>,
-) -> RawState {
+    names: &mut HashMap<u64, Arc<str>>,
+) -> (RawState, Vec<ZoneId>) {
     let mut tick = 0u64;
     let mut server_time_ms = 0u64;
     let mut world: Option<WorldSnapshot> = None;
-    let mut players: HashMap<u64, WirePlayerState> = HashMap::new();
-    let mut vehicles: HashMap<u64, VehicleSnapshot> = HashMap::new();
-    let mut npcs: HashMap<u32, NpcSnapshot> = HashMap::new();
+    let capacity: usize = states.iter().map(|(_, state)| state.players.len()).sum();
+    // Every zone's players sorted by id, the routed zone's copy first; the
+    // first of each id wins. A sort is cheaper than a 30,000-entry map.
+    let mut players: Vec<(u64, bool, &WirePlayerState, Option<&Arc<str>>)> =
+        Vec::with_capacity(capacity);
+    let mut vehicles: HashMap<u64, (ZoneId, &VehicleSnapshot)> = HashMap::new();
+    let mut npcs: HashMap<u32, &NpcSnapshot> = HashMap::new();
     for (zone_id, state) in states {
         tick = tick.max(state.tick);
         server_time_ms = server_time_ms.max(state.server_time_ms);
-        if world.is_none() {
+        // The clocks of the zones agree (`ZoneOrder::Follow`), except in a
+        // zone that just restarted: it starts again at revision 0.
+        if world.is_none_or(|world| world.revision < state.world.revision) {
             world = Some(state.world);
         }
-        for player in state.players {
-            let preferred = routes.get(&player.id) == Some(&zone_id);
-            if players.contains_key(&player.id) && !preferred {
-                continue;
-            }
-            players.insert(player.id, player);
+        for (index, player) in state.players.iter().enumerate() {
+            let preferred = routes.get(&player.id) == Some(zone_id);
+            players.push((player.id, preferred, player, state.names.get(index)));
         }
-        for vehicle in state.vehicles {
-            let preferred = routes.get(&vehicle.owner) == Some(&zone_id);
+        for vehicle in &state.vehicles {
+            let preferred = routes.get(&vehicle.owner) == Some(zone_id);
             if vehicles.contains_key(&vehicle.id) && !preferred {
                 continue;
             }
-            vehicles.insert(vehicle.id, vehicle);
+            vehicles.insert(vehicle.id, (*zone_id, vehicle));
         }
-        for npc in state.npcs {
+        for npc in &state.npcs {
             npcs.entry(npc.id).or_insert(npc);
         }
     }
-    let mut players: Vec<PlayerState> = players.into_values().map(PlayerState::from).collect();
-    players.sort_by_key(|player| player.id);
-    let mut vehicles: Vec<VehicleSnapshot> = vehicles.into_values().collect();
-    vehicles.sort_by_key(|vehicle| vehicle.id);
-    let mut npcs: Vec<NpcSnapshot> = npcs.into_values().collect();
-    npcs.sort_by_key(|npc| npc.id);
-    RawState {
-        tick,
-        server_time_ms,
-        world: world.unwrap_or_default(),
-        players,
-        vehicles,
-        npcs,
+    players.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+    players.dedup_by_key(|entry| entry.0);
+    let mut merged: Vec<PlayerState> = Vec::with_capacity(players.len());
+    for (_, _, player, polled) in &players {
+        // The poller's shared name: no compare, no copy. Without one (a
+        // state that did not come through a poller), the merge's own cache.
+        let name = match polled {
+            Some(name) if !name.is_empty() => (*name).clone(),
+            _ => match names.get(&player.id) {
+                Some(name) if player.name.is_empty() || **name == *player.name => name.clone(),
+                _ => {
+                    let name: Arc<str> = player.name.as_str().into();
+                    names.insert(player.id, name.clone());
+                    name
+                }
+            },
+        };
+        merged.push(player_state(player, name));
+    }
+    // Forget the names of players who are gone.
+    if names.len() > merged.len() + 1024 {
+        names.retain(|id, _| {
+            players
+                .binary_search_by_key(id, |entry| entry.0)
+                .is_ok()
+        });
+    }
+    let mut vehicles: Vec<(ZoneId, &VehicleSnapshot)> = vehicles.into_values().collect();
+    vehicles.sort_unstable_by_key(|(_, vehicle)| vehicle.id);
+    let vehicle_zones: Vec<ZoneId> = vehicles.iter().map(|(zone, _)| *zone).collect();
+    let vehicles: Vec<VehicleSnapshot> = vehicles.into_iter().map(|(_, vehicle)| vehicle.clone()).collect();
+    let mut npcs: Vec<NpcSnapshot> = npcs.into_values().cloned().collect();
+    npcs.sort_unstable_by_key(|npc| npc.id);
+    (
+        RawState {
+            tick,
+            server_time_ms,
+            world: world.unwrap_or_default(),
+            players: merged,
+            vehicles,
+            npcs,
+        },
+        vehicle_zones,
+    )
+}
+
+/// The clock the zone pollers share and the merger's wake-up. Every zone is
+/// asked for its state at the same moment, so one merge right after holds the
+/// newest state of all of them (0.10.8 polled each zone on its own phase and
+/// merged twice as often to make up for it).
+struct Beat {
+    start: Instant,
+    /// Time between two polls of a zone, in microseconds: twice per snapshot
+    /// while that is cheap, down to once per snapshot when the state is large.
+    every_us: AtomicU64,
+    fastest: Duration,
+    slowest: Duration,
+    fresh: Mutex<()>,
+    ready: Condvar,
+}
+
+impl Beat {
+    fn new(snapshot_hz: u16) -> Self {
+        let snapshot = 1000 / u64::from(snapshot_hz.max(1));
+        let fastest = Duration::from_millis((snapshot / 2).clamp(12, 50));
+        Self {
+            start: Instant::now(),
+            every_us: AtomicU64::new(fastest.as_micros() as u64),
+            fastest,
+            slowest: Duration::from_millis(snapshot.clamp(25, 100)),
+            fresh: Mutex::new(()),
+            ready: Condvar::new(),
+        }
+    }
+
+    /// The first beat after now, as time since `start`.
+    fn next(&self) -> Duration {
+        let every = self.every_us.load(Ordering::Relaxed).max(1);
+        let now = self.start.elapsed().as_micros() as u64;
+        Duration::from_micros((now / every + 1) * every)
+    }
+
+    /// Adjusts the beat to what one round (poll and merge) costs: at most a
+    /// third of the time goes into it.
+    fn cost(&self, took: Duration) {
+        let wanted = (took * 3).clamp(self.fastest, self.slowest).as_micros() as u64;
+        let now = self.every_us.load(Ordering::Relaxed);
+        // Quick to slow down, slow to speed up.
+        let next = if wanted > now { (now + wanted) / 2 } else { (now * 15 + wanted) / 16 };
+        self.every_us.store(next, Ordering::Relaxed);
+    }
+
+    fn notify(&self) {
+        let _fresh = self.fresh.lock();
+        self.ready.notify_all();
+    }
+
+    fn wait(&self, limit: Duration) {
+        let mut fresh = self.fresh.lock();
+        self.ready.wait_for(&mut fresh, limit);
     }
 }
 
 /// Cached state and events for one zone. A dedicated poller thread refreshes
-/// it so the gateway packet loop never waits on a zone for snapshots or ticks.
+/// it so the gateway packet loops never wait on a zone for snapshots or ticks.
 struct ZoneCache {
-    state: Mutex<Option<WireRawState>>,
-    /// Bumped (shared by every zone of the gateway) each time a poll brings a new state, so the merged view is rebuilt
-    /// only then.
+    /// Shared, so the merger reads it without copying 30,000 players.
+    state: Mutex<Option<Arc<WireRawState>>>,
+    /// Bumped (shared by every zone of the gateway) each time a poll brings a
+    /// new state, so the merged view is rebuilt only then.
     generation: Arc<AtomicU64>,
+    /// States received from this zone.
+    version: AtomicU64,
+    /// Since when it has not answered.
+    down_since: Mutex<Option<Instant>>,
+    /// The last failure was an answer that came too late, not a zone that is gone.
+    slow: AtomicBool,
     events: Mutex<Vec<WireAppFrame>>,
     moved: Mutex<Vec<RouteMove>>,
-    /// Leaves waiting for a zone that was down or timed out. The poller sends
-    /// them when the zone answers again, so the zone does not keep a ghost.
+    /// Leaves for this zone. The poller sends them together; a zone that was
+    /// down gets them when it answers again, so it does not keep a ghost.
     pending_leaves: Mutex<Vec<u64>>,
     healthy: AtomicBool,
     /// Frames dropped because the gateway's tick did not take them in time.
     dropped_frames: AtomicU64,
+    /// Whole-state polls in the last report window: count, time, bytes.
+    raw_polls: Mutex<Timing>,
+    raw_bytes: AtomicU64,
+    leaves_sent: AtomicU64,
 }
 
 impl ZoneCache {
@@ -1778,11 +2712,17 @@ impl ZoneCache {
         Self {
             state: Mutex::new(None),
             generation,
+            version: AtomicU64::new(0),
+            down_since: Mutex::new(None),
+            slow: AtomicBool::new(false),
             events: Mutex::new(Vec::new()),
             moved: Mutex::new(Vec::new()),
             pending_leaves: Mutex::new(Vec::new()),
             healthy: AtomicBool::new(true),
             dropped_frames: AtomicU64::new(0),
+            raw_polls: Mutex::new(Timing::default()),
+            raw_bytes: AtomicU64::new(0),
+            leaves_sent: AtomicU64::new(0),
         }
     }
 
@@ -1792,7 +2732,7 @@ impl ZoneCache {
         }
         let mut events = self.events.lock();
         // Message replies come through here too since the batched forwarder.
-        const MAX_QUEUED_FRAMES: usize = 16_384;
+        const MAX_QUEUED_FRAMES: usize = 65_536;
         if events.len() + frames.len() > MAX_QUEUED_FRAMES {
             let drop = events.len() + frames.len() - MAX_QUEUED_FRAMES;
             let current = events.len();
@@ -1829,7 +2769,7 @@ impl ZoneCache {
 /// Client messages waiting for one zone. The gateway's packet loop only pushes
 /// here; the zone's forwarder thread sends them as `MessageBatch` requests.
 struct MessageQueue {
-    items: Mutex<VecDeque<(u64, Vec<u8>)>>,
+    items: Mutex<VecDeque<ClientItem>>,
     ready: Condvar,
     dropped: AtomicU64,
     peak: AtomicU64,
@@ -1852,21 +2792,26 @@ impl MessageQueue {
         }
     }
 
-    fn push(&self, player_id: u64, data: Vec<u8>) {
+    fn push(&self, player_id: u64, via: Via, data: Vec<u8>) {
         let mut items = self.items.lock();
         if items.len() >= MAX_QUEUED_MESSAGES {
             self.dropped.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        items.push_back((player_id, data));
+        let was_empty = items.is_empty();
+        items.push_back(ClientItem { player_id, via, data });
         self.peak.fetch_max(items.len() as u64, Ordering::Relaxed);
         drop(items);
-        self.ready.notify_one();
+        // The forwarder only waits on an empty queue: one wake-up per batch,
+        // not one futex call per movement sample.
+        if was_empty {
+            self.ready.notify_one();
+        }
     }
 
     /// Waits up to `wait` for the first message, then takes what is queued,
     /// up to the batch limits.
-    fn take_batch(&self, wait: Duration) -> Vec<(u64, Vec<u8>)> {
+    fn take_batch(&self, wait: Duration) -> Vec<ClientItem> {
         let mut items = self.items.lock();
         if items.is_empty() {
             self.ready.wait_for(&mut items, wait);
@@ -1877,7 +2822,7 @@ impl MessageQueue {
             let Some(item) = items.pop_front() else {
                 break;
             };
-            bytes += item.1.len() + 16;
+            bytes += item.data.len() + 32;
             batch.push(item);
         }
         batch
@@ -1887,6 +2832,9 @@ impl MessageQueue {
         self.items.lock().len()
     }
 }
+
+/// Shortest gap between two message batches to one zone while few messages wait.
+const FORWARD_EVERY: Duration = Duration::from_millis(4);
 
 /// Forwards one zone's queued client messages in batches over its own link,
 /// so neither the packet loop nor the state poller waits on message replies.
@@ -1899,7 +2847,8 @@ fn spawn_message_forwarder(
     cache: Arc<ZoneCache>,
     stop: Arc<AtomicBool>,
 ) {
-    thread::spawn(move || {
+    let name = format!("zone-forward-{zone}");
+    let _ = thread::Builder::new().name(name).spawn(move || {
         let mut sent = 0u64;
         let mut batches = 0u64;
         let mut failed = 0u64;
@@ -1908,8 +2857,20 @@ fn spawn_message_forwarder(
         let mut rtt_max_us = 0u64;
         let mut last_report = Instant::now();
         let mut was_failing = false;
+        let mut last_send = Instant::now() - FORWARD_EVERY;
         while !stop.load(Ordering::Relaxed) {
+            // At most one batch every few ms unless a lot is waiting: a batch
+            // per round trip sent 1,200 tiny batches a second to each zone,
+            // each with its own rebalance, RPC and MAC.
+            if queue.len() < 256 {
+                if let Some(rest) = FORWARD_EVERY.checked_sub(last_send.elapsed()) {
+                    thread::sleep(rest);
+                }
+            }
             let batch = queue.take_batch(Duration::from_millis(100));
+            if !batch.is_empty() {
+                last_send = Instant::now();
+            }
             if !batch.is_empty() {
                 let count = batch.len();
                 if !cache.healthy.load(Ordering::Relaxed) {
@@ -1993,28 +2954,42 @@ fn spawn_zone_poller(
     link: Arc<ZoneLink>,
     cache: Arc<ZoneCache>,
     stop: Arc<AtomicBool>,
-    raw_every: Duration,
+    beat: Arc<Beat>,
 ) {
-    thread::spawn(move || {
-        // The zone's whole state is fetched at twice the snapshot rate (0.10.7 review: every 15 ms, 66 times a second,
-        // serialising every player of the zone each time); events, route moves and leaves are still polled every 15 ms.
-        let mut last_raw: Option<Instant> = None;
+    let name = format!("zone-poll-{zone}");
+    let _ = thread::Builder::new().name(name).spawn(move || {
+        // The whole state on the shared beat; events, route moves and leaves every 15 ms.
+        let mut next_raw = Duration::ZERO;
+        let mut polled_names = PolledNames::default();
         while !stop.load(Ordering::Relaxed) {
             let started = Instant::now();
             let was_healthy = cache.healthy.load(Ordering::Relaxed);
             let mut healthy = true;
-            let raw_due = last_raw.map_or(true, |at| at.elapsed() >= raw_every) || !was_healthy;
+            let raw_due = beat.start.elapsed() >= next_raw || !was_healthy;
             let raw_reply = if raw_due {
-                last_raw = Some(started);
-                Some(link.request(&ZoneRequest::RawState))
+                next_raw = beat.next();
+                let bytes_before = link.bytes_in.load(Ordering::Relaxed);
+                let reply = link.request(&ZoneRequest::RawState);
+                cache
+                    .raw_polls
+                    .lock()
+                    .add(started.elapsed().as_micros() as u64);
+                cache.raw_bytes.fetch_add(
+                    link.bytes_in.load(Ordering::Relaxed).saturating_sub(bytes_before),
+                    Ordering::Relaxed,
+                );
+                Some(reply)
             } else {
                 None
             };
             match raw_reply {
                 None => {}
-                Some(Ok(ZoneReply::RawState { state })) => {
-                    *cache.state.lock() = Some(state);
+                Some(Ok(ZoneReply::RawState { mut state })) => {
+                    polled_names.fill(&mut state);
+                    *cache.state.lock() = Some(Arc::new(state));
+                    cache.version.fetch_add(1, Ordering::Release);
                     cache.generation.fetch_add(1, Ordering::AcqRel);
+                    beat.notify();
                 }
                 Some(Ok(other)) => {
                     healthy = false;
@@ -2047,34 +3022,40 @@ fn spawn_zone_poller(
                 }
             }
             if healthy {
-                let next_leave = cache.pending_leaves.lock().first().copied();
-                if let Some(player_id) = next_leave {
-                    match link.request(&ZoneRequest::Leave { player_id }) {
-                        Ok(ZoneReply::Ok { frames }) => {
-                            cache.push_events(frames);
+                // Every leave queued since the last poll, in one request.
+                let leaves: Vec<u64> = {
+                    let pending = cache.pending_leaves.lock();
+                    pending.iter().take(4096).copied().collect()
+                };
+                if !leaves.is_empty() {
+                    match link.request(&ZoneRequest::LeaveBatch {
+                        player_ids: leaves.clone(),
+                    }) {
+                        Ok(reply) => {
+                            match reply {
+                                ZoneReply::Ok { frames } => cache.push_events(frames),
+                                other => warn!(
+                                    zone = %zone,
+                                    leaves = leaves.len(),
+                                    "unexpected leave batch reply: {other:?}"
+                                ),
+                            }
+                            let sent: HashSet<u64> = leaves.iter().copied().collect();
                             cache
                                 .pending_leaves
                                 .lock()
-                                .retain(|id| *id != player_id);
-                        }
-                        Ok(other) => {
-                            warn!(
-                                zone = %zone,
-                                player = player_id,
-                                "unexpected retried leave reply: {other:?}"
-                            );
+                                .retain(|id| !sent.contains(id));
                             cache
-                                .pending_leaves
-                                .lock()
-                                .retain(|id| *id != player_id);
+                                .leaves_sent
+                                .fetch_add(sent.len() as u64, Ordering::Relaxed);
                         }
                         Err(error) => {
                             healthy = false;
                             if was_healthy {
                                 warn!(
                                     zone = %zone,
-                                    player = player_id,
-                                    "retried leave failed: {error}"
+                                    leaves = leaves.len(),
+                                    "leave batch failed: {error}"
                                 );
                             }
                         }
@@ -2084,9 +3065,17 @@ fn spawn_zone_poller(
             if healthy && !was_healthy {
                 info!(zone = %zone, "zone poll recovered");
             }
+            if healthy {
+                *cache.down_since.lock() = None;
+            } else {
+                cache.slow.store(link.slow.load(Ordering::Relaxed), Ordering::Relaxed);
+                cache.down_since.lock().get_or_insert(started);
+            }
             cache.healthy.store(healthy, Ordering::Relaxed);
-            let wait = Duration::from_millis(15);
-            if let Some(rest) = wait.checked_sub(started.elapsed()) {
+            let rest = Duration::from_millis(15).saturating_sub(started.elapsed());
+            let to_beat = next_raw.saturating_sub(beat.start.elapsed());
+            let rest = if healthy { rest.min(to_beat) } else { rest.max(Duration::from_millis(100)) };
+            if !rest.is_zero() {
                 thread::sleep(rest);
             }
         }
@@ -2117,114 +3106,207 @@ fn proto_quat(q: pnet_core::game_protocol::Quat) -> ProtoQuat {
 /// protocol 9 client also sees players and vehicles across zone borders.
 #[cfg(test)]
 fn legacy_snapshot(raw: &RawState, player_id: u64) -> Option<Vec<u8>> {
-    legacy_snapshot_in(&MergedView::new(0, raw.clone()), player_id)
+    legacy_snapshot_in(&MergedView::new(0, (raw.clone(), Vec::new())), player_id)
 }
 
-fn legacy_snapshot_in(view: &MergedView, player_id: u64) -> Option<Vec<u8>> {
+fn proto_player_snapshot(player: &PlayerState) -> ProtoPlayerSnapshot {
+    ProtoPlayerSnapshot {
+        id: player.id,
+        name: player.name.to_string(),
+        position: proto_vec(player.position),
+        velocity: proto_vec(player.velocity),
+        yaw: player.yaw,
+        pitch: player.pitch,
+        health: player.health,
+        armor: player.armor,
+        weapon: player.weapon,
+        flags: player.flags,
+        vehicle_id: player.vehicle_id,
+        seat: player.seat,
+        seq: player.seq,
+        age_ms: player.age_ms,
+        character_hash: player.character_hash,
+        model: player.model,
+        level: player.level,
+        xp: player.xp,
+    }
+}
+
+fn proto_vehicle_snapshot(vehicle: &VehicleSnapshot) -> crate::protocol::VehicleSnapshot {
+    crate::protocol::VehicleSnapshot {
+        id: vehicle.id,
+        model: vehicle.model,
+        position: proto_vec(vehicle.position),
+        rotation: proto_quat(vehicle.rotation),
+        velocity: proto_vec(vehicle.velocity),
+        health: vehicle.health,
+        doors: vehicle.doors,
+        honk: vehicle.honk,
+        engine: vehicle.engine,
+        flags: vehicle.flags,
+        driver: vehicle.driver,
+        owner: vehicle.owner,
+        occupants: vehicle
+            .occupants
+            .iter()
+            .map(|occupant| ProtoSeatOccupant {
+                seat: occupant.seat,
+                player: occupant.player,
+            })
+            .collect(),
+        seq: vehicle.seq,
+        age_ms: vehicle.age_ms,
+    }
+}
+
+/// How many snapshots an entity of the mirror may be missing from the merged
+/// world before its slot is given up. A zone handoff (the gateway polls the
+/// zones one by one) and a poll that raced a handoff hide a player for a
+/// moment; a legacy client keeps a remote for 3 s without a snapshot entry,
+/// so a slot held this long never shows up as a leave and re-enter.
+const LEGACY_MIRROR_GRACE: u16 = 40;
+
+/// The other entities one protocol 9 client had in its last snapshot, with
+/// the number of snapshots each was missing (0 = in the last merged world).
+/// Kept per player by the gateway: at most one snapshot cap of entries.
+#[derive(Default, Clone)]
+struct LegacyMirror {
+    players: Vec<(u64, u16)>,
+    vehicles: Vec<(u64, u16)>,
+}
+
+/// Keep the `cap` nearest ids (ties on the id).
+fn keep_nearest_legacy(ranked: &mut Vec<(f32, u64)>, cap: usize) {
+    let order = |a: &(f32, u64), b: &(f32, u64)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
+    if cap == 0 {
+        ranked.clear();
+    } else if ranked.len() > cap {
+        ranked.select_nth_unstable_by(cap, order);
+        ranked.truncate(cap);
+    }
+}
+
+/// The neighbour set of one protocol 9 snapshot under the server's view
+/// limits: the other players and the vehicles within their radii, in which
+/// every entity of `prev` that is still in range keeps its slot. A slot is
+/// given up only when its entity leaves the radius or is gone for longer than
+/// `LEGACY_MIRROR_GRACE`; a new entity is taken only when a slot is free (the
+/// nearest one).
+///
+/// A protocol 9 client builds a whole new body for every entity that enters
+/// its snapshot and drops the body of every entity that leaves. A window
+/// re-chosen from scratch every tick (the nearest ones) turns a crowd around
+/// the player, or cars driving past, into a stream of spawns and despawns
+/// that the client cannot keep up with: its frame rate falls, bodies stay
+/// missing, and each miss queues another spawn. Holding the set keeps the
+/// client's world still while it stands in a crowd, and the grace keeps a
+/// slot through a zone handoff instead of swapping the body for the next
+/// neighbour and back.
+fn legacy_mirror_next(
+    view: &MergedView,
+    limits: &StateLimits,
+    player_id: u64,
+    prev: Option<&LegacyMirror>,
+) -> Option<LegacyMirror> {
     let raw = &view.raw;
-    let me = &raw.players[*view.by_id.get(&player_id)?];
-    let player_radius = PLAYER_INTEREST_RADIUS * PLAYER_INTEREST_RADIUS;
-    let mut others: Vec<(f32, u64, ProtoPlayerSnapshot)> =
-        MergedView::near(&view.player_cells, me.position, PLAYER_INTEREST_RADIUS)
-        .into_iter()
-        .map(|i| &raw.players[i])
-        .filter(|player| {
-            player.id != player_id && dist_sq(player.position, me.position) <= player_radius
-        })
-        .map(|player| {
-            (
-                dist_sq(player.position, me.position),
-                player.id,
-                ProtoPlayerSnapshot {
-                    id: player.id,
-                    name: player.name.to_string(),
-                    position: proto_vec(player.position),
-                    velocity: proto_vec(player.velocity),
-                    yaw: player.yaw,
-                    pitch: player.pitch,
-                    health: player.health,
-                    armor: player.armor,
-                    weapon: player.weapon,
-                    flags: player.flags,
-                    vehicle_id: player.vehicle_id,
-                    seat: player.seat,
-                    seq: player.seq,
-                    age_ms: player.age_ms,
-                    character_hash: player.character_hash,
-                    model: player.model,
-                    level: player.level,
-                    xp: player.xp,
-                },
-            )
-        })
+    let index = view.legacy();
+    let me = &raw.players[*index.by_id.get(&player_id)?];
+
+    // The receiver is always in its own snapshot: one slot of the player cap.
+    let player_cap = limits.max_players.max(1) - 1;
+    let player_radius = limits.player_radius.max(0.0);
+    let player_radius2 = player_radius * player_radius;
+    let mut players: Vec<(u64, u16)> = Vec::new();
+    for &(id, misses) in prev.map(|mirror| mirror.players.as_slice()).unwrap_or_default() {
+        match index.by_id.get(&id) {
+            Some(&i) => {
+                let player = &raw.players[i];
+                if player.id != player_id && dist_sq(player.position, me.position) <= player_radius2 {
+                    players.push((id, 0));
+                }
+            }
+            None if misses + 1 < LEGACY_MIRROR_GRACE => players.push((id, misses + 1)),
+            None => {}
+        }
+    }
+    players.truncate(player_cap);
+    if players.len() < player_cap {
+        let held: HashSet<u64> = players.iter().map(|&(id, _)| id).collect();
+        let mut fresh: Vec<(f32, u64)> =
+            MergedView::near(&index.player_cells, me.position, LEGACY_GRID_CELL, player_radius)
+                .into_iter()
+                .map(|i| &raw.players[i])
+                .filter(|player| player.id != player_id && !held.contains(&player.id))
+                .filter_map(|player| {
+                    let d = dist_sq(player.position, me.position);
+                    (d <= player_radius2).then_some((d, player.id))
+                })
+                .collect();
+        keep_nearest_legacy(&mut fresh, player_cap - players.len());
+        players.extend(fresh.into_iter().map(|(_, id)| (id, 0)));
+    }
+
+    let vehicle_cap = limits.max_vehicles;
+    let vehicle_radius = limits.vehicle_radius.max(0.0);
+    let vehicle_radius2 = vehicle_radius * vehicle_radius;
+    let mut vehicles: Vec<(u64, u16)> = Vec::new();
+    for &(id, misses) in prev.map(|mirror| mirror.vehicles.as_slice()).unwrap_or_default() {
+        match index.vehicle_by_id.get(&id) {
+            Some(&i) => {
+                let vehicle = &raw.vehicles[i];
+                if dist_sq(vehicle.position, me.position) <= vehicle_radius2 {
+                    vehicles.push((id, 0));
+                }
+            }
+            None if misses + 1 < LEGACY_MIRROR_GRACE => vehicles.push((id, misses + 1)),
+            None => {}
+        }
+    }
+    vehicles.truncate(vehicle_cap);
+    if vehicles.len() < vehicle_cap {
+        let held: HashSet<u64> = vehicles.iter().map(|&(id, _)| id).collect();
+        let mut fresh: Vec<(f32, u64)> =
+            MergedView::near(&index.vehicle_cells, me.position, LEGACY_GRID_CELL, vehicle_radius)
+                .into_iter()
+                .map(|i| &raw.vehicles[i])
+                .filter(|vehicle| !held.contains(&vehicle.id))
+                .filter_map(|vehicle| {
+                    let d = dist_sq(vehicle.position, me.position);
+                    (d <= vehicle_radius2).then_some((d, vehicle.id))
+                })
+                .collect();
+        keep_nearest_legacy(&mut fresh, vehicle_cap - vehicles.len());
+        vehicles.extend(fresh.into_iter().map(|(_, id)| (id, 0)));
+    }
+
+    Some(LegacyMirror { players, vehicles })
+}
+
+/// The protocol 9 snapshot bytes for the entities in `mirror` plus the receiver.
+fn legacy_snapshot_bytes(
+    view: &MergedView,
+    player_id: u64,
+    mirror: &LegacyMirror,
+) -> Option<Vec<u8>> {
+    let raw = &view.raw;
+    let index = view.legacy();
+    let me = &raw.players[*index.by_id.get(&player_id)?];
+    let mut players: Vec<ProtoPlayerSnapshot> = mirror
+        .players
+        .iter()
+        .filter_map(|(id, _)| index.by_id.get(id).map(|&i| proto_player_snapshot(&raw.players[i])))
         .collect();
-    others.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-    others.truncate(MAX_SNAPSHOT_PLAYERS.saturating_sub(1));
-    let mut players: Vec<ProtoPlayerSnapshot> =
-        others.into_iter().map(|(_, _, player)| player).collect();
-    players.push(ProtoPlayerSnapshot {
-        id: me.id,
-        name: me.name.to_string(),
-        position: proto_vec(me.position),
-        velocity: proto_vec(me.velocity),
-        yaw: me.yaw,
-        pitch: me.pitch,
-        health: me.health,
-        armor: me.armor,
-        weapon: me.weapon,
-        flags: me.flags,
-        vehicle_id: me.vehicle_id,
-        seat: me.seat,
-        seq: me.seq,
-        age_ms: me.age_ms,
-        character_hash: me.character_hash,
-        model: me.model,
-        level: me.level,
-        xp: me.xp,
-    });
+    players.push(proto_player_snapshot(me));
     players.sort_by_key(|player| player.id);
 
-    let vehicle_radius = VEHICLE_INTEREST_RADIUS * VEHICLE_INTEREST_RADIUS;
-    let mut vehicles: Vec<(f32, u64, VehicleSnapshot)> =
-        MergedView::near(&view.vehicle_cells, me.position, VEHICLE_INTEREST_RADIUS)
-        .into_iter()
-        .map(|i| &raw.vehicles[i])
-        .filter(|vehicle| dist_sq(vehicle.position, me.position) <= vehicle_radius)
-        .map(|vehicle| {
-            (
-                dist_sq(vehicle.position, me.position),
-                vehicle.id,
-                vehicle.clone(),
-            )
-        })
-        .collect();
-    vehicles.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-    vehicles.truncate(MAX_SNAPSHOT_VEHICLES);
-    let mut vehicles: Vec<crate::protocol::VehicleSnapshot> = vehicles
-        .into_iter()
-        .map(|(_, _, vehicle)| crate::protocol::VehicleSnapshot {
-            id: vehicle.id,
-            model: vehicle.model,
-            position: proto_vec(vehicle.position),
-            rotation: proto_quat(vehicle.rotation),
-            velocity: proto_vec(vehicle.velocity),
-            health: vehicle.health,
-            doors: vehicle.doors,
-            honk: vehicle.honk,
-            engine: vehicle.engine,
-            flags: vehicle.flags,
-            driver: vehicle.driver,
-            owner: vehicle.owner,
-            occupants: vehicle
-                .occupants
-                .iter()
-                .map(|occupant| ProtoSeatOccupant {
-                    seat: occupant.seat,
-                    player: occupant.player,
-                })
-                .collect(),
-            seq: vehicle.seq,
-            age_ms: vehicle.age_ms,
+    let mut vehicles: Vec<crate::protocol::VehicleSnapshot> = mirror
+        .vehicles
+        .iter()
+        .filter_map(|(id, _)| {
+            index
+                .vehicle_by_id
+                .get(id)
+                .map(|&i| proto_vehicle_snapshot(&raw.vehicles[i]))
         })
         .collect();
     vehicles.sort_by_key(|vehicle| vehicle.id);
@@ -2242,6 +3324,13 @@ fn legacy_snapshot_in(view: &MergedView, player_id: u64) -> Option<Vec<u8>> {
         },
     };
     bincode::serialize(&ServerMessage::Snapshot(snapshot)).ok()
+}
+
+/// One protocol 9 snapshot with the default view limits and no history.
+#[cfg(test)]
+fn legacy_snapshot_in(view: &MergedView, player_id: u64) -> Option<Vec<u8>> {
+    let mirror = legacy_mirror_next(view, &StateLimits::default(), player_id, None)?;
+    legacy_snapshot_bytes(view, player_id, &mirror)
 }
 
 /// Protocol 9 periodic NPC batches built from the merged cached state.
@@ -2325,12 +3414,28 @@ fn merge_character_rows(characters: impl IntoIterator<Item = CharacterRow>) -> V
 /// players at 20 Hz; it is rebuilt now only when a zone poll brought a new state.
 struct MergedView {
     generation: u64,
+    /// Players and vehicles sorted by id.
     raw: RawState,
+    /// The zone that runs each of `raw.vehicles`.
+    vehicle_zones: Vec<ZoneId>,
+    built: Instant,
     frame: std::sync::OnceLock<Arc<StateFrame>>,
+    /// Built on the first protocol 9 snapshot only: a cluster of protocol 10
+    /// bots never needs it (3 ms of every 30,000-player merge).
+    legacy: std::sync::OnceLock<LegacyIndex>,
+}
+
+/// Players by id and grids of players and vehicles, for protocol 9 snapshots.
+struct LegacyIndex {
     by_id: HashMap<u64, usize>,
+    vehicle_by_id: HashMap<u64, usize>,
     player_cells: HashMap<(i32, i32), Vec<usize>>,
     vehicle_cells: HashMap<(i32, i32), Vec<usize>>,
 }
+
+/// Cell side of the merged-state grid for protocol 9 lookups: the largest
+/// interest radius a server normally uses (VEHICLE_INTEREST_RADIUS).
+const LEGACY_GRID_CELL: f32 = VEHICLE_INTEREST_RADIUS;
 
 fn grid_cell(position: Vec3, size: f32) -> (i32, i32) {
     let cell = |v: f32| {
@@ -2345,39 +3450,98 @@ fn grid_cell(position: Vec3, size: f32) -> (i32, i32) {
 }
 
 impl MergedView {
-    fn new(generation: u64, raw: RawState) -> Self {
-        let mut by_id = HashMap::with_capacity(raw.players.len());
-        let mut player_cells: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
-        for (i, player) in raw.players.iter().enumerate() {
-            by_id.insert(player.id, i);
-            player_cells
-                .entry(grid_cell(player.position, PLAYER_INTEREST_RADIUS))
-                .or_default()
-                .push(i);
-        }
-        let mut vehicle_cells: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
-        for (i, vehicle) in raw.vehicles.iter().enumerate() {
-            vehicle_cells
-                .entry(grid_cell(vehicle.position, VEHICLE_INTEREST_RADIUS))
-                .or_default()
-                .push(i);
-        }
+    fn new(generation: u64, (raw, vehicle_zones): (RawState, Vec<ZoneId>)) -> Self {
         Self {
             generation,
             raw,
+            vehicle_zones,
+            built: Instant::now(),
             frame: std::sync::OnceLock::new(),
-            by_id,
-            player_cells,
-            vehicle_cells,
+            legacy: std::sync::OnceLock::new(),
         }
     }
 
-    /// Indices in the 3 x 3 cells around a position (a cell is one interest radius wide).
-    fn near(cells: &HashMap<(i32, i32), Vec<usize>>, at: Vec3, size: f32) -> Vec<usize> {
+    fn world(&self) -> crate::protocol::WorldSnapshot {
+        crate::protocol::WorldSnapshot {
+            clock_seconds: self.raw.world.clock_seconds,
+            day: self.raw.world.day,
+            weather: self.raw.world.weather,
+            revision: self.raw.world.revision,
+        }
+    }
+
+    fn player(&self, id: u64) -> Option<&PlayerState> {
+        let i = self.raw.players.binary_search_by_key(&id, |player| player.id).ok()?;
+        Some(&self.raw.players[i])
+    }
+
+    fn vehicle_zone(&self, id: u64) -> Option<ZoneId> {
+        let i = self.raw.vehicles.binary_search_by_key(&id, |vehicle| vehicle.id).ok()?;
+        self.vehicle_zones.get(i).copied()
+    }
+
+    /// The players within `radius` of a place in any zone, nearest first, at
+    /// most `cap`.
+    fn players_within(&self, x: f32, y: f32, radius: f32, cap: usize) -> Vec<u64> {
+        let at = Vec3::new(x, y, 0.0);
+        let limit = radius * radius;
+        let mut near: Vec<(f32, u64)> =
+            MergedView::near(&self.legacy().player_cells, at, LEGACY_GRID_CELL, radius)
+                .into_iter()
+                .filter_map(|i| {
+                    let player = &self.raw.players[i];
+                    let (dx, dy) = (player.position.x - x, player.position.y - y);
+                    let d = dx * dx + dy * dy;
+                    (d <= limit).then_some((d, player.id))
+                })
+                .collect();
+        keep_nearest_legacy(&mut near, cap);
+        near.into_iter().map(|(_, id)| id).collect()
+    }
+
+    fn legacy(&self) -> &LegacyIndex {
+        self.legacy.get_or_init(|| {
+            let raw = &self.raw;
+            let mut by_id = HashMap::with_capacity(raw.players.len());
+            let mut player_cells: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+            let mut vehicle_by_id = HashMap::with_capacity(raw.vehicles.len());
+            for (i, player) in raw.players.iter().enumerate() {
+                by_id.insert(player.id, i);
+                player_cells
+                    .entry(grid_cell(player.position, LEGACY_GRID_CELL))
+                    .or_default()
+                    .push(i);
+            }
+            let mut vehicle_cells: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+            for (i, vehicle) in raw.vehicles.iter().enumerate() {
+                vehicle_by_id.insert(vehicle.id, i);
+                vehicle_cells
+                    .entry(grid_cell(vehicle.position, LEGACY_GRID_CELL))
+                    .or_default()
+                    .push(i);
+            }
+            LegacyIndex {
+                by_id,
+                vehicle_by_id,
+                player_cells,
+                vehicle_cells,
+            }
+        })
+    }
+
+    /// Indices in the cells that can hold anything within `radius` of a position
+    /// (every cell is `size` wide).
+    fn near(
+        cells: &HashMap<(i32, i32), Vec<usize>>,
+        at: Vec3,
+        size: f32,
+        radius: f32,
+    ) -> Vec<usize> {
         let (cx, cy) = grid_cell(at, size);
+        let reach = (radius.max(0.0) / size).ceil() as i32;
         let mut out = Vec::new();
-        for dx in -1..=1 {
-            for dy in -1..=1 {
+        for dx in -reach..=reach {
+            for dy in -reach..=reach {
                 if let Some(list) = cells.get(&(cx.saturating_add(dx), cy.saturating_add(dy))) {
                     out.extend_from_slice(list);
                 }
@@ -2393,21 +3557,165 @@ impl MergedView {
     }
 }
 
+/// Most frames waiting for one UDP front's next tick before the oldest go.
+const MAX_FRONT_QUEUE: usize = 65_536;
+/// Joins in one `JoinBatch`.
+const MAX_JOIN_BATCH: usize = 256;
+/// A finished join that no session took for this long is left again, so the
+/// zone does not keep a player whose client gave up.
+const UNCLAIMED_JOIN_MS: u128 = 30_000;
+
+/// A session's join, as the packet loop asks for it again until it is done.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct JoinKey {
+    front: u16,
+    slot: u32,
+    name: String,
+    token: String,
+}
+
+struct Joined {
+    player_id: u64,
+    name: String,
+    welcome: Vec<u8>,
+    frames: Vec<AppFrame>,
+}
+
+enum JoinState {
+    /// Queued for, or in flight on, the join thread.
+    Waiting { requested: String },
+    Done {
+        outcome: Result<Joined, String>,
+        at: Instant,
+    },
+}
+
+/// What the gateway did in the last 10 s; logged as "cluster gateway".
+#[derive(Default)]
+struct GatewayStats {
+    /// Frames from the zones (and the gateway's own) by message kind: count, bytes.
+    kinds: Mutex<HashMap<&'static str, (u64, u64)>>,
+    targeted: AtomicU64,
+    broadcast: AtomicU64,
+    unrouted: AtomicU64,
+    front_dropped: AtomicU64,
+    population_dropped: AtomicU64,
+    population_sent: AtomicU64,
+    route_moves: AtomicU64,
+    /// Since start, for the metrics endpoint (`route_moves` is reset by the
+    /// stats line): players whose zone changed, as the gateway saw it.
+    route_moves_total: AtomicU64,
+    /// Players whose zone changed because a border moved, since start.
+    balance_moves_total: AtomicU64,
+    /// Times the borders moved, since start.
+    border_moves: AtomicU64,
+    /// Across the borders: voice packets and the frames they became, hits on
+    /// players of another zone, cars boarded across a border, vehicle events
+    /// near a place, looks sent, messages over the flood limit.
+    voice_packets: AtomicU64,
+    voice_frames: AtomicU64,
+    border_hits: AtomicU64,
+    border_boards: AtomicU64,
+    near_events: AtomicU64,
+    looks_sent: AtomicU64,
+    flooded: AtomicU64,
+    /// Players of dead zones sent to join again.
+    rejoined: AtomicU64,
+    /// Age of the merged world when a front took it for its snapshots.
+    snapshot_age: Mutex<Timing>,
+    /// Frames sent to one player / to every player, since start.
+    targeted_total: AtomicU64,
+    broadcast_total: AtomicU64,
+    dispatch: Mutex<Timing>,
+    merges: Mutex<Timing>,
+    joins_queued: AtomicU64,
+    joins_ok: AtomicU64,
+    joins_failed: AtomicU64,
+    join_batches: Mutex<Timing>,
+    joins_unclaimed: AtomicU64,
+    leaves: AtomicU64,
+}
+
+/// Players the gateway and the zones disagree about, and since when.
+#[derive(Default)]
+struct Doubts {
+    missing: HashMap<u64, Instant>,
+    unknown: HashMap<u64, Instant>,
+}
+
+/// A join or a border crossing is settled long before this.
+const DOUBT: Duration = Duration::from_secs(2);
+
+/// Why nobody can join while no zone answers.
+const NO_ZONE: &str = "no zone is available";
+
 struct ClusterBackend {
     zones: Vec<(ZoneId, Arc<ZoneLink>)>,
     by_zone: HashMap<ZoneId, Arc<ZoneLink>>,
+    /// Whether crowded zones move their borders, and how often the border
+    /// thread looks (ms).
+    balance_zones: bool,
+    balance_interval_ms: u64,
     caches: HashMap<ZoneId, Arc<ZoneCache>>,
     /// Client messages per zone, sent by that zone's forwarder thread.
     queues: HashMap<ZoneId, Arc<MessageQueue>>,
     generation: Arc<AtomicU64>,
+    /// The latest merged world, rebuilt by the merger thread. Snapshot passes
+    /// only take a reference: none of them waits for a merge.
     merged: Mutex<Option<Arc<MergedView>>>,
+    /// When somebody last needed the player grid: the merger builds it then.
+    index_wanted: Mutex<Option<Instant>>,
+    voice_range: f32,
+    /// Looks, scripts, chat commands and the admin menu.
+    control: Control,
+    /// The borders as they are now.
+    map: RwLock<ZoneMap>,
+    flood: Flood,
+    /// View limits of this gateway (--radius, --entities, --vehicle-radius,
+    /// --vehicles), used for its protocol 10 and protocol 9 snapshots.
+    state_limits: StateLimits,
+    /// Limits for protocol 9 snapshots only (--legacy-entities, --legacy-vehicles):
+    /// a real game client can be shown more players than a protocol 10 bot.
+    legacy_limits: StateLimits,
+    /// The entities each protocol 9 client had in its last snapshot, so a
+    /// crowded place keeps a stable set of neighbours (see `legacy_mirror_next`).
+    /// Over several locks: one lock for every protocol 9 snapshot of every
+    /// front made them take turns.
+    mirror: Vec<Mutex<HashMap<u64, LegacyMirror>>>,
     initial_zone: ZoneId,
-    routes: Mutex<HashMap<u64, ZoneId>>,
+    routes: RwLock<HashMap<u64, ZoneId>>,
     names: Mutex<HashMap<u64, String>>,
+    /// The account of each player who has one.
+    accounts_of: Mutex<HashMap<u64, u64>>,
+    /// Lower-case names of every player and every join in flight, so a join's
+    /// name check is one lookup (0.10.7 scanned every name, on the packet loop).
+    taken_names: Mutex<HashSet<String>>,
+    /// The UDP front that serves each player.
+    fronts_of: RwLock<HashMap<u64, u16>>,
+    /// Frames waiting for each front's tick.
+    front_queues: Vec<Mutex<Vec<AppFrame>>>,
+    dispatch_lock: Mutex<()>,
+    /// The Welcome each player joined with; a client that repeats its confirm
+    /// gets it again without a zone round trip on the packet loop.
+    welcomes: Mutex<HashMap<u64, Vec<u8>>>,
+    joins: Mutex<HashMap<JoinKey, JoinState>>,
+    join_queue: Mutex<Vec<(JoinKey, String, String)>>,
+    join_ready: Condvar,
+    /// Joins each zone's join thread has sent and not had answered yet, so
+    /// parallel batches still spread by load.
+    joins_in_flight: Mutex<HashMap<ZoneId, usize>>,
+    /// (last sent, roster signature) of the cluster-wide population event.
+    population: Mutex<(Option<Instant>, u64)>,
+    last_report: Mutex<Instant>,
+    last_sweep: Mutex<Instant>,
+    stats: GatewayStats,
+    sessions_per_front: usize,
+    join_spread_at: usize,
     server_name: String,
     tick_hz: u16,
     snapshot_hz: u16,
     stop: Arc<AtomicBool>,
+    control_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Drop for ClusterBackend {
@@ -2417,6 +3725,7 @@ impl Drop for ClusterBackend {
 }
 
 impl ClusterBackend {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         mut zone_addrs: Vec<(ZoneId, SocketAddr)>,
         initial_zone: ZoneId,
@@ -2424,19 +3733,32 @@ impl ClusterBackend {
         tick_hz: u16,
         snapshot_hz: u16,
         gateway_key: [u8; RPC_KEY_LEN],
-    ) -> Self {
+        fronts: usize,
+        sessions_per_front: usize,
+        join_spread_at: usize,
+        balance_zones: bool,
+        balance_interval_ms: u64,
+        state_limits: StateLimits,
+        legacy_limits: StateLimits,
+        configured: ZoneMap,
+        voice_range: f32,
+        control: Control,
+    ) -> Arc<Self> {
         zone_addrs.sort_by_key(|(zone, _)| *zone);
         let stop = Arc::new(AtomicBool::new(false));
         let generation = Arc::new(AtomicU64::new(0));
-        let raw_every =
-            Duration::from_millis((500 / u64::from(snapshot_hz.max(1))).clamp(15, 50));
+        let beat = Arc::new(Beat::new(snapshot_hz));
         let mut zones = Vec::new();
         let mut by_zone = HashMap::new();
+        let mut border_links = HashMap::new();
         let mut caches = HashMap::new();
         let mut queues = HashMap::new();
+        let mut join_links: HashMap<ZoneId, Arc<ZoneLink>> = HashMap::new();
         for (zone, addr) in zone_addrs {
+            join_links.insert(zone, Arc::new(ZoneLink::joiner(addr, gateway_key)));
             let link = Arc::new(ZoneLink::new(addr, gateway_key));
             by_zone.insert(zone, link.clone());
+            border_links.insert(zone, Arc::new(ZoneLink::borders(addr, gateway_key)));
             zones.push((zone, link));
             let cache = Arc::new(ZoneCache::new(generation.clone()));
             caches.insert(zone, cache.clone());
@@ -2454,33 +3776,62 @@ impl ClusterBackend {
                 Arc::new(ZoneLink::poller(addr, gateway_key)),
                 cache,
                 stop.clone(),
-                raw_every,
+                beat.clone(),
             );
         }
-        Self {
+        let fronts = fronts.max(1);
+        let backend = Arc::new(Self {
             zones,
             by_zone,
+            balance_zones,
+            balance_interval_ms: balance_interval_ms.max(100),
             caches,
             queues,
             generation,
             merged: Mutex::new(None),
+            index_wanted: Mutex::new(None),
+            voice_range: voice_range.clamp(0.0, 500.0),
+            control,
+            map: RwLock::new(configured.clone()),
+            flood: Flood::new(),
+            state_limits,
+            legacy_limits,
+            mirror: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
             initial_zone,
-            routes: Mutex::new(HashMap::new()),
+            routes: RwLock::new(HashMap::new()),
             names: Mutex::new(HashMap::new()),
+            accounts_of: Mutex::new(HashMap::new()),
+            taken_names: Mutex::new(HashSet::new()),
+            fronts_of: RwLock::new(HashMap::new()),
+            front_queues: (0..fronts).map(|_| Mutex::new(Vec::new())).collect(),
+            dispatch_lock: Mutex::new(()),
+            welcomes: Mutex::new(HashMap::new()),
+            joins: Mutex::new(HashMap::new()),
+            join_queue: Mutex::new(Vec::new()),
+            join_ready: Condvar::new(),
+            joins_in_flight: Mutex::new(HashMap::new()),
+            population: Mutex::new((None, 0)),
+            last_report: Mutex::new(Instant::now()),
+            last_sweep: Mutex::new(Instant::now()),
+            stats: GatewayStats::default(),
+            sessions_per_front,
+            join_spread_at,
             server_name,
             tick_hz,
             snapshot_hz,
             stop,
-        }
+            control_thread: Mutex::new(None),
+        });
+        spawn_merger(Arc::downgrade(&backend), beat);
+        spawn_joiner(Arc::downgrade(&backend), join_links);
+        spawn_borders(Arc::downgrade(&backend), configured, border_links);
+        spawn_looks(Arc::downgrade(&backend));
+        *backend.control_thread.lock() = spawn_control(Arc::downgrade(&backend));
+        backend
     }
 
     fn owner_zone(&self, player_id: u64) -> Option<ZoneId> {
-        self.routes.lock().get(&player_id).copied()
-    }
-
-    fn owner_and_link(&self, player_id: u64) -> Option<(ZoneId, Arc<ZoneLink>)> {
-        let zone = self.owner_zone(player_id)?;
-        Some((zone, self.by_zone.get(&zone)?.clone()))
+        self.routes.read().get(&player_id).copied()
     }
 
     fn zone_healthy(&self, zone: ZoneId) -> bool {
@@ -2489,7 +3840,7 @@ impl ClusterBackend {
             .is_some_and(|cache| cache.healthy.load(Ordering::Relaxed))
     }
 
-    fn cached_raw_states(&self) -> Vec<(ZoneId, WireRawState)> {
+    fn cached_raw_states(&self) -> Vec<(ZoneId, Arc<WireRawState>)> {
         let mut states = Vec::new();
         for (zone, _) in &self.zones {
             let Some(cache) = self.caches.get(zone) else {
@@ -2503,22 +3854,136 @@ impl ClusterBackend {
     }
 
     fn merged_view(&self) -> Option<Arc<MergedView>> {
-        let generation = self.generation.load(Ordering::Acquire);
-        // Held while one snapshot thread rebuilds, so the others wait for it instead of merging the world each.
-        let mut slot = self.merged.lock();
-        if let Some(view) = slot.as_ref() {
-            if view.generation == generation {
-                return Some(view.clone());
+        self.merged.lock().clone()
+    }
+
+    /// The merged world with its player grid, which the merger keeps building
+    /// while somebody asks for it.
+    fn indexed_view(&self) -> Option<Arc<MergedView>> {
+        *self.index_wanted.lock() = Some(Instant::now());
+        self.merged_view()
+    }
+
+    /// Frames for players on any front, from outside a front's own loop.
+    fn queue_frames(&self, frames: Vec<AppFrame>) {
+        self.deliver(None, frames);
+    }
+
+    /// Splits frames for single players by front: those of `mine` come back
+    /// (its loop sends them now), the others wait for their front's tick.
+    fn deliver(&self, mine: Option<u16>, frames: Vec<AppFrame>) -> Vec<AppFrame> {
+        let mut own = Vec::new();
+        let mut others: HashMap<u16, Vec<AppFrame>> = HashMap::new();
+        {
+            let fronts_of = self.fronts_of.read();
+            for frame in frames {
+                match frame.target.and_then(|id| fronts_of.get(&id)) {
+                    Some(front) if Some(*front) == mine => own.push(frame),
+                    Some(front) => others.entry(*front).or_default().push(frame),
+                    None => {}
+                }
             }
         }
-        let states = self.cached_raw_states();
-        if states.is_empty() {
-            return None;
+        for (front, frames) in others {
+            if let Some(queue) = self.front_queues.get(front as usize) {
+                queue.lock().extend(frames);
+            }
         }
-        let routes = self.routes.lock().clone();
-        let view = Arc::new(MergedView::new(generation, merge_raw_states(states, &routes)));
-        *slot = Some(view.clone());
-        Some(view)
+        own
+    }
+
+    /// The players of dead zones join again: their state is gone with the zone.
+    fn rejoin_players_of(&self, dead: &HashSet<ZoneId>) {
+        let lost: Vec<u64> = self
+            .routes
+            .read()
+            .iter()
+            .filter(|(_, zone)| dead.contains(zone))
+            .map(|(id, _)| *id)
+            .collect();
+        if !lost.is_empty() {
+            warn!(players = lost.len(), "players of a dead zone join again");
+            self.rejoin(lost);
+        }
+    }
+
+    fn rejoin(&self, lost: Vec<u64>) {
+        self.stats.rejoined.fetch_add(lost.len() as u64, Ordering::Relaxed);
+        self.queue_frames(lost.iter().map(|id| AppFrame::rejoin(*id)).collect());
+        for id in lost {
+            // Their session ends with the frame, so the server does not call
+            // leave for them.
+            self.leave(id);
+        }
+    }
+
+    /// Owners of cars in this zone who left the server.
+    fn owners_gone(&self, zone: ZoneId) -> Vec<u64> {
+        let Some(state) = self.caches.get(&zone).and_then(|cache| cache.state.lock().clone()) else {
+            return Vec::new();
+        };
+        let routes = self.routes.read();
+        let gone: HashSet<u64> = state
+            .vehicles
+            .iter()
+            .map(|vehicle| vehicle.owner)
+            .filter(|owner| *owner != 0 && !routes.contains_key(owner))
+            .collect();
+        gone.into_iter().collect()
+    }
+
+    /// The gateway and the zones must agree on who is here. A zone that
+    /// crashed and came back within a moment has forgotten its players; a
+    /// gateway that restarted finds the players of its last run in the zones.
+    /// Both would stay like that for ever.
+    fn reconcile(&self, doubts: &mut Doubts) {
+        let states = self.cached_raw_states();
+        let mut present: HashSet<u64> = HashSet::new();
+        for (_, state) in &states {
+            present.extend(state.players.iter().map(|player| player.id));
+        }
+        let now = Instant::now();
+        let mut lost = Vec::new();
+        let mut ghosts: Vec<(ZoneId, u64)> = Vec::new();
+        {
+            let routes = self.routes.read();
+            let missing: HashSet<u64> = routes
+                .iter()
+                .filter(|(id, zone)| !present.contains(id) && self.zone_healthy(**zone))
+                .map(|(id, _)| *id)
+                .collect();
+            doubts.missing.retain(|id, _| missing.contains(id));
+            for id in missing {
+                if doubts.missing.entry(id).or_insert(now).elapsed() >= DOUBT {
+                    lost.push(id);
+                }
+            }
+            let unknown: HashSet<u64> = present.iter().filter(|id| !routes.contains_key(id)).copied().collect();
+            doubts.unknown.retain(|id, _| unknown.contains(id));
+            for (zone, state) in &states {
+                for player in state.players.iter().filter(|player| unknown.contains(&player.id)) {
+                    if doubts.unknown.entry(player.id).or_insert(now).elapsed() >= DOUBT {
+                        ghosts.push((*zone, player.id));
+                    }
+                }
+            }
+        }
+        if !lost.is_empty() {
+            warn!(players = lost.len(), "their zone does not know these players any more; they join again");
+            for id in &lost {
+                doubts.missing.remove(id);
+            }
+            self.rejoin(lost);
+        }
+        if !ghosts.is_empty() {
+            warn!(players = ghosts.len(), "zones hold players of nobody; they leave");
+            for (zone, id) in ghosts {
+                doubts.unknown.remove(&id);
+                if let Some(cache) = self.caches.get(&zone) {
+                    cache.enqueue_leave(id);
+                }
+            }
+        }
     }
 
     /// Replace zone-local Welcome metadata with the gateway's name and rates.
@@ -2548,7 +4013,7 @@ impl ClusterBackend {
     }
 
     fn admin_players(&self) -> Result<Vec<PlayerAdminView>, String> {
-        let routes = self.routes.lock().clone();
+        let routes = self.routes.read().clone();
         let mut players: HashMap<u64, PlayerAdminView> = HashMap::new();
         let mut answered = false;
         let mut first_error: Option<String> = None;
@@ -2630,94 +4095,36 @@ impl ClusterBackend {
         Ok(merge_character_rows(characters))
     }
 
-    /// Kick or ban. The live owner zone is tried first; if the route is
-    /// missing or stale during a handoff, the other zones are checked too.
-    fn admin_action(&self, player_id: u64, request: ZoneRequest) -> Result<bool, String> {
-        let owner = self.owner_zone(player_id);
-        let mut owner_error: Option<String> = None;
-        if let Some(zone) = owner {
-            if let Some(link) = self.by_zone.get(&zone) {
-                match link.request(&request) {
-                    Ok(ZoneReply::AdminResult { ok }) => {
-                        if ok {
-                            return Ok(true);
-                        }
-                    }
-                    Ok(ZoneReply::Error { message }) => {
-                        owner_error = Some(format!("zone {zone}: {message}"));
-                    }
-                    Ok(other) => {
-                        owner_error = Some(format!(
-                            "zone {zone}: unexpected admin reply: {other:?}"
-                        ));
-                    }
-                    Err(error) => {
-                        owner_error = Some(format!("zone {zone}: {error}"));
-                    }
-                }
-            }
+    /// Saves what the control thread holds and stops every thread.
+    fn shutdown(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.control_thread.lock().take() {
+            let _ = thread.join();
         }
-        let mut other_answered = false;
-        let mut other_error: Option<String> = None;
-        for (zone, link) in &self.zones {
-            if Some(*zone) == owner {
-                continue;
-            }
-            match link.request(&request) {
-                Ok(ZoneReply::AdminResult { ok }) => {
-                    other_answered = true;
-                    if ok {
-                        return Ok(true);
-                    }
-                }
-                Ok(ZoneReply::Error { message }) => {
-                    other_error = Some(format!("zone {zone}: {message}"));
-                }
-                Ok(other) => {
-                    other_error = Some(format!("zone {zone}: unexpected admin reply: {other:?}"));
-                }
-                Err(error) => {
-                    other_error = Some(format!("zone {zone}: {error}"));
-                }
-            }
+    }
+
+    /// A message the control thread did not keep goes on to the sender's zone.
+    fn to_own_zone(&self, player_id: u64, data: Vec<u8>) {
+        let Some(zone) = self.owner_zone(player_id).filter(|zone| self.zone_healthy(*zone)) else {
+            return;
+        };
+        if let Some(queue) = self.queues.get(&zone) {
+            queue.push(player_id, Via::Own, data);
         }
-        // A failed owning-zone request must not turn into a clean 404 just
-        // because another zone answered "not here".
-        if let Some(error) = owner_error {
-            return Err(error);
-        }
-        if !other_answered {
-            if let Some(error) = other_error {
-                return Err(error);
-            }
-        }
-        Ok(false)
     }
 }
 
-impl admin::RemoteAdmin for ClusterBackend {
-    fn players(&self) -> Result<Vec<PlayerAdminView>, String> {
-        self.admin_players()
-    }
-
-    fn characters(&self) -> Result<Vec<CharacterRow>, String> {
-        self.admin_characters()
-    }
-
-    fn kick(&self, player_id: u64) -> Result<bool, String> {
-        self.admin_action(player_id, ZoneRequest::AdminKick { player_id })
-    }
-
-    fn ban(&self, player_id: u64) -> Result<bool, String> {
-        self.admin_action(player_id, ZoneRequest::AdminBan { player_id })
-    }
-}
-
-impl GameBackend for ClusterBackend {
+impl ClusterBackend {
     fn join_retry_ms(&self, reason: &str) -> u64 {
         // Same wait as serve mode: give the shared account database time to
         // clear a stale online row or publish another zone's new session.
-        if reason == JoinError::OnAnotherServer.to_string() {
+        if reason == JOIN_PENDING {
+            // The join thread answers within one batch; in a ramp of tens of
+            // thousands the queue can hold a join several seconds. The server
+            // caps this just under the client's own 12 s.
+            11_000
+        } else if reason == JoinError::OnAnotherServer.to_string() || reason == NO_ZONE {
+            // Without a zone: they are starting, or starting again.
             8_000
         } else if reason == AuthError::InvalidToken.message() {
             3_000
@@ -2726,185 +4133,848 @@ impl GameBackend for ClusterBackend {
         }
     }
 
-    fn join(&self, slot: u32, name: &str, token: &str) -> Result<JoinTicket, String> {
-        {
-            let names = self.names.lock();
-            if names
-                .values()
-                .any(|existing| existing.eq_ignore_ascii_case(name))
-            {
-                return Err("name already in use".to_string());
-            }
-        }
-        if !self.zone_healthy(self.initial_zone) {
-            return Err(format!("zone {} is unavailable", self.initial_zone));
-        }
-        let link = self
-            .by_zone
-            .get(&self.initial_zone)
-            .ok_or_else(|| "initial zone is not configured".to_string())?;
-        match link.request(&ZoneRequest::Join {
+    /// Admit a player through the join thread. The first call queues the join
+    /// and answers `JOIN_PENDING`; the packet loop asks again every few ms and
+    /// gets the ticket once the zone has answered. 0.10.7 waited for the zone
+    /// on the packet loop, one round trip per player.
+    fn join(&self, front: u16, slot: u32, name: &str, token: &str) -> Result<JoinTicket, String> {
+        let key = JoinKey {
+            front,
             slot,
             name: name.to_string(),
             token: token.to_string(),
-        })? {
-            ZoneReply::Joined {
-                player_id,
-                name,
-                welcome,
-                frames,
-            } => {
-                self.routes.lock().insert(player_id, self.initial_zone);
-                self.names.lock().insert(player_id, name.clone());
-                Ok(JoinTicket {
-                    player_id,
-                    name,
-                    welcome: self.patch_welcome(welcome),
-                    frames: app_frames(frames),
-                })
+        };
+        {
+            let mut joins = self.joins.lock();
+            match joins.get(&key) {
+                Some(JoinState::Waiting { .. }) => return Err(JOIN_PENDING.to_string()),
+                Some(JoinState::Done { .. }) => {
+                    let Some(JoinState::Done { outcome, .. }) = joins.remove(&key) else {
+                        unreachable!("checked above");
+                    };
+                    drop(joins);
+                    return match outcome {
+                        Ok(joined) => {
+                            self.fronts_of.write().insert(joined.player_id, front);
+                            Ok(JoinTicket {
+                                player_id: joined.player_id,
+                                name: joined.name,
+                                welcome: joined.welcome,
+                                frames: joined.frames,
+                            })
+                        }
+                        Err(reason) => Err(reason),
+                    };
+                }
+                None => {}
             }
-            ZoneReply::Error { message } => Err(message),
-            other => Err(format!("unexpected join reply: {other:?}")),
+        }
+        let lower = name.to_lowercase();
+        if !self.taken_names.lock().insert(lower.clone()) {
+            return Err("name already in use".to_string());
+        }
+        if !self.zones.iter().any(|(zone, _)| self.zone_healthy(*zone)) {
+            self.taken_names.lock().remove(&lower);
+            return Err(NO_ZONE.to_string());
+        }
+        self.joins.lock().insert(
+            key.clone(),
+            JoinState::Waiting {
+                requested: lower,
+            },
+        );
+        self.join_queue
+            .lock()
+            .push((key, name.to_string(), token.to_string()));
+        // Every zone's join thread: only some may take the next batch.
+        self.join_ready.notify_all();
+        self.stats.joins_queued.fetch_add(1, Ordering::Relaxed);
+        Err(JOIN_PENDING.to_string())
+    }
+
+    /// Whether `zone`'s join thread may send the next batch, and how many joins
+    /// it may take. The initial zone takes joins while it holds fewer than
+    /// `join_spread_at` players; past that every healthy zone within one batch
+    /// of the least loaded one does, so the zones admit in parallel. A joined
+    /// player stays in its zone until it reports a position
+    /// (Core::zone_anchors), then moves to the zone that owns it. 0.10.7
+    /// admitted everyone into one zone, which refuses joins at 8,192 players.
+    fn join_share(&self, zone: ZoneId) -> usize {
+        if !self.zone_healthy(zone) {
+            return 0;
+        }
+        let mut load: HashMap<ZoneId, usize> = HashMap::new();
+        for zone in self.routes.read().values() {
+            *load.entry(*zone).or_default() += 1;
+        }
+        for (zone, count) in self.joins_in_flight.lock().iter() {
+            *load.entry(*zone).or_default() += *count;
+        }
+        let load_of = |zone: ZoneId| load.get(&zone).copied().unwrap_or(0);
+        let initial = load_of(self.initial_zone);
+        if self.zone_healthy(self.initial_zone) && initial < self.join_spread_at {
+            return if zone == self.initial_zone {
+                (self.join_spread_at - initial).min(MAX_JOIN_BATCH)
+            } else {
+                0
+            };
+        }
+        let least = self
+            .zones
+            .iter()
+            .map(|(zone, _)| *zone)
+            .filter(|zone| self.zone_healthy(*zone))
+            .map(load_of)
+            .min()
+            .unwrap_or(0);
+        if load_of(zone) <= least + MAX_JOIN_BATCH {
+            MAX_JOIN_BATCH
+        } else {
+            0
         }
     }
 
+    /// The join thread's answer for one join.
+    fn finish_join(&self, zone: ZoneId, key: JoinKey, outcome: Result<JoinedWire, String>) {
+        let requested = match self.joins.lock().get(&key) {
+            Some(JoinState::Waiting { requested }) => requested.clone(),
+            _ => key.name.to_lowercase(),
+        };
+        let outcome = match outcome {
+            Ok(joined) => {
+                let welcome = self.patch_welcome(joined.welcome);
+                self.routes.write().insert(joined.player_id, zone);
+                {
+                    let mut taken = self.taken_names.lock();
+                    taken.remove(&requested);
+                    taken.insert(joined.name.to_lowercase());
+                }
+                self.names.lock().insert(joined.player_id, joined.name.clone());
+                if let Some(account) = joined.account {
+                    self.accounts_of.lock().insert(joined.player_id, account);
+                }
+                self.control.joined(joined.player_id, &joined.name);
+                self.welcomes.lock().insert(joined.player_id, welcome.clone());
+                self.stats.joins_ok.fetch_add(1, Ordering::Relaxed);
+                // A frame for everyone (a world event the join drained) must
+                // reach every front, not only the joining player's.
+                let (mine, everyone): (Vec<WireAppFrame>, Vec<WireAppFrame>) =
+                    joined.frames.into_iter().partition(|frame| frame.target.is_some());
+                if let Some(cache) = self.caches.get(&zone) {
+                    cache.push_events(everyone);
+                }
+                Ok(Joined {
+                    player_id: joined.player_id,
+                    name: joined.name,
+                    welcome,
+                    frames: app_frames(mine),
+                })
+            }
+            Err(reason) => {
+                self.taken_names.lock().remove(&requested);
+                self.stats.joins_failed.fetch_add(1, Ordering::Relaxed);
+                Err(reason)
+            }
+        };
+        self.joins.lock().insert(
+            key,
+            JoinState::Done {
+                outcome,
+                at: Instant::now(),
+            },
+        );
+    }
+
+    /// Forget a player on the gateway and queue the leave for its zone. The
+    /// poller sends it with the others in one request.
+    fn forget(&self, player_id: u64) -> Option<ZoneId> {
+        let zone = self.routes.write().remove(&player_id)?;
+        self.mirror[(player_id % SHARDS as u64) as usize].lock().remove(&player_id);
+        self.flood.forget(player_id);
+        self.control.left(player_id);
+        let name = self.names.lock().remove(&player_id);
+        self.accounts_of.lock().remove(&player_id);
+        if let Some(name) = name {
+            self.taken_names.lock().remove(&name.to_lowercase());
+        }
+        self.fronts_of.write().remove(&player_id);
+        self.welcomes.lock().remove(&player_id);
+        Some(zone)
+    }
+
     fn leave(&self, player_id: u64) -> Vec<AppFrame> {
-        let Some(zone) = self.routes.lock().remove(&player_id) else {
+        let Some(zone) = self.forget(player_id) else {
             return Vec::new();
         };
-        self.names.lock().remove(&player_id);
-        if let Some(link) = self.by_zone.get(&zone).cloned() {
-            if self.zone_healthy(zone) {
-                match link.request(&ZoneRequest::Leave { player_id }) {
-                    Ok(ZoneReply::Ok { frames }) => return app_frames(frames),
-                    Ok(other) => {
-                        warn!(player = player_id, "unexpected leave reply: {other:?}");
-                        return Vec::new();
-                    }
-                    Err(error) => {
-                        warn!(player = player_id, "leave failed: {error}");
-                    }
-                }
-            }
-        }
-        // The zone is down or the leave timed out. The poller retries it when
-        // the zone answers, so the disconnected player does not reappear.
+        self.stats.leaves.fetch_add(1, Ordering::Relaxed);
         if let Some(cache) = self.caches.get(&zone) {
             cache.enqueue_leave(player_id);
         }
         Vec::new()
     }
 
-    fn message(&self, player_id: u64, data: &[u8]) -> Vec<AppFrame> {
-        // 0.10.7 review: queued for the owner zone's forwarder thread. This ran
-        // one blocking round trip to the zone per message on the packet loop
-        // (every movement sample), which stalled the whole gateway for seconds
-        // at 1,000 players. Replies and route moves come back through the
-        // zone cache and go out on the next tick.
+    /// One client message. It is queued for the zone that handles it, whose
+    /// forwarder thread sends it: the packet loop never waits for a zone.
+    /// Voice and looks need no zone at all. Returns the frames for players of
+    /// this front.
+    fn message(&self, front: u16, player_id: u64, data: &[u8]) -> Vec<AppFrame> {
+        if !self.flood.allow(player_id) {
+            self.stats.flooded.fetch_add(1, Ordering::Relaxed);
+            return Vec::new();
+        }
         let Some(zone) = self.owner_zone(player_id) else {
             return Vec::new();
         };
+        let (zone, via) = match crossing(data) {
+            Crossing::Voice => return self.voice(front, player_id, data),
+            Crossing::Look => {
+                self.control.message(player_id, data);
+                return Vec::new();
+            }
+            Crossing::Words => match words(data) {
+                Words::Zone => (zone, Via::Own),
+                Words::Chat if !self.control.scripts_running() => (zone, Via::Own),
+                _ => {
+                    self.control.message(player_id, data);
+                    return Vec::new();
+                }
+            },
+            // A resource may have a say in every hit.
+            Crossing::Hit(_) if self.control.scripts_running() => {
+                self.control.message(player_id, data);
+                return Vec::new();
+            }
+            Crossing::Hit(target) => match self.owner_zone(target) {
+                Some(theirs) if theirs != zone => match self.guest(player_id) {
+                    Some(guest) => {
+                        self.stats.border_hits.fetch_add(1, Ordering::Relaxed);
+                        (theirs, Via::Guest(guest))
+                    }
+                    None => (zone, Via::Own),
+                },
+                _ => (zone, Via::Own),
+            },
+            Crossing::Board(vehicle) => {
+                match self.merged_view().and_then(|view| view.vehicle_zone(vehicle)) {
+                    Some(theirs) if theirs != zone && self.zone_healthy(theirs) => {
+                        self.stats.border_boards.fetch_add(1, Ordering::Relaxed);
+                        (zone, Via::Follow(theirs))
+                    }
+                    _ => (zone, Via::Own),
+                }
+            }
+            Crossing::No => (zone, Via::Own),
+        };
         // A dead zone must not hold up players in the other zones. Its cached
-        // state stays visible and the poller flips health back on recovery.
+        // state stays visible until the border thread gives its area away.
         if !self.zone_healthy(zone) {
             return Vec::new();
         }
         if let Some(queue) = self.queues.get(&zone) {
-            queue.push(player_id, data.to_vec());
+            queue.push(player_id, via, data.to_vec());
         }
         Vec::new()
     }
 
+    /// The sender of a hit as his own zone reported him.
+    fn guest(&self, player_id: u64) -> Option<Guest> {
+        let view = self.merged_view()?;
+        let player = view.player(player_id)?;
+        Some(Guest {
+            id: player_id,
+            position: proto_vec(player.position),
+            health: player.health,
+            flags: player.flags,
+        })
+    }
+
+    /// Proximity voice for the whole cluster. Through the zones a packet took
+    /// a batch, a poll and a tick each way, and stopped at the border.
+    fn voice(&self, front: u16, player_id: u64, data: &[u8]) -> Vec<AppFrame> {
+        let Ok(ClientMessage::VoicePacket { sequence, opus }) = bincode::deserialize::<ClientMessage>(data) else {
+            return Vec::new();
+        };
+        if opus.is_empty() || opus.len() > crate::protocol::VOICE_MAX_PACKET_BYTES || self.voice_range <= 0.0 {
+            return Vec::new();
+        }
+        let Some(view) = self.indexed_view() else {
+            return Vec::new();
+        };
+        let Some(speaker) = view.player(player_id) else {
+            return Vec::new();
+        };
+        let listeners = view.players_within(
+            speaker.position.x,
+            speaker.position.y,
+            self.voice_range,
+            MAX_VOICE_LISTENERS + 1,
+        );
+        let Ok(packet) = bincode::serialize(&ServerMessage::VoicePacket {
+            player_id,
+            sequence,
+            opus,
+        }) else {
+            return Vec::new();
+        };
+        let frames: Vec<AppFrame> = listeners
+            .into_iter()
+            .filter(|id| *id != player_id)
+            .map(|id| AppFrame::to(id, packet.clone(), false))
+            .collect();
+        self.stats.voice_packets.fetch_add(1, Ordering::Relaxed);
+        self.stats.voice_frames.fetch_add(frames.len() as u64, Ordering::Relaxed);
+        self.deliver(Some(front), frames)
+    }
+
     fn welcome(&self, player_id: u64) -> Option<Vec<u8>> {
-        let (zone, link) = self.owner_and_link(player_id)?;
-        if !self.zone_healthy(zone) {
-            return None;
-        }
-        match link.request(&ZoneRequest::Welcome { player_id }) {
-            Ok(ZoneReply::Welcome { bytes }) => bytes.map(|bytes| self.patch_welcome(bytes)),
-            Ok(other) => {
-                warn!(player = player_id, "unexpected welcome reply: {other:?}");
-                None
-            }
-            Err(error) => {
-                warn!(player = player_id, "welcome failed: {error}");
-                None
-            }
-        }
+        self.welcomes.lock().get(&player_id).cloned()
     }
 
     fn snapshot(&self, player_id: u64) -> Option<Vec<u8>> {
-        let view = self.merged_view()?;
-        legacy_snapshot_in(&view, player_id)
+        let view = self.indexed_view()?;
+        // The selection runs under the mirror lock; the serialization does not.
+        let mirror = {
+            let mut mirrors = self.mirror[(player_id % SHARDS as u64) as usize].lock();
+            let prev = mirrors.get(&player_id);
+            let next = legacy_mirror_next(&view, &self.legacy_limits, player_id, prev)?;
+            mirrors.insert(player_id, next.clone());
+            next
+        };
+        legacy_snapshot_bytes(&view, player_id, &mirror)
     }
 
     fn snapshot_frame(&self) -> Option<Arc<StateFrame>> {
-        Some(self.merged_view()?.frame())
+        let view = self.merged_view()?;
+        self.stats
+            .snapshot_age
+            .lock()
+            .add(view.built.elapsed().as_micros() as u64);
+        Some(view.frame())
     }
 
-    fn tick(&self) -> Vec<AppFrame> {
-        let mut frames = Vec::new();
+    /// Protocol 9 NPC batches from the merged world, so an NPC owned in one
+    /// zone is visible to a legacy client in the next zone.
+    fn periodic(&self, only: Option<&HashSet<u64>>) -> Vec<AppFrame> {
+        if only.is_some_and(|players| players.is_empty()) {
+            return Vec::new();
+        }
+        let Some(view) = self.merged_view() else {
+            return Vec::new();
+        };
+        npc_periodic_frames(&view.raw, only)
+    }
+
+    fn population(&self) -> (u32, u32) {
+        let players = self.routes.read().len() as u32;
+        let capacity = (self.front_queues.len() * self.sessions_per_front) as u32;
+        (players, capacity)
+    }
+
+    fn take_front(&self, front: u16) -> Vec<AppFrame> {
+        match self.front_queues.get(front as usize) {
+            Some(queue) => std::mem::take(&mut *queue.lock()),
+            None => Vec::new(),
+        }
+    }
+
+    /// Move the zones' frames to the UDP fronts that serve their players, apply
+    /// route moves, and send the cluster-wide population. Whichever front ticks
+    /// first does it; the others take what is waiting for them.
+    fn dispatch(&self) {
+        let Some(_dispatch) = self.dispatch_lock.try_lock() else {
+            return;
+        };
+        let started = Instant::now();
+        let fronts = self.front_queues.len();
+        let mut out: Vec<Vec<AppFrame>> = (0..fronts).map(|_| Vec::new()).collect();
+        let mut kinds: HashMap<&'static str, (u64, u64)> = HashMap::new();
+        let mut targeted = 0u64;
+        let mut broadcast = 0u64;
+        let mut unrouted = 0u64;
+        let mut population_dropped = 0u64;
+        let mut route_moves = 0u64;
         for (zone, _) in &self.zones {
-            if let Some(cache) = self.caches.get(zone) {
-                let events = cache.take_events();
-                for event in &events {
-                    if !event.close {
-                        continue;
-                    }
-                    let Some(player_id) = event.target else {
-                        continue;
-                    };
-                    // The server marks a close-framed session as not joined, so
-                    // housekeeping will not call leave for a kicked player. Free
-                    // the gateway route and name here.
-                    let remove_name = {
-                        let mut routes = self.routes.lock();
-                        let owned = routes
-                            .get(&player_id)
-                            .map_or(true, |owner| owner == zone);
-                        if owned {
-                            routes.remove(&player_id);
-                        }
-                        owned
-                    };
-                    if remove_name {
-                        self.names.lock().remove(&player_id);
-                    }
-                }
-                frames.extend(app_frames(events));
-                let moved = cache.take_moved();
-                if !moved.is_empty() {
-                    let mut routes = self.routes.lock();
-                    for route in moved {
-                        // A player who left before the poll arrived must not
-                        // regain a route from a queued reconciliation move.
-                        if routes.contains_key(&route.player_id) {
-                            routes.insert(route.player_id, route.zone);
-                        }
+            let Some(cache) = self.caches.get(zone) else {
+                continue;
+            };
+            let events = cache.take_events();
+            let moved = cache.take_moved();
+            if events.is_empty() && moved.is_empty() {
+                continue;
+            }
+            let mut closed = Vec::new();
+            for event in &events {
+                if event.close {
+                    if let Some(player_id) = event.target {
+                        closed.push(player_id);
                     }
                 }
             }
+            if !moved.is_empty() {
+                let mut routes = self.routes.write();
+                for route in moved {
+                    // A player who left before the poll arrived must not
+                    // regain a route from a queued reconciliation move.
+                    if let Some(owner) = routes.get_mut(&route.player_id) {
+                        *owner = route.zone;
+                        route_moves += 1;
+                    }
+                }
+            }
+            // Events around a place, for the players there in every zone.
+            let near_view = events
+                .iter()
+                .any(|event| event.near.is_some())
+                .then(|| self.indexed_view())
+                .flatten();
+            let fronts_of = self.fronts_of.read();
+            for event in events {
+                if event.target.is_none() && is_population_frame(&event.data) {
+                    population_dropped += 1;
+                    continue;
+                }
+                let kind = frame_kind(&event.data);
+                if kind == "chat" && event.target.is_none() {
+                    self.control.heard(&event.data);
+                }
+                let entry = kinds.entry(kind).or_default();
+                entry.0 += 1;
+                entry.1 += event.data.len() as u64;
+                let frame = AppFrame::from(event);
+                if let Some(near) = frame.near {
+                    self.stats.near_events.fetch_add(1, Ordering::Relaxed);
+                    let mut players = near_view.as_ref().map_or_else(Vec::new, |view| {
+                        view.players_within(near.x, near.y, near.radius, crate::state::MAX_NEAR_EVENT_PLAYERS)
+                    });
+                    if near.also != 0 && !players.contains(&near.also) {
+                        players.push(near.also);
+                    }
+                    for player_id in players {
+                        if let Some(front) = fronts_of.get(&player_id) {
+                            targeted += 1;
+                            out[*front as usize].push(AppFrame::to(player_id, frame.data.clone(), true));
+                        }
+                    }
+                    continue;
+                }
+                match frame.target {
+                    Some(player_id) => match fronts_of.get(&player_id) {
+                        Some(front) => {
+                            targeted += 1;
+                            out[*front as usize].push(frame);
+                        }
+                        None => unrouted += 1,
+                    },
+                    None => {
+                        broadcast += 1;
+                        for queue in out.iter_mut().take(fronts - 1) {
+                            queue.push(frame.clone());
+                        }
+                        out[fronts - 1].push(frame);
+                    }
+                }
+            }
+            drop(fronts_of);
+            for player_id in closed {
+                // The server marks a close-framed session as not joined, so
+                // housekeeping will not call leave for a kicked player. Free
+                // the gateway route and name here, after the kick was routed
+                // to the player's front.
+                let owned = self
+                    .routes
+                    .read()
+                    .get(&player_id)
+                    .map_or(true, |owner| owner == zone);
+                if owned {
+                    self.forget(player_id);
+                }
+            }
         }
-        frames
+        if let Some(frame) = self.population_frame() {
+            let entry = kinds.entry("population").or_default();
+            entry.0 += 1;
+            entry.1 += frame.data.len() as u64;
+            broadcast += 1;
+            for queue in out.iter_mut().take(fronts - 1) {
+                queue.push(frame.clone());
+            }
+            out[fronts - 1].push(frame);
+        }
+        for (front, frames) in out.into_iter().enumerate() {
+            if frames.is_empty() {
+                continue;
+            }
+            let mut queue = self.front_queues[front].lock();
+            queue.extend(frames);
+            if queue.len() > MAX_FRONT_QUEUE {
+                let drop = queue.len() - MAX_FRONT_QUEUE;
+                queue.drain(..drop);
+                self.stats
+                    .front_dropped
+                    .fetch_add(drop as u64, Ordering::Relaxed);
+            }
+        }
+        if !kinds.is_empty() {
+            let mut all = self.stats.kinds.lock();
+            for (kind, (count, bytes)) in kinds {
+                let entry = all.entry(kind).or_default();
+                entry.0 += count;
+                entry.1 += bytes;
+            }
+        }
+        self.stats.targeted.fetch_add(targeted, Ordering::Relaxed);
+        self.stats.broadcast.fetch_add(broadcast, Ordering::Relaxed);
+        self.stats.unrouted.fetch_add(unrouted, Ordering::Relaxed);
+        self.stats
+            .population_dropped
+            .fetch_add(population_dropped, Ordering::Relaxed);
+        self.stats.route_moves.fetch_add(route_moves, Ordering::Relaxed);
+        self.stats
+            .route_moves_total
+            .fetch_add(route_moves, Ordering::Relaxed);
+        self.stats
+            .targeted_total
+            .fetch_add(targeted, Ordering::Relaxed);
+        self.stats
+            .broadcast_total
+            .fetch_add(broadcast, Ordering::Relaxed);
+        self.sweep_joins();
+        self.stats
+            .dispatch
+            .lock()
+            .add(started.elapsed().as_micros() as u64);
+        self.report();
+    }
+
+    /// The cluster's population for every game, when someone joined or left
+    /// (at most once a second, every 5 s above 1,000 players) and every 30 s.
+    fn population_frame(&self) -> Option<AppFrame> {
+        let mut population = self.population.lock();
+        let names = self.names.lock();
+        let gap = if names.len() > 1_000 {
+            Duration::from_secs(5)
+        } else {
+            Duration::from_secs(1)
+        };
+        if population.0.is_some_and(|at| at.elapsed() < gap) {
+            return None;
+        }
+        // Order-independent, so the map's order does not matter.
+        let mut signature: u64 = 0xcbf2_9ce4_8422_2325 ^ names.len() as u64;
+        for id in names.keys() {
+            signature = signature.wrapping_add(id.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(17));
+        }
+        if signature == population.1
+            && population
+                .0
+                .is_some_and(|at| at.elapsed() < Duration::from_secs(30))
+        {
+            return None;
+        }
+        if names.is_empty() {
+            *population = (Some(Instant::now()), signature);
+            return None;
+        }
+        let mut roster: Vec<(u64, String)> =
+            names.iter().map(|(id, name)| (*id, name.clone())).collect();
+        drop(names);
+        roster.sort_unstable_by_key(|(id, _)| *id);
+        if signature != population.1 {
+            info!(players = roster.len(), "cluster population sent to every game");
+        }
+        *population = (Some(Instant::now()), signature);
+        self.stats.population_sent.fetch_add(1, Ordering::Relaxed);
+        bincode::serialize(&ServerMessage::ScriptEvent {
+            name: POPULATION_EVENT.into(),
+            payload: crate::backend::population_payload(&roster),
+        })
+        .ok()
+        .map(|data| AppFrame::broadcast(data, true))
+    }
+
+    /// Leave again the joins no session took (the client gave up).
+    fn sweep_joins(&self) {
+        {
+            let mut last = self.last_sweep.lock();
+            if last.elapsed() < Duration::from_secs(1) {
+                return;
+            }
+            *last = Instant::now();
+        }
+        let stale: Vec<(JoinKey, Option<u64>)> = self
+            .joins
+            .lock()
+            .iter()
+            .filter_map(|(key, state)| match state {
+                JoinState::Done { outcome, at } if at.elapsed().as_millis() > UNCLAIMED_JOIN_MS => {
+                    Some((key.clone(), outcome.as_ref().ok().map(|joined| joined.player_id)))
+                }
+                _ => None,
+            })
+            .collect();
+        for (key, player_id) in stale {
+            self.joins.lock().remove(&key);
+            if let Some(player_id) = player_id {
+                self.stats.joins_unclaimed.fetch_add(1, Ordering::Relaxed);
+                warn!(player = player_id, name = %key.name, "join was never taken by its session; leaving it");
+                self.leave(player_id);
+            }
+        }
+        // A mirror whose player left without `forget` (or a route move that
+        // raced a snapshot) must not stay forever.
+        let mirrored: usize = self.mirror.iter().map(|shard| shard.lock().len()).sum();
+        if mirrored > self.routes.read().len() + 16 {
+            for shard in &self.mirror {
+                let routes = self.routes.read();
+                shard.lock().retain(|id, _| routes.contains_key(id));
+            }
+        }
+    }
+
+    /// Every 10 s: what the gateway moved, merged and admitted.
+    fn report(&self) {
+        let secs = {
+            let mut last = self.last_report.lock();
+            let elapsed = last.elapsed();
+            if elapsed < Duration::from_secs(10) {
+                return;
+            }
+            *last = Instant::now();
+            elapsed.as_secs_f64()
+        };
+        let take = |counter: &AtomicU64| counter.swap(0, Ordering::Relaxed);
+        let per_s = |count: u64| (count as f64 / secs).round() as u64;
+        let mut kinds: Vec<(&'static str, (u64, u64))> =
+            std::mem::take(&mut *self.stats.kinds.lock()).into_iter().collect();
+        kinds.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
+        let kinds: Vec<String> = kinds
+            .iter()
+            .take(10)
+            .map(|(kind, (count, bytes))| {
+                format!("{kind}:{}/s {}B", per_s(*count), bytes / (*count).max(1))
+            })
+            .collect();
+        let dispatch = std::mem::take(&mut *self.stats.dispatch.lock());
+        let merges = std::mem::take(&mut *self.stats.merges.lock());
+        let joins = std::mem::take(&mut *self.stats.join_batches.lock());
+        let ages = std::mem::take(&mut *self.stats.snapshot_age.lock());
+        let mut per_front = vec![0u32; self.front_queues.len()];
+        for front in self.fronts_of.read().values() {
+            if let Some(count) = per_front.get_mut(*front as usize) {
+                *count += 1;
+            }
+        }
+        let mut per_zone: HashMap<ZoneId, u32> = HashMap::new();
+        for zone in self.routes.read().values() {
+            *per_zone.entry(*zone).or_default() += 1;
+        }
+        let mut zones = Vec::new();
+        for (zone, _) in &self.zones {
+            let Some(cache) = self.caches.get(zone) else {
+                continue;
+            };
+            let polls = std::mem::take(&mut *cache.raw_polls.lock());
+            zones.push(format!(
+                "z{zone}:{} players, polls {}/s avg {}us max {}us {}KB/s, leaves {}, dropped {}",
+                per_zone.get(zone).copied().unwrap_or(0),
+                per_s(polls.count),
+                polls.total_us / polls.count.max(1),
+                polls.max_us,
+                per_s(cache.raw_bytes.swap(0, Ordering::Relaxed)) / 1024,
+                cache.leaves_sent.swap(0, Ordering::Relaxed),
+                cache.dropped_frames.swap(0, Ordering::Relaxed),
+            ));
+        }
+        let view = self.merged_view();
+        let pending_joins = self.joins.lock().len();
+        info!(
+            players = self.routes.read().len(),
+            fronts = ?per_front,
+            merged_generation = view.as_ref().map_or(0, |v| v.generation),
+            merged_players = view.as_ref().map_or(0, |v| v.raw.players.len()),
+            merged_vehicles = view.as_ref().map_or(0, |v| v.raw.vehicles.len()),
+            merged_npcs = view.as_ref().map_or(0, |v| v.raw.npcs.len()),
+            merges_per_s = per_s(merges.count),
+            merge_avg_ms = format_args!("{:.2}", merges.total_us as f64 / merges.count.max(1) as f64 / 1000.0),
+            merge_max_ms = format_args!("{:.2}", merges.max_us as f64 / 1000.0),
+            dispatches_per_s = per_s(dispatch.count),
+            dispatch_avg_us = dispatch.total_us / dispatch.count.max(1),
+            dispatch_max_us = dispatch.max_us,
+            targeted_per_s = per_s(take(&self.stats.targeted)),
+            broadcast_per_s = per_s(take(&self.stats.broadcast)),
+            unrouted = take(&self.stats.unrouted),
+            front_dropped = take(&self.stats.front_dropped),
+            zone_population_dropped = take(&self.stats.population_dropped),
+            population_sent = take(&self.stats.population_sent),
+            route_moves = take(&self.stats.route_moves),
+            snapshot_age_avg_ms = format_args!("{:.1}", ages.total_us as f64 / ages.count.max(1) as f64 / 1000.0),
+            snapshot_age_max_ms = format_args!("{:.1}", ages.max_us as f64 / 1000.0),
+            voice_per_s = per_s(take(&self.stats.voice_packets)),
+            voice_frames_per_s = per_s(take(&self.stats.voice_frames)),
+            border_hits = take(&self.stats.border_hits),
+            border_boards = take(&self.stats.border_boards),
+            near_events_per_s = per_s(take(&self.stats.near_events)),
+            looks_per_s = per_s(take(&self.stats.looks_sent)),
+            flooded = take(&self.stats.flooded),
+            rejoined = take(&self.stats.rejoined),
+            joins_queued = take(&self.stats.joins_queued),
+            joins_ok = take(&self.stats.joins_ok),
+            joins_failed = take(&self.stats.joins_failed),
+            joins_unclaimed = take(&self.stats.joins_unclaimed),
+            joins_pending = pending_joins,
+            join_batches = joins.count,
+            join_batch_avg_ms = format_args!("{:.1}", joins.total_us as f64 / joins.count.max(1) as f64 / 1000.0),
+            join_batch_max_ms = format_args!("{:.1}", joins.max_us as f64 / 1000.0),
+            leaves = take(&self.stats.leaves),
+            kinds = %kinds.join(", "),
+            zones = %zones.join("; "),
+            "cluster gateway"
+        );
+    }
+
+    /// Cluster gauges for the metrics endpoint.
+    fn render_metrics(&self) -> String {
+        let mut out = String::new();
+        let mut gauge = |name: &str, help: &str, value: u64| {
+            out.push_str(&format!(
+                "# HELP pnet_cluster_{name} {help}\n# TYPE pnet_cluster_{name} gauge\npnet_cluster_{name} {value}\n"
+            ));
+        };
+        gauge(
+            "players",
+            "Players on every UDP front of this gateway.",
+            self.routes.read().len() as u64,
+        );
+        gauge(
+            "fronts",
+            "UDP fronts of this gateway.",
+            self.front_queues.len() as u64,
+        );
+        gauge(
+            "zones_healthy",
+            "Zones whose last poll answered.",
+            self.zones
+                .iter()
+                .filter(|(zone, _)| self.zone_healthy(*zone))
+                .count() as u64,
+        );
+        gauge(
+            "merged_players",
+            "Players in the last merged world.",
+            self.merged_view().map_or(0, |view| view.raw.players.len() as u64),
+        );
+        gauge(
+            "merged_vehicles",
+            "Vehicles in the last merged world.",
+            self.merged_view().map_or(0, |view| view.raw.vehicles.len() as u64),
+        );
+        gauge(
+            "route_moves_total",
+            "Players whose zone changed (border crossings), since start.",
+            self.stats.route_moves_total.load(Ordering::Relaxed),
+        );
+        gauge(
+            "frames_targeted_total",
+            "Zone frames sent to one player, since start.",
+            self.stats.targeted_total.load(Ordering::Relaxed),
+        );
+        gauge(
+            "frames_broadcast_total",
+            "Zone frames sent to every player, since start.",
+            self.stats.broadcast_total.load(Ordering::Relaxed),
+        );
+        gauge(
+            "joins_pending",
+            "Joins queued or finished but not taken yet.",
+            self.joins.lock().len() as u64,
+        );
+        let queued: usize = self.queues.values().map(|queue| queue.len()).sum();
+        gauge(
+            "messages_queued",
+            "Client messages waiting for a zone forwarder.",
+            queued as u64,
+        );
+        gauge(
+            "balance_enabled",
+            "Crowded zones move their borders (1) or not (0).",
+            u64::from(self.balance_zones),
+        );
+        gauge(
+            "balance_moves_total",
+            "Players whose zone changed because a border moved, since start.",
+            self.stats.balance_moves_total.load(Ordering::Relaxed),
+        );
+        gauge(
+            "border_moves_total",
+            "Times the zone borders moved, since start.",
+            self.stats.border_moves.load(Ordering::Relaxed),
+        );
+        let mut per_zone: HashMap<ZoneId, u64> = HashMap::new();
+        for zone in self.routes.read().values() {
+            *per_zone.entry(*zone).or_default() += 1;
+        }
+        for (zone, _) in &self.zones {
+            out.push_str(&format!(
+                "# HELP pnet_cluster_zone_players Players routed to one zone.\n# TYPE pnet_cluster_zone_players gauge\npnet_cluster_zone_players{{zone=\"{zone}\"}} {}\n",
+                per_zone.get(zone).copied().unwrap_or(0)
+            ));
+        }
+        out
+    }
+}
+
+/// One UDP front of a gateway. Every front is a full pnet server (its own
+/// socket, up to 8,192 sessions, its own packet loop and snapshot workers);
+/// all of them share the zones, the routes and the merged world.
+struct FrontBackend {
+    shared: Arc<ClusterBackend>,
+    front: u16,
+}
+
+impl GameBackend for FrontBackend {
+    fn join_retry_ms(&self, reason: &str) -> u64 {
+        self.shared.join_retry_ms(reason)
+    }
+
+    fn join(&self, slot: u32, name: &str, token: &str) -> Result<JoinTicket, String> {
+        self.shared.join(self.front, slot, name, token)
+    }
+
+    fn leave(&self, player_id: u64) -> Vec<AppFrame> {
+        self.shared.leave(player_id)
+    }
+
+    fn message(&self, player_id: u64, data: &[u8]) -> Vec<AppFrame> {
+        self.shared.message(self.front, player_id, data)
+    }
+
+    fn welcome(&self, player_id: u64) -> Option<Vec<u8>> {
+        self.shared.welcome(player_id)
+    }
+
+    fn snapshot(&self, player_id: u64) -> Option<Vec<u8>> {
+        self.shared.snapshot(player_id)
+    }
+
+    fn snapshot_frame(&self) -> Option<Arc<StateFrame>> {
+        self.shared.snapshot_frame()
+    }
+
+    fn tick(&self) -> Vec<AppFrame> {
+        self.shared.dispatch();
+        self.shared.take_front(self.front)
     }
 
     fn periodic(&self) -> Vec<AppFrame> {
-        // Protocol 9 clients get NPCs from the merged cache too, so an NPC
-        // owned in one zone is visible to a legacy client in the next zone.
-        let Some(view) = self.merged_view() else {
-            return Vec::new();
-        };
-        npc_periodic_frames(&view.raw, None)
+        self.shared.periodic(None)
     }
 
     fn periodic_for(&self, players: &HashSet<u64>) -> Vec<AppFrame> {
-        if players.is_empty() {
-            return Vec::new();
-        }
-        let Some(view) = self.merged_view() else {
-            return Vec::new();
-        };
-        npc_periodic_frames(&view.raw, Some(players))
+        self.shared.periodic(Some(players))
+    }
+
+    fn population(&self) -> Option<(u32, u32)> {
+        Some(self.shared.population())
     }
 
     fn label(&self) -> &'static str {
@@ -2912,7 +4982,545 @@ impl GameBackend for ClusterBackend {
     }
 }
 
+/// How long a merge waits for the other zones' answers to the same beat.
+const MERGE_WAIT: Duration = Duration::from_millis(8);
+
+/// Rebuilds the merged world when the zones have answered a beat, and builds
+/// the protocol 10 frame with it. The snapshot passes of every front share the
+/// result; none of them waits for it.
+fn spawn_merger(backend: std::sync::Weak<ClusterBackend>, beat: Arc<Beat>) {
+    thread::Builder::new()
+        .name("cluster-merger".into())
+        .spawn(move || {
+            let mut built = 0u64;
+            let mut versions: HashMap<ZoneId, u64> = HashMap::new();
+            let mut names: HashMap<u64, Arc<str>> = HashMap::new();
+            loop {
+                let Some(shared) = backend.upgrade() else {
+                    return;
+                };
+                if shared.stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                if shared.generation.load(Ordering::Acquire) == built {
+                    // Holding the backend only while there is work to do.
+                    drop(shared);
+                    beat.wait(Duration::from_millis(100));
+                    continue;
+                }
+                let first = Instant::now();
+                while first.elapsed() < MERGE_WAIT {
+                    let missing = shared.caches.iter().any(|(zone, cache)| {
+                        cache.healthy.load(Ordering::Relaxed)
+                            && cache.version.load(Ordering::Acquire) <= versions.get(zone).copied().unwrap_or(0)
+                    });
+                    if !missing {
+                        break;
+                    }
+                    beat.wait(MERGE_WAIT.saturating_sub(first.elapsed()));
+                }
+                let started = Instant::now();
+                let generation = shared.generation.load(Ordering::Acquire);
+                let mut poll_us = 0;
+                for (zone, cache) in &shared.caches {
+                    versions.insert(*zone, cache.version.load(Ordering::Acquire));
+                    let polls = cache.raw_polls.lock();
+                    poll_us = poll_us.max(polls.total_us / polls.count.max(1));
+                }
+                let states = shared.cached_raw_states();
+                built = generation;
+                if states.is_empty() {
+                    continue;
+                }
+                let merged = {
+                    let routes = shared.routes.read();
+                    merge_raw_states(&states, &routes, &mut names)
+                };
+                drop(states);
+                let view = MergedView::new(generation, merged);
+                // Built here, not on a front's packet loop.
+                view.frame();
+                if shared.index_wanted.lock().is_some_and(|at| at.elapsed() < Duration::from_secs(10)) {
+                    view.legacy();
+                }
+                *shared.merged.lock() = Some(Arc::new(view));
+                let took = started.elapsed();
+                shared.stats.merges.lock().add(took.as_micros() as u64);
+                beat.cost(took + Duration::from_micros(poll_us));
+            }
+        })
+        .expect("spawn cluster merger");
+}
+
+/// One join thread per zone, each on its own connection: a thread sends a
+/// batch of queued joins to its zone when `join_share` lets it, and files the
+/// answers for the waiting sessions. One thread for all zones admitted about
+/// 3,000 players a second (one 84 ms round trip per 256) and left 2,443 of a
+/// 30,000-player ramp past the join wait.
+fn spawn_joiner(
+    backend: std::sync::Weak<ClusterBackend>,
+    links: HashMap<ZoneId, Arc<ZoneLink>>,
+) {
+    let next_key = Arc::new(AtomicU64::new(1));
+    for (zone, link) in links {
+        let backend = backend.clone();
+        let next_key = next_key.clone();
+        thread::Builder::new()
+            .name(format!("cluster-join-{zone}"))
+            .spawn(move || join_thread(backend, zone, link, next_key))
+            .expect("spawn cluster joiner");
+    }
+}
+
+fn join_thread(
+    backend: std::sync::Weak<ClusterBackend>,
+    zone: ZoneId,
+    link: Arc<ZoneLink>,
+    next_key: Arc<AtomicU64>,
+) {
+    loop {
+        let Some(shared) = backend.upgrade() else {
+            return;
+        };
+        if shared.stop.load(Ordering::Relaxed) {
+            return;
+        }
+        {
+            let mut queue = shared.join_queue.lock();
+            if queue.is_empty() {
+                shared
+                    .join_ready
+                    .wait_for(&mut queue, Duration::from_millis(100));
+                if queue.is_empty() {
+                    continue;
+                }
+            }
+        }
+        let share = shared.join_share(zone);
+        let batch: Vec<(JoinKey, String, String)> = {
+            let mut queue = shared.join_queue.lock();
+            if share == 0 {
+                // Woken by a new join or by another zone's answer, which
+                // changes the loads.
+                shared
+                    .join_ready
+                    .wait_for(&mut queue, Duration::from_millis(10));
+                // Nobody can take the queue: no zone is healthy.
+                if !queue.is_empty()
+                    && zone == shared.initial_zone
+                    && !shared.zones.iter().any(|(zone, _)| shared.zone_healthy(*zone))
+                {
+                    let lost: Vec<_> = queue.drain(..).collect();
+                    drop(queue);
+                    for (key, _, _) in lost {
+                        shared.finish_join(zone, key, Err(NO_ZONE.into()));
+                    }
+                }
+                continue;
+            }
+            let take = queue.len().min(share);
+            if take > 0 {
+                *shared.joins_in_flight.lock().entry(zone).or_default() += take;
+            }
+            queue.drain(..take).collect()
+        };
+        if batch.is_empty() {
+            continue;
+        }
+        let mut keys: HashMap<u64, JoinKey> = HashMap::with_capacity(batch.len());
+        let mut items = Vec::with_capacity(batch.len());
+        for (key, name, token) in batch {
+            let wire = next_key.fetch_add(1, Ordering::Relaxed);
+            items.push(JoinItem {
+                key: wire,
+                slot: key.slot,
+                name,
+                token,
+            });
+            keys.insert(wire, key);
+        }
+        let count = items.len();
+        let started = Instant::now();
+        let reply = link.request(&ZoneRequest::JoinBatch { items });
+        shared
+            .stats
+            .join_batches
+            .lock()
+            .add(started.elapsed().as_micros() as u64);
+        match reply {
+            Ok(ZoneReply::JoinedBatch { results }) => {
+                for result in results {
+                    if let Some(key) = keys.remove(&result.key) {
+                        shared.finish_join(zone, key, result.outcome);
+                    }
+                }
+                for (_, key) in keys {
+                    shared.finish_join(zone, key, Err("the zone did not answer this join".into()));
+                }
+            }
+            other => {
+                let reason = match other {
+                    Ok(ZoneReply::Error { message }) => message,
+                    Ok(reply) => format!("unexpected join reply: {reply:?}"),
+                    Err(error) => error,
+                };
+                warn!(zone = %zone, joins = count, "join batch failed: {reason}");
+                for (_, key) in keys {
+                    shared.finish_join(zone, key, Err(format!("zone unavailable: {reason}")));
+                }
+            }
+        }
+        // The routes now hold the joined players: the load counts them there.
+        if let Some(flying) = shared.joins_in_flight.lock().get_mut(&zone) {
+            *flying = flying.saturating_sub(count);
+        }
+        shared.join_ready.notify_all();
+    }
+}
+
+/// Watches the zones and owns the borders. Every `balance_interval_ms` it
+/// moves the borders of a crowded place so every zone gets its share
+/// (`borders.rs`; not with `--fixed-borders`), gives the area of a zone that
+/// died to its neighbours and sends that zone's players to join again, and
+/// makes sure every zone has the current map.
+fn spawn_borders(
+    backend: std::sync::Weak<ClusterBackend>,
+    configured: ZoneMap,
+    links: HashMap<ZoneId, Arc<ZoneLink>>,
+) {
+    let _ = thread::Builder::new().name("cluster-borders".into()).spawn(move || {
+        let mut borders = Borders::new(&configured);
+        if borders.is_none() && links.len() > 1 {
+            warn!("the zone map is not made of straight cuts without holes: its borders stay fixed, and a dead zone's area waits for it");
+        }
+        let mut map = configured;
+        let mut epoch = crate::state::now_ms();
+        // What each zone was last sent. Repeated now and then: a zone that
+        // restarted starts with the map of its command line.
+        let mut sent: HashMap<ZoneId, (u64, Instant)> = HashMap::new();
+        let mut dead: HashSet<ZoneId> = HashSet::new();
+        let mut doubts = Doubts::default();
+        let mut last_log = Instant::now();
+        let mut window_moves = 0usize;
+        loop {
+            let Some(shared) = backend.upgrade() else {
+                return;
+            };
+            if shared.stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let interval = Duration::from_millis(shared.balance_interval_ms);
+            let mut alive = Vec::new();
+            for (zone, cache) in &shared.caches {
+                let patience = if cache.slow.load(Ordering::Relaxed) { ZONE_STUCK_AFTER } else { ZONE_DEAD_AFTER };
+                let down = cache.down_since.lock().is_some_and(|at| at.elapsed() >= patience);
+                if !down {
+                    alive.push(*zone);
+                    if dead.remove(zone) {
+                        info!(zone = %zone, "zone is back");
+                        sent.remove(zone);
+                    }
+                } else if dead.insert(*zone) {
+                    warn!(zone = %zone, "zone is dead: the others take over its area");
+                }
+            }
+            // With nobody to take over, the players wait for the zone.
+            if !alive.is_empty() && !dead.is_empty() {
+                shared.rejoin_players_of(&dead);
+            }
+            shared.reconcile(&mut doubts);
+            let points: Vec<[f32; 2]> = shared
+                .merged_view()
+                .map(|view| {
+                    view.raw
+                        .players
+                        .iter()
+                        .filter(|p| p.position.x != 0.0 || p.position.y != 0.0)
+                        .map(|p| [p.position.x, p.position.y])
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(borders) = borders.as_mut() {
+                let budget = (points.len() / 8).max(500);
+                let round = borders.round(&points, &alive, shared.balance_zones, budget);
+                if let Some(next) = round.map {
+                    map = next;
+                    *shared.map.write() = map.clone();
+                    epoch = epoch.max(crate::state::now_ms()) + 1;
+                    window_moves += round.moves;
+                    shared.stats.border_moves.fetch_add(1, Ordering::Relaxed);
+                    shared
+                        .stats
+                        .balance_moves_total
+                        .fetch_add(round.moves as u64, Ordering::Relaxed);
+                }
+                if last_log.elapsed() >= Duration::from_secs(10) {
+                    last_log = Instant::now();
+                    let loads: Vec<String> =
+                        round.loads.iter().map(|(zone, n)| format!("z{zone}:{n}")).collect();
+                    info!(
+                        zones = %loads.join(","),
+                        average = round.average,
+                        players_moved = std::mem::take(&mut window_moves),
+                        epoch,
+                        dead = dead.len(),
+                        "cluster borders"
+                    );
+                }
+            }
+            for zone in &alive {
+                let current = sent
+                    .get(zone)
+                    .is_some_and(|(at_epoch, at)| *at_epoch == epoch && at.elapsed() < Duration::from_secs(5));
+                if current {
+                    continue;
+                }
+                let Some(link) = links.get(zone) else {
+                    continue;
+                };
+                match link.request(&ZoneRequest::SetMap {
+                    epoch,
+                    map: map.clone(),
+                }) {
+                    Ok(ZoneReply::Ok { .. }) => {
+                        sent.insert(*zone, (epoch, Instant::now()));
+                        let order = ZoneOrder::Follow {
+                            policy: shared.control.policy(),
+                            world: shared.merged_view().map(|view| view.world()),
+                            gone: Some(shared.owners_gone(*zone)),
+                        };
+                        if let Err(error) = link.request(&ZoneRequest::Order { order }) {
+                            debug!(zone = %zone, "could not send the policy: {error}");
+                        }
+                    }
+                    Ok(other) => warn!(zone = %zone, "unexpected answer to a new map: {other:?}"),
+                    Err(error) => debug!(zone = %zone, "could not send the map: {error}"),
+                }
+            }
+            drop(shared);
+            thread::sleep(interval);
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Looks: who has seen whose character
+// ---------------------------------------------------------------------------
+
+// Every player's look is kept by the gateway for the whole cluster. A single
+// shard sends each look to everybody; here a player gets the looks of the
+// people around him, once each (and again when one changes), whatever zone
+// they are in.
+
+/// How often a player's surroundings are checked for looks he has not got.
+const LOOKS_EVERY: Duration = Duration::from_millis(250);
+/// Most looks sent to one player per check, so a crowd arrives over a second or
+/// two and does not hold up his other messages.
+const LOOKS_PER_CHECK: usize = 8;
+const LOOK_CELL: f32 = 128.0;
+
+fn spawn_looks(backend: std::sync::Weak<ClusterBackend>) {
+    let _ = thread::Builder::new().name("cluster-looks".into()).spawn(move || {
+        // viewer -> owner -> revision sent
+        let mut shown: HashMap<u64, HashMap<u64, u64>> = HashMap::new();
+        loop {
+            let started = Instant::now();
+            let Some(shared) = backend.upgrade() else {
+                return;
+            };
+            if shared.stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let view = shared.merged_view();
+            let live = shared.control.live.read().clone();
+            if let (Some(view), false) = (view, live.is_empty()) {
+                let mut cells: HashMap<(i32, i32), Vec<(Vec3, u64)>> = HashMap::new();
+                for player in view.raw.players.iter().filter(|p| live.contains_key(&p.id)) {
+                    cells
+                        .entry(grid_cell(player.position, LOOK_CELL))
+                        .or_default()
+                        .push((player.position, player.id));
+                }
+                // A little further than a player can see, so the look is there
+                // before the body.
+                let radius = shared.state_limits.player_radius * 1.15 + 10.0;
+                let cap = shared.state_limits.max_players + 16;
+                let mut frames: Vec<AppFrame> = Vec::new();
+                for viewer in &view.raw.players {
+                    let near = near_looks(&cells, viewer.position, radius, viewer.id, cap);
+                    if near.is_empty() {
+                        continue;
+                    }
+                    let seen = shown.entry(viewer.id).or_default();
+                    let mut sent = 0;
+                    for owner in near {
+                        let Some((revision, data)) = live.get(&owner) else {
+                            continue;
+                        };
+                        if seen.get(&owner) == Some(revision) {
+                            continue;
+                        }
+                        seen.insert(owner, *revision);
+                        frames.push(AppFrame::to(viewer.id, data.as_ref().clone(), true));
+                        sent += 1;
+                        if sent == LOOKS_PER_CHECK {
+                            break;
+                        }
+                    }
+                }
+                if !frames.is_empty() {
+                    shared.stats.looks_sent.fetch_add(frames.len() as u64, Ordering::Relaxed);
+                    shared.queue_frames(frames);
+                }
+                shown.retain(|viewer, seen| {
+                    if seen.len() > 4 * cap {
+                        seen.retain(|owner, _| live.contains_key(owner));
+                    }
+                    view.player(*viewer).is_some()
+                });
+            } else {
+                shown.clear();
+            }
+            drop(shared);
+            thread::sleep(LOOKS_EVERY.saturating_sub(started.elapsed()).max(Duration::from_millis(20)));
+        }
+    });
+}
+
+/// The owners of looks around a viewer, nearest first.
+fn near_looks(
+    cells: &HashMap<(i32, i32), Vec<(Vec3, u64)>>,
+    at: Vec3,
+    radius: f32,
+    viewer: u64,
+    cap: usize,
+) -> Vec<u64> {
+    let (cx, cy) = grid_cell(at, LOOK_CELL);
+    let reach = (radius / LOOK_CELL).ceil() as i32;
+    let mut near: Vec<(f32, u64)> = Vec::new();
+    for dx in -reach..=reach {
+        for dy in -reach..=reach {
+            let Some(list) = cells.get(&(cx.saturating_add(dx), cy.saturating_add(dy))) else {
+                continue;
+            };
+            for (position, id) in list {
+                let d = dist_sq(*position, at);
+                if *id != viewer && d <= radius * radius {
+                    near.push((d, *id));
+                }
+            }
+        }
+    }
+    keep_nearest_legacy(&mut near, cap);
+    near.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    near.into_iter().map(|(_, id)| id).collect()
+}
+
+// ---------------------------------------------------------------------------
+// Across the borders
+// ---------------------------------------------------------------------------
+
+/// What the gateway must know about a client message without decoding it. The
+/// tags are `ClientMessage`'s bincode variant numbers (a test pins them).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Crossing {
+    /// Handled in the sender's zone.
+    No,
+    Voice,
+    Look,
+    /// A hit on this player.
+    Hit(u64),
+    /// Getting into this vehicle.
+    Board(u64),
+    /// Chat or a script event: see `control::words`.
+    Words,
+}
+
+const TAG_EVENT: u32 = 3;
+const TAG_VOICE_PACKET: u32 = 5;
+const TAG_SET_APPEARANCE: u32 = 9;
+const TAG_DAMAGE: u32 = 10;
+const TAG_SCRIPT_EVENT: u32 = 11;
+const TAG_EVENT_ENTER_VEHICLE: u32 = 0;
+const TAG_EVENT_CHAT: u32 = 4;
+
+fn crossing(data: &[u8]) -> Crossing {
+    let u32_at = |at: usize| data.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")));
+    let u64_at = |at: usize| data.get(at..at + 8).map(|b| u64::from_le_bytes(b.try_into().expect("8 bytes")));
+    match u32_at(0) {
+        Some(TAG_VOICE_PACKET) => Crossing::Voice,
+        Some(TAG_SET_APPEARANCE) => Crossing::Look,
+        Some(TAG_DAMAGE) => u64_at(4).map_or(Crossing::No, Crossing::Hit),
+        Some(TAG_EVENT) if u32_at(4) == Some(TAG_EVENT_ENTER_VEHICLE) => {
+            u64_at(8).map_or(Crossing::No, Crossing::Board)
+        }
+        Some(TAG_EVENT) if u32_at(4) == Some(TAG_EVENT_CHAT) => Crossing::Words,
+        Some(TAG_SCRIPT_EVENT) => Crossing::Words,
+        _ => Crossing::No,
+    }
+}
+
+/// Client messages a second one player may send on average, and at once. A
+/// game sends about 120 in a fight in a car with voice.
+const FLOOD_PER_SEC: f32 = 300.0;
+const FLOOD_BURST: f32 = 600.0;
+/// Listeners of one voice packet: the nearest ones.
+const MAX_VOICE_LISTENERS: usize = 96;
+const SHARDS: usize = 64;
+
+#[derive(Clone, Copy)]
+struct Tokens {
+    left: f32,
+    at: Instant,
+}
+
+/// One token bucket per player, spread over a few locks: every packet loop
+/// takes one per message.
+struct Flood(Vec<Mutex<HashMap<u64, Tokens>>>);
+
+impl Flood {
+    fn new() -> Self {
+        Self((0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect())
+    }
+
+    fn allow(&self, player: u64) -> bool {
+        let mut shard = self.0[(player % SHARDS as u64) as usize].lock();
+        let now = Instant::now();
+        let tokens = shard.entry(player).or_insert(Tokens {
+            left: FLOOD_BURST,
+            at: now,
+        });
+        let passed = now.duration_since(tokens.at).as_secs_f32();
+        tokens.left = (tokens.left + passed * FLOOD_PER_SEC).min(FLOOD_BURST);
+        tokens.at = now;
+        if tokens.left < 1.0 {
+            return false;
+        }
+        tokens.left -= 1.0;
+        true
+    }
+
+    fn forget(&self, player: u64) {
+        self.0[(player % SHARDS as u64) as usize].lock().remove(&player);
+    }
+}
+
+/// The zone processes behind a gateway, when the gateway's process owns them.
+pub(crate) trait ZoneHost {
+    /// Starts every zone. Called before each run of the gateway.
+    fn start(&mut self) -> Result<()>;
+    /// Ends every zone; each saves its players first.
+    fn stop(&mut self);
+}
+
+/// The backend of the current run; none while the server is stopped.
+type BackendSlot = Arc<Mutex<Option<Arc<ClusterBackend>>>>;
+
 pub fn run_gateway(args: GatewayArgs) -> Result<()> {
+    run_gateway_with(args, None)
+}
+
+pub(crate) fn run_gateway_with(args: GatewayArgs, mut host: Option<Box<dyn ZoneHost>>) -> Result<()> {
     let map = parse_map(&args.zones)?;
     let endpoints = parse_endpoints(&args.endpoints)?;
     for zone in map.zones() {
@@ -2934,24 +5542,59 @@ pub fn run_gateway(args: GatewayArgs) -> Result<()> {
     let tick_hz = args.tick_hz.min(u16::MAX as u32) as u16;
     let snapshot_hz = args.snapshot_hz.min(u16::MAX as u32) as u16;
     let gateway_key = load_rpc_key(&args.gateway_key, "gateway")?;
-    let backend = Arc::new(ClusterBackend::new(
-        zone_addrs,
-        initial_zone,
-        args.name.clone(),
-        tick_hz,
-        snapshot_hz,
-        gateway_key,
-    ));
-    let secret = crypto::load_secret(&args.key)
-        .with_context(|| format!("load server secret {}", args.key.display()))?;
     if args.sessions == 0 || args.sessions > pnet_core::world::SLOT_COUNT {
         bail!(
-            "--sessions must be 1..={} (one gateway = 8,192 slots)",
+            "--sessions must be 1..={} (one UDP front = 8,192 slots; add --fronts for more)",
             pnet_core::world::SLOT_COUNT
         );
     }
+    if args.fronts == 0 || args.fronts > 16 {
+        bail!("--fronts must be 1..=16");
+    }
+    if args.shared_port && !args.front_ports.is_empty() {
+        bail!("--shared-port and --front-ports exclude each other");
+    }
+    if args.shared_port && !pnet_core::server::can_share_port() {
+        bail!("--shared-port works on Linux only");
+    }
+    let front_ports: Vec<u16> = if args.shared_port {
+        vec![args.port; args.fronts]
+    } else if args.front_ports.is_empty() {
+        if u32::from(args.port) + args.fronts as u32 - 1 > u32::from(u16::MAX) {
+            bail!("--port + --fronts runs past port 65535");
+        }
+        (0..args.fronts as u16).map(|front| args.port + front).collect()
+    } else {
+        if args.front_ports.len() != args.fronts - 1 {
+            bail!(
+                "--front-ports lists {} ports; {} fronts need {} (front 0 is --port)",
+                args.front_ports.len(),
+                args.fronts,
+                args.fronts - 1
+            );
+        }
+        std::iter::once(args.port)
+            .chain(args.front_ports.iter().copied())
+            .collect()
+    };
+    {
+        let unique: HashSet<u16> = front_ports.iter().copied().collect();
+        if (unique.len() != front_ports.len() && !args.shared_port) || front_ports.contains(&0) {
+            bail!("every UDP front needs its own non-zero port: {front_ports:?}");
+        }
+    }
     let state_limits =
         crate::view_limits_from(args.radius, args.entities, args.vehicle_radius, args.vehicles)?;
+    if args.legacy_entities == Some(0) || args.legacy_vehicles == Some(0) {
+        bail!("--legacy-entities and --legacy-vehicles must be at least 1");
+    }
+    let legacy_limits = StateLimits {
+        max_players: args.legacy_entities.unwrap_or(state_limits.max_players),
+        max_vehicles: args.legacy_vehicles.unwrap_or(state_limits.max_vehicles),
+        ..state_limits
+    };
+    let secret = crypto::load_secret(&args.key)
+        .with_context(|| format!("load server secret {}", args.key.display()))?;
     let join_public_key = match &args.join_public_key {
         Some(path) => Some(crypto::load_join_public(path)?),
         None => None,
@@ -2980,35 +5623,43 @@ pub fn run_gateway(args: GatewayArgs) -> Result<()> {
         interval_secs: args.master_interval,
         version: &args.registry_version,
     })?;
-    let shutdown = Arc::new(AtomicBool::new(false));
-    {
-        let flag = shutdown.clone();
-        ctrlc::set_handler(move || flag.store(true, Ordering::SeqCst))
-            .context("install shutdown handler")?;
-    }
-    let metrics = Arc::new(pnet_core::metrics::Metrics::default());
+    ctrlc::set_handler(crate::lifecycle::request_exit).context("install shutdown handler")?;
+    let slot: BackendSlot = Arc::new(Mutex::new(None));
+    let accounts = match crate::database_url_from(args.database_url.clone()) {
+        Some(url) => Some(crate::connect_sessions(&url)?),
+        None => None,
+    };
+    let front_metrics: Vec<Arc<pnet_core::metrics::Metrics>> = (0..args.fronts)
+        .map(|_| Arc::new(pnet_core::metrics::Metrics::default()))
+        .collect();
     if args.metrics {
-        let token = crate::env_token(&[
-            "PRAETOR_SERVER_TOKEN",
-            "PRAETOR_ADMIN_TOKEN",
-            "EAGLE_EYE_SERVER_TOKEN",
-            "EAGLE_EYE_ADMIN_TOKEN",
-        ])
+        let token = crate::admin_token()
         .context("--metrics needs PRAETOR_SERVER_TOKEN (the admin token)")?;
-        crate::metrics_http::start(&args.metrics_bind, args.metrics_port, token, metrics.clone())
-            .context("start gateway metrics endpoint")?;
+        let cluster = slot.clone();
+        crate::metrics_http::start_many(
+            &args.metrics_bind,
+            args.metrics_port,
+            token,
+            front_metrics.clone(),
+            Some(Arc::new(move || {
+                cluster.lock().as_ref().map(|cluster| cluster.render_metrics()).unwrap_or_default()
+            })),
+        )
+        .context("start gateway metrics endpoint")?;
     }
     info!(
         sessions = args.sessions,
         players = state_limits.max_players,
+        legacy_players = legacy_limits.max_players,
         radius = state_limits.player_radius,
         vehicles = state_limits.max_vehicles,
+        legacy_vehicles_max = legacy_limits.max_vehicles,
         vehicle_radius = state_limits.vehicle_radius,
         registry = heartbeat.is_some(),
         "cluster gateway view limits"
     );
     let cfg = ServerConfig {
-        bind: args.bind,
+        bind: args.bind.clone(),
         port: args.port,
         protocol: Protocol::Game,
         max_sessions: args.sessions,
@@ -3024,50 +5675,178 @@ pub fn run_gateway(args: GatewayArgs) -> Result<()> {
             .vehicles
             .unwrap_or(48)
             .min(pnet_core::game_protocol::MAX_VEHICLES),
-        state_v10: true,
+        state_v10: !args.no_state_v10,
+        compress_snapshots: args.compress_snapshots,
         state_limits,
         snapshot_threads: args.snap_threads,
         handshake_workers: args.handshake_workers,
         handshakes_per_ip: args.hs_per_ip,
         seconds: args.seconds,
-        server_name: args.name,
+        server_name: args.name.clone(),
         report: args.report.clone(),
         quiet: args.quiet,
         heartbeat,
         join_public_key,
-        backend: Some(backend.clone() as Arc<dyn GameBackend>),
-        shutdown: Some(shutdown),
-        metrics: Some(metrics),
+        backend: None,
+        shutdown: None,
+        metrics: None,
         ..Default::default()
     };
     info!(
         zones = endpoints.len(),
         initial_zone = %initial_zone,
+        fronts = args.fronts,
+        ports = ?front_ports,
+        sessions_per_front = args.sessions,
+        moving_borders = !args.fixed_borders,
+        balance_interval_ms = args.balance_interval_ms,
         "cluster gateway starting"
     );
-    let server = Server::new(cfg, secret)?;
-    let admin_token = crate::env_token(&[
-        "PRAETOR_SERVER_TOKEN",
-        "PRAETOR_ADMIN_TOKEN",
-        "EAGLE_EYE_SERVER_TOKEN",
-        "EAGLE_EYE_ADMIN_TOKEN",
-    ]);
+    let admin_token = crate::admin_token();
+    if accounts.is_some() && admin_token.is_none() {
+        bail!("accounts need the admin API for logins; set PRAETOR_SERVER_TOKEN");
+    }
     match gateway_admin_binding(args.admin_port, &args.admin_bind, admin_token)? {
         Some((port, token)) => {
-            admin::start_remote(
-                backend.clone(),
+            let (database, sessions) = accounts.unzip();
+            admin::start_realm(
+                Arc::new(ClusterRealm(slot.clone())),
                 admin::AdminConfig {
                     bind: args.admin_bind.clone(),
                     port,
                     token,
                     audit_path: args.audit_log.clone(),
+                    server_name: args.name.clone(),
+                    owners: crate::owner_list(&args.owners),
                 },
+                database,
+                sessions,
             )
             .with_context(|| format!("start gateway admin API on port {port}"))?;
         }
         None => warn!("PRAETOR_SERVER_TOKEN is not set; gateway admin HTTP API disabled"),
     }
-    server.run()?;
+    let control = ControlConfig {
+        appearance_store: Some(args.appearance_store.clone()),
+        resources: Some(args.resources.clone()),
+        resource_data: Some(args.resource_data.clone()),
+        moderation: Some(args.moderation.clone()),
+        pvp: !args.no_pvp,
+        admins: args.admins.clone(),
+        audit_log: Some(args.audit_log.clone()),
+    };
+
+    // One pass is one run of the server. A restart from the admin API or the
+    // owner panel makes another; a stop waits in `finish_run`.
+    loop {
+        if let Some(host) = host.as_mut() {
+            host.start()?;
+        }
+        let control = Control::new(control.clone()).map_err(|error| anyhow::anyhow!(error))?;
+        let backend = ClusterBackend::new(
+            zone_addrs.clone(),
+            initial_zone,
+            args.name.clone(),
+            tick_hz,
+            snapshot_hz,
+            gateway_key,
+            args.fronts,
+            args.sessions,
+            args.join_spread_at,
+            !args.fixed_borders,
+            args.balance_interval_ms,
+            state_limits,
+            legacy_limits,
+            map.clone(),
+            args.voice_range,
+            control,
+        );
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let result = run_fronts(&args, &cfg, &front_ports, &front_metrics, &secret, &backend, &slot, shutdown);
+        *slot.lock() = None;
+        backend.shutdown();
+        drop(backend);
+        if let Some(host) = host.as_mut() {
+            host.stop();
+        }
+        result?;
+        if !crate::lifecycle::finish_run() {
+            return Ok(());
+        }
+        info!("restarting the cluster");
+    }
+}
+
+/// Serves every UDP front until the shutdown flag is set.
+#[allow(clippy::too_many_arguments)]
+fn run_fronts(
+    args: &GatewayArgs,
+    cfg: &ServerConfig,
+    front_ports: &[u16],
+    front_metrics: &[Arc<pnet_core::metrics::Metrics>],
+    secret: &[u8],
+    backend: &Arc<ClusterBackend>,
+    slot: &BackendSlot,
+    shutdown: Arc<AtomicBool>,
+) -> Result<()> {
+    // Every front binds before any of them runs, so a busy port fails the
+    // start instead of leaving a gateway with fewer fronts.
+    if args.shared_port {
+        // The fronts may share the port with each other, not with another
+        // server that is running already.
+        let taken = std::net::UdpSocket::bind((args.bind.as_str(), args.port));
+        taken.with_context(|| format!("UDP port {} is in use", args.port))?;
+    }
+    let mut servers = Vec::with_capacity(args.fronts);
+    for front in 0..args.fronts {
+        let mut cfg = cfg.clone();
+        cfg.port = front_ports[front];
+        cfg.shared_port = args.shared_port && args.fronts > 1;
+        cfg.shutdown = Some(shutdown.clone());
+        cfg.backend = Some(Arc::new(FrontBackend {
+            shared: backend.clone(),
+            front: front as u16,
+        }) as Arc<dyn GameBackend>);
+        cfg.metrics = Some(front_metrics[front].clone());
+        if front > 0 {
+            // The first front reports the whole cluster to the registry.
+            cfg.heartbeat = None;
+            cfg.quiet = true;
+            cfg.report = cfg.report.as_ref().map(|path| {
+                let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("report");
+                path.with_file_name(format!("{stem}-front{front}.json"))
+            });
+        }
+        let server = Server::new(cfg, secret.to_vec())
+            .with_context(|| format!("start UDP front {front} on port {}", front_ports[front]))?;
+        servers.push(server);
+    }
+    *slot.lock() = Some(backend.clone());
+    crate::lifecycle::begin_run(shutdown.clone());
+    let mut servers = servers.into_iter();
+    let first = servers.next().expect("at least one front");
+    let others: Vec<JoinHandle<()>> = servers
+        .enumerate()
+        .map(|(index, server)| {
+            let shutdown = shutdown.clone();
+            thread::Builder::new()
+                .name(format!("gateway-front-{}", index + 1))
+                .spawn(move || {
+                    if let Err(error) = server.run() {
+                        warn!(front = index + 1, "UDP front stopped: {error:#}");
+                    }
+                    // One front stopping stops the gateway.
+                    shutdown.store(true, Ordering::SeqCst);
+                })
+                .expect("spawn gateway front")
+        })
+        .collect();
+    let result = first.run();
+    shutdown.store(true, Ordering::SeqCst);
+    for handle in others {
+        let _ = handle.join();
+    }
+    result?;
     Ok(())
 }
 
@@ -3091,15 +5870,13 @@ fn gateway_admin_binding(
 mod tests {
     use super::*;
 
-    fn test_rpc_frame(payload: &[u8], seq: u64, mac: [u8; 32]) -> Vec<u8> {
-        let mut header = [0u8; RPC_HEADER_LEN];
-        header[..4].copy_from_slice(&RPC_MAGIC);
-        header[4] = RPC_VERSION;
-        header[5..9].copy_from_slice(&(payload.len() as u32).to_be_bytes());
-        header[9..17].copy_from_slice(&seq.to_be_bytes());
-        header[17..49].copy_from_slice(&mac);
+    /// A frame as `write_message` puts it on the wire.
+    fn test_rpc_frame(cipher: &RpcCipher, payload: &[u8], seq: u64) -> Vec<u8> {
+        let header = RpcStream::header(payload.len(), seq);
         let mut frame = header.to_vec();
         frame.extend_from_slice(payload);
+        let tag = cipher.seal(seq, &header, &mut frame[RPC_HEADER_LEN..]).unwrap();
+        frame.extend_from_slice(&tag);
         frame
     }
 
@@ -3178,16 +5955,40 @@ mod tests {
         let poll = ZoneRequest::PollEvents;
         let admin_players = ZoneRequest::AdminPlayers;
         let admin_characters = ZoneRequest::AdminCharacters;
-        let admin_kick = ZoneRequest::AdminKick { player_id: 1 };
-        let admin_ban = ZoneRequest::AdminBan { player_id: 1 };
+        let admin_kick = ZoneRequest::Order {
+            order: ZoneOrder::Kick {
+                player_id: 1,
+                reason: "test".into(),
+            },
+        };
+        let admin_ban = ZoneRequest::Order {
+            order: ZoneOrder::Ban { player_id: 1 },
+        };
         let import = ZoneRequest::Import {
             transfer: ZoneTransfer {
                 players: Vec::new(),
                 vehicles: Vec::new(),
             },
         };
+        let import_batch = ZoneRequest::ImportBatch {
+            transfers: Vec::new(),
+        };
+        let set_map = ZoneRequest::SetMap {
+            epoch: 1,
+            map: parse_map(&["1=0,0,1,1".to_string()]).unwrap(),
+        };
+        let player_message = ZoneRequest::PlayerMessage {
+            player_id: 1,
+            data: Vec::new(),
+        };
+        let join_batch = ZoneRequest::JoinBatch { items: Vec::new() };
+        let leave_batch = ZoneRequest::LeaveBatch {
+            player_ids: vec![1],
+        };
         for request in [
             &join,
+            &join_batch,
+            &leave_batch,
             &message,
             &welcome,
             &raw,
@@ -3196,6 +5997,7 @@ mod tests {
             &admin_characters,
             &admin_kick,
             &admin_ban,
+            &set_map,
         ] {
             assert!(request.allowed_for(RpcRole::Gateway));
             assert!(!request.allowed_for(RpcRole::Peer));
@@ -3204,6 +6006,189 @@ mod tests {
         assert!(leave.allowed_for(RpcRole::Peer));
         assert!(import.allowed_for(RpcRole::Peer));
         assert!(!import.allowed_for(RpcRole::Gateway));
+        assert!(import_batch.allowed_for(RpcRole::Peer));
+        assert!(!import_batch.allowed_for(RpcRole::Gateway));
+        assert!(player_message.allowed_for(RpcRole::Peer));
+        assert!(!player_message.allowed_for(RpcRole::Gateway));
+    }
+
+    /// The tags `crossing` reads are bincode's variant numbers.
+    #[test]
+    fn messages_that_cross_borders_are_recognised() {
+        use crate::protocol::{Appearance, ClientEvent, DamageReport, Vec3 as V};
+        let of = |message: &ClientMessage| crossing(&bincode::serialize(message).unwrap());
+        let voice = ClientMessage::VoicePacket { sequence: 1, opus: vec![1, 2, 3] };
+        assert_eq!(of(&voice), Crossing::Voice);
+        assert_eq!(of(&ClientMessage::SetAppearance(Appearance::default())), Crossing::Look);
+        let hit = ClientMessage::Damage(DamageReport {
+            target: 0x1_0000_0007,
+            weapon: 1,
+            amount: 20.0,
+            bone: 0,
+            melee: false,
+            from: V::default(),
+            at: V::default(),
+        });
+        assert_eq!(of(&hit), Crossing::Hit(0x1_0000_0007));
+        let board = ClientMessage::Event(ClientEvent::EnterVehicle { vehicle_id: 0x2_0000_0003, seat: 1 });
+        assert_eq!(of(&board), Crossing::Board(0x2_0000_0003));
+        for other in [
+            ClientMessage::Event(ClientEvent::ExitVehicle),
+            ClientMessage::NpcGone { ids: vec![1] },
+        ] {
+            assert_eq!(of(&other), Crossing::No, "{other:?}");
+        }
+        for text in [
+            ClientMessage::Event(ClientEvent::Chat { text: "hi".into() }),
+            ClientMessage::ScriptEvent { name: "x".into(), payload: "[]".into() },
+        ] {
+            assert_eq!(of(&text), Crossing::Words, "{text:?}");
+        }
+        assert_eq!(crossing(&[]), Crossing::No);
+        assert_eq!(crossing(&TAG_DAMAGE.to_le_bytes()), Crossing::No);
+    }
+
+    #[test]
+    fn a_flooding_player_is_held_to_his_share() {
+        let flood = Flood::new();
+        let passed = (0..5_000).filter(|_| flood.allow(7)).count();
+        assert!((600..=700).contains(&passed), "{passed}");
+        assert!(flood.allow(8), "others are not affected");
+        flood.forget(7);
+        assert!(flood.allow(7));
+    }
+
+    #[test]
+    fn the_beat_slows_down_for_a_large_world() {
+        let beat = Beat::new(20);
+        assert_eq!(beat.every_us.load(Ordering::Relaxed), 25_000);
+        for _ in 0..20 {
+            beat.cost(Duration::from_millis(60));
+        }
+        assert_eq!(beat.every_us.load(Ordering::Relaxed) / 1_000, 49);
+        for _ in 0..400 {
+            beat.cost(Duration::from_millis(2));
+        }
+        assert!(beat.every_us.load(Ordering::Relaxed) < 26_000);
+        let next = beat.next();
+        assert!(next + Duration::from_millis(1) > beat.start.elapsed());
+        assert!(next < beat.start.elapsed() + Duration::from_millis(30));
+    }
+
+    /// cargo test --release -- --ignored merge_cost --nocapture
+    #[test]
+    #[ignore]
+    fn merge_cost_at_30k_players() {
+        let zones = 4u16;
+        let per_zone = 7_500u64;
+        let mut states = Vec::new();
+        let mut routes = HashMap::new();
+        for zone in 1..=zones {
+            let players: Vec<WirePlayerState> = (0..per_zone)
+                .map(|i| {
+                    let id = ((zone as u64) << 32) | (i + 1);
+                    routes.insert(id, ZoneId(zone));
+                    let x = (i % 100) as f32 * 40.0 - 2000.0 + zone as f32 * 3000.0;
+                    let y = (i / 100) as f32 * 40.0 - 1500.0;
+                    WirePlayerState {
+                        id,
+                        name: format!("bot-{id}"),
+                        position: Vec3::new(x, y, 3.4),
+                        velocity: Vec3::default(),
+                        yaw: 0.0,
+                        pitch: 0.0,
+                        health: 100.0,
+                        armor: 0.0,
+                        weapon: 0,
+                        flags: 1,
+                        vehicle_id: 0,
+                        seat: 0,
+                        seq: 1,
+                        age_ms: 0,
+                        character_hash: 0,
+                        model: 1,
+                        level: 1,
+                        xp: 0,
+                    }
+                })
+                .collect();
+            let state = WireRawState {
+                tick: 1,
+                server_time_ms: 1,
+                world: WorldSnapshot::default(),
+                players,
+                vehicles: Vec::new(),
+                npcs: Vec::new(),
+                names: Vec::new(),
+            };
+            let started = Instant::now();
+            let bytes = bincode::serialize(&ZoneReply::RawState { state: state.clone() }).unwrap();
+            let encode = started.elapsed();
+            let started = Instant::now();
+            let _: ZoneReply = bincode::deserialize(&bytes).unwrap();
+            let decode = started.elapsed();
+            if zone == 1 {
+                println!(
+                    "one zone of {per_zone}: {} KB, encode {:?}, decode {:?}",
+                    bytes.len() / 1024,
+                    encode,
+                    decode
+                );
+            }
+            states.push((ZoneId(zone), Arc::new(state)));
+        }
+        let mut names = HashMap::new();
+        for round in 0..3 {
+            let started = Instant::now();
+            let raw = merge_raw_states(&states, &routes, &mut names);
+            let merge = started.elapsed();
+            let started = Instant::now();
+            let view = MergedView::new(round, raw);
+            let grid = started.elapsed();
+            let started = Instant::now();
+            let frame = view.frame();
+            let build = started.elapsed();
+            println!(
+                "round {round}: {} players: merge {:?}, view {:?}, frame {:?}",
+                frame.players.len(),
+                merge,
+                grid,
+                build
+            );
+        }
+    }
+
+    #[test]
+    fn frame_kinds_and_zone_population_events_are_recognised() {
+        use crate::protocol::WorldEvent;
+        let population = bincode::serialize(&ServerMessage::ScriptEvent {
+            name: "leonida:population".into(),
+            payload: "{\"players\":3}".into(),
+        })
+        .unwrap();
+        assert!(is_population_frame(&population));
+        assert_eq!(frame_kind(&population), "script_event");
+        let other_script = bincode::serialize(&ServerMessage::ScriptEvent {
+            name: "leonida:populationx".into(),
+            payload: String::new(),
+        })
+        .unwrap();
+        assert!(!is_population_frame(&other_script));
+        let chat = bincode::serialize(&ServerMessage::Event(WorldEvent::Chat {
+            from: 1,
+            name: "a".into(),
+            text: "hi".into(),
+        }))
+        .unwrap();
+        assert!(!is_population_frame(&chat));
+        assert_eq!(frame_kind(&chat), "chat");
+        let pong = bincode::serialize(&ServerMessage::Pong {
+            client_time_ms: 1,
+            server_time_ms: 2,
+        })
+        .unwrap();
+        assert_eq!(frame_kind(&pong), "pong");
+        assert_eq!(frame_kind(&[]), "empty");
     }
 
     #[test]
@@ -3331,9 +6316,12 @@ mod tests {
             .expect("tampered write timeout");
         let mut client = RpcStream::connect(stream, &gateway_key, RpcRole::Gateway)
             .expect("tampered client auth");
-        let mut mac = rpc_frame_mac(&client.send_key, client.send_seq, &payload);
-        mac[0] ^= 0x80;
-        let frame = test_rpc_frame(&payload, client.send_seq, mac);
+        let mut frame = test_rpc_frame(&client.send_key, &payload, client.send_seq);
+        assert!(
+            frame[RPC_HEADER_LEN..RPC_HEADER_LEN + payload.len()] != payload[..],
+            "the payload must not be readable on the wire"
+        );
+        frame[RPC_HEADER_LEN] ^= 0x80;
         client.stream.write_all(&frame).expect("write tampered frame");
         client.stream.flush().expect("flush tampered frame");
         drop(client);
@@ -3347,8 +6335,7 @@ mod tests {
             .expect("replay write timeout");
         let mut client = RpcStream::connect(stream, &gateway_key, RpcRole::Gateway)
             .expect("replay client auth");
-        let mac = rpc_frame_mac(&client.send_key, client.send_seq, &payload);
-        let frame = test_rpc_frame(&payload, client.send_seq, mac);
+        let frame = test_rpc_frame(&client.send_key, &payload, client.send_seq);
         client.stream.write_all(&frame).expect("write first frame");
         client.stream.write_all(&frame).expect("write replayed frame");
         client.stream.flush().expect("flush replayed frames");
@@ -3450,8 +6437,9 @@ mod tests {
             ZoneRequest::PollEvents,
             ZoneRequest::AdminPlayers,
             ZoneRequest::AdminCharacters,
-            ZoneRequest::AdminKick { player_id: 1 },
-            ZoneRequest::AdminBan { player_id: 1 },
+            ZoneRequest::Order {
+                order: ZoneOrder::Ban { player_id: 1 },
+            },
         ] {
             peer.write_request(&request).expect("write peer forbidden request");
             match peer.read_reply().expect("read peer forbidden reply") {
@@ -3517,10 +6505,14 @@ mod tests {
             other => panic!("unexpected gateway admin characters reply: {other:?}"),
         }
         gateway
-            .write_request(&ZoneRequest::AdminKick { player_id: 42 })
+            .write_request(&ZoneRequest::Order {
+                order: ZoneOrder::Ban { player_id: 42 },
+            })
             .expect("write gateway admin kick");
         match gateway.read_reply().expect("read gateway admin kick reply") {
-            ZoneReply::AdminResult { ok } => assert!(!ok),
+            ZoneReply::Order {
+                reply: OrderReply::Done(ok),
+            } => assert!(!ok),
             other => panic!("unexpected gateway admin kick reply: {other:?}"),
         }
         drop(gateway);
@@ -3565,6 +6557,83 @@ mod tests {
         server.join().expect("zone handler server");
     }
 
+    /// A whole-state poll sends a name once per connection; the gateway keeps
+    /// the shared string, a returning or renamed player sends it again.
+    #[test]
+    fn raw_state_names_go_once_per_connection() {
+        let player = |id: u64, name: &Arc<str>| PlayerState {
+            id,
+            name: name.clone(),
+            position: Vec3::default(),
+            velocity: Vec3::default(),
+            yaw: 0.0,
+            pitch: 0.0,
+            health: 100.0,
+            armor: 0.0,
+            weapon: 0,
+            flags: 0,
+            vehicle_id: 0,
+            seat: 0,
+            seq: 0,
+            age_ms: 0,
+            character_hash: 0,
+            model: 0,
+            level: 1,
+            xp: 0,
+        };
+        let raw = |players: Vec<PlayerState>| RawState {
+            tick: 1,
+            server_time_ms: 1,
+            world: WorldSnapshot::default(),
+            players,
+            vehicles: Vec::new(),
+            npcs: Vec::new(),
+        };
+        let (alice, bob, bobby): (Arc<str>, Arc<str>, Arc<str>) = ("alice".into(), "bob".into(), "bobby".into());
+        let mut zone = RawStateNames::default();
+        let mut gateway = PolledNames::default();
+        let mut poll = |zone: &mut RawStateNames, players: Vec<PlayerState>| {
+            let wire = zone.wire(raw(players));
+            // Through bincode, like the RPC.
+            let bytes = bincode::serialize(&ZoneReply::RawState { state: wire }).unwrap();
+            let ZoneReply::RawState { mut state } = bincode::deserialize(&bytes).unwrap() else {
+                panic!("not a raw state");
+            };
+            let sent: Vec<String> = state.players.iter().map(|p| p.name.clone()).collect();
+            gateway.fill(&mut state);
+            let shown: Vec<String> = state.names.iter().map(|n| n.to_string()).collect();
+            (sent, shown, state)
+        };
+        let (sent, shown, _) = poll(&mut zone, vec![player(1, &alice), player(2, &bob)]);
+        assert_eq!(sent, ["alice", "bob"]);
+        assert_eq!(shown, ["alice", "bob"]);
+        let (sent, shown, first) = poll(&mut zone, vec![player(1, &alice), player(2, &bob)]);
+        assert_eq!(sent, ["", ""]);
+        assert_eq!(shown, ["alice", "bob"]);
+        let (_, _, second) = poll(&mut zone, vec![player(1, &alice), player(2, &bob)]);
+        assert!(Arc::ptr_eq(&first.names[0], &second.names[0]), "one string per player");
+        // Bob leaves this zone and comes back: his name goes again.
+        let (sent, shown, _) = poll(&mut zone, vec![player(1, &alice)]);
+        assert_eq!((sent.as_slice(), shown.as_slice()), (&[String::new()][..], &["alice".to_string()][..]));
+        let (sent, shown, _) = poll(&mut zone, vec![player(1, &alice), player(2, &bob)]);
+        assert_eq!(sent, ["", "bob"]);
+        assert_eq!(shown, ["alice", "bob"]);
+        // A rename goes out.
+        let (sent, shown, _) = poll(&mut zone, vec![player(1, &alice), player(2, &bobby)]);
+        assert_eq!(sent, ["", "bobby"]);
+        assert_eq!(shown, ["alice", "bobby"]);
+        // A new connection starts over: every name again.
+        let mut again = RawStateNames::default();
+        let (sent, shown, state) = poll(&mut again, vec![player(1, &alice), player(2, &bobby)]);
+        assert_eq!(sent, ["alice", "bobby"]);
+        assert_eq!(shown, ["alice", "bobby"]);
+        // The merge takes the poller's strings.
+        let routes = HashMap::from([(1u64, ZoneId(1)), (2u64, ZoneId(1))]);
+        let (merged, _) = merge_raw_states(&[(ZoneId(1), Arc::new(state))], &routes, &mut HashMap::new());
+        let names: Vec<&str> = merged.players.iter().map(|p| &*p.name).collect();
+        assert_eq!(names, ["alice", "bobby"]);
+    }
+
     #[test]
     fn merge_prefers_live_route_and_sorts_ids() {
         let player = |id: u64, x: f32| WirePlayerState {
@@ -3594,16 +6663,26 @@ mod tests {
             players: vec![player(10, x)],
             vehicles: Vec::new(),
             npcs: Vec::new(),
+            names: Vec::new(),
         };
         let routes = HashMap::from([(10u64, ZoneId(2))]);
-        let raw = merge_raw_states(
-            vec![(ZoneId(1), state(1, 1.0)), (ZoneId(2), state(2, 2.0))],
-            &routes,
-        );
+        let mut names = HashMap::new();
+        let states = vec![
+            (ZoneId(1), Arc::new(state(1, 1.0))),
+            (ZoneId(2), Arc::new(state(2, 2.0))),
+        ];
+        let (raw, _) = merge_raw_states(&states, &routes, &mut names);
         assert_eq!(raw.tick, 2);
         assert_eq!(raw.players.len(), 1);
         assert_eq!(raw.players[0].position.x, 2.0);
         assert_eq!(*raw.players[0].name, *"p10");
+        // The next merge shares the same name string.
+        let (again, _) = merge_raw_states(&states, &routes, &mut names);
+        assert!(Arc::ptr_eq(&raw.players[0].name, &again.players[0].name));
+        // The other route wins when it changes.
+        let routes = HashMap::from([(10u64, ZoneId(1))]);
+        let (moved, _) = merge_raw_states(&states, &routes, &mut names);
+        assert_eq!(moved.players[0].position.x, 1.0);
     }
 
     /// The grid of the merged view finds exactly the players and vehicles a scan of all of them finds: across cell
@@ -3676,7 +6755,7 @@ mod tests {
             vehicles,
             npcs: Vec::new(),
         };
-        let view = MergedView::new(1, raw.clone());
+        let view = MergedView::new(1, (raw.clone(), Vec::new()));
         let ids = |bytes: Vec<u8>| match bincode::deserialize::<ServerMessage>(&bytes).expect("decode") {
             ServerMessage::Snapshot(snapshot) => (
                 snapshot.players.iter().map(|p| p.id).collect::<Vec<_>>(),

@@ -1,6 +1,6 @@
 # Release status — PRAETOR NET/1
 
-This page records what is built in version 0.1.0, how it is tested, and what is
+This page records what is built in version 0.2.0, how it is tested, and what is
 still open. Every code item below is in this build. Two gates are external: an
 independent audit and human soak runs.
 

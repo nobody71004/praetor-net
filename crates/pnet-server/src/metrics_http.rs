@@ -14,7 +14,22 @@ use anyhow::{bail, Context, Result};
 use pnet_core::metrics::Metrics;
 use tiny_http::{Header, Response, Server};
 
+/// Extra gauges appended to the scrape (a cluster gateway's own counters).
+pub type ExtraMetrics = Arc<dyn Fn() -> String + Send + Sync>;
+
 pub fn start(bind: &str, port: u16, token: String, metrics: Arc<Metrics>) -> Result<()> {
+    start_many(bind, port, token, vec![metrics], None)
+}
+
+/// Serve several packet loops' metrics as one shard (the UDP fronts of a
+/// cluster gateway), plus optional extra gauges.
+pub fn start_many(
+    bind: &str,
+    port: u16,
+    token: String,
+    all: Vec<Arc<Metrics>>,
+    extra: Option<ExtraMetrics>,
+) -> Result<()> {
     let address: IpAddr = bind.parse().context("--metrics-bind must be an IP")?;
     if !address.is_loopback() {
         bail!("the metrics endpoint must bind to a loopback address");
@@ -48,7 +63,15 @@ pub fn start(bind: &str, port: u16, token: String, metrics: Arc<Metrics>) -> Res
                         .with_status_code(404)
                         .with_header(header("Content-Type", "application/json"))
                 } else {
-                    Response::from_string(metrics.render())
+                    let mut text = if all.len() == 1 {
+                        all[0].render()
+                    } else {
+                        Metrics::combine(&all).render()
+                    };
+                    if let Some(extra) = &extra {
+                        text.push_str(&extra());
+                    }
+                    Response::from_string(text)
                         .with_status_code(200)
                         .with_header(header(
                             "Content-Type",

@@ -25,6 +25,19 @@ pub struct AppFrame {
     pub reliable: bool,
     /// Send the frame, then stop snapshots for that session. Used for a Kick.
     pub close: bool,
+    /// Zone servers only: this frame is for the players around a place, in
+    /// every zone. The gateway knows who that is and sends it to them; a
+    /// server that emits frames itself never sees one.
+    pub near: Option<Near>,
+}
+
+/// The players within `radius` metres of (`x`, `y`), and `also` (0: nobody).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Near {
+    pub x: f32,
+    pub y: f32,
+    pub radius: f32,
+    pub also: u64,
 }
 
 impl AppFrame {
@@ -34,6 +47,7 @@ impl AppFrame {
             data,
             reliable,
             close: false,
+            near: None,
         }
     }
 
@@ -43,6 +57,7 @@ impl AppFrame {
             data,
             reliable,
             close: false,
+            near: None,
         }
     }
 
@@ -52,7 +67,24 @@ impl AppFrame {
             data,
             reliable: true,
             close: true,
+            near: None,
         }
+    }
+
+    pub fn near(near: Near, data: Vec<u8>) -> Self {
+        Self {
+            target: None,
+            data,
+            reliable: true,
+            close: false,
+            near: Some(near),
+        }
+    }
+
+    /// Ends the session without a Kick, so the game's bridge joins again by
+    /// itself (0.10.9 bridges at once, older ones after 12 s of silence).
+    pub fn rejoin(target: u64) -> Self {
+        Self::kick(target, Vec::new())
     }
 }
 
@@ -67,6 +99,12 @@ pub struct JoinTicket {
     pub welcome: Vec<u8>,
     pub frames: Vec<AppFrame>,
 }
+
+/// The reason a backend gives when a join was accepted but is still being
+/// worked on elsewhere (a cluster gateway asks its zone off the packet loop).
+/// The server keeps the Hello and asks again every few milliseconds, for as
+/// long as `join_retry_ms` allows, without logging each wait.
+pub const JOIN_PENDING: &str = "join pending";
 
 /// The game rules behind the transport. Every method is `&self` so snapshot
 /// threads can call it; an implementation uses its own lock.
@@ -108,6 +146,13 @@ pub trait GameBackend: Send + Sync {
     fn periodic_for(&self, players: &HashSet<u64>) -> Vec<AppFrame> {
         let _ = players;
         self.periodic()
+    }
+
+    /// Players online and the player capacity for the registry heartbeat,
+    /// when this server is one of several UDP fronts of one process (a cluster
+    /// gateway). `None` publishes this server's own session count.
+    fn population(&self) -> Option<(u32, u32)> {
+        None
     }
 
     /// A short label for status output.

@@ -179,6 +179,11 @@ impl NpcRegistry {
         self.npcs.values().filter(|n| n.owner == player).count()
     }
 
+    /// See `Core::start_ids_at`.
+    pub fn start_ids_at(&mut self, local: u32) {
+        self.next_id = local.max(1);
+    }
+
     fn alloc_id(&mut self) -> u32 {
         loop {
             let local = self.next_id;

@@ -1,0 +1,1371 @@
+{
+ "stress_runs": {
+  "cluster": "run 5, a793a0a+1b158f3, Load test 50679296630",
+  "baseline": "run 6, fd96971, Load test 50683994798"
+ },
+ "still_run": "run 4, 9c3baac, Load test 50671177684",
+ "rows_stress": [
+  {
+   "system": "cluster",
+   "clients": 30000,
+   "connected": 30000,
+   "welcomed": 30000,
+   "synced": 30000,
+   "hz_avg": 6.7115426553706685,
+   "hz_p05": 6.1327772767298745,
+   "hz_p50": 6.648332790164544,
+   "below_15hz": 30000,
+   "gap_p50_ms": 1262,
+   "gap_max_ms": 6546,
+   "rtt_p50_ms": 175,
+   "rtt_p95_ms": 312,
+   "down_kbps": 36.90396660983482,
+   "server_cores": 25.0,
+   "bots_cores": 20.57,
+   "ramp_ms": 9691,
+   "machine_busy_cores": 53.5,
+   "gateway_kernel_pct": 24.0,
+   "gateway_threads": {
+    "pnet-snapshot": {
+     "threads": 40,
+     "cores": 11.52,
+     "kernel_pct": 24.1
+    },
+    "gateway-front": {
+     "threads": 7,
+     "cores": 4.36,
+     "kernel_pct": 24.6
+    },
+    "zone-poll": {
+     "threads": 4,
+     "cores": 1.49,
+     "kernel_pct": 2.4
+    },
+    "pnet-receive": {
+     "threads": 8,
+     "cores": 1.42,
+     "kernel_pct": 67.4
+    },
+    "zone-forward": {
+     "threads": 4,
+     "cores": 1.02,
+     "kernel_pct": 8.2
+    },
+    "cluster-merger": {
+     "threads": 1,
+     "cores": 0.78,
+     "kernel_pct": 1.3
+    },
+    "pnet-server": {
+     "threads": 13,
+     "cores": 0.64,
+     "kernel_pct": 25.6
+    }
+   },
+   "roam": true,
+   "drivers": 4406,
+   "driving": 4406,
+   "claims_refused": 0,
+   "travelled_km": 275060.78647368244,
+   "handoffs_per_s": 25.3,
+   "targeted_frames_per_s": 987.5,
+   "broadcast_frames_per_s": 0.1,
+   "vehicles": 4406
+  },
+  {
+   "system": "cluster",
+   "clients": 24000,
+   "connected": 24000,
+   "welcomed": 24000,
+   "synced": 24000,
+   "hz_avg": 9.338546056526607,
+   "hz_p05": 8.344432647178284,
+   "hz_p50": 8.811098654077735,
+   "below_15hz": 24000,
+   "gap_p50_ms": 437,
+   "gap_max_ms": 1382,
+   "rtt_p50_ms": 118,
+   "rtt_p95_ms": 163,
+   "down_kbps": 50.485369009531425,
+   "server_cores": 25.84,
+   "bots_cores": 19.44,
+   "ramp_ms": 8478,
+   "machine_busy_cores": 52.7,
+   "gateway_kernel_pct": 25.2,
+   "gateway_threads": {
+    "pnet-snapshot": {
+     "threads": 40,
+     "cores": 12.79,
+     "kernel_pct": 25.3
+    },
+    "gateway-front": {
+     "threads": 7,
+     "cores": 4.42,
+     "kernel_pct": 26.0
+    },
+    "zone-poll": {
+     "threads": 4,
+     "cores": 1.39,
+     "kernel_pct": 2.8
+    },
+    "pnet-receive": {
+     "threads": 8,
+     "cores": 1.37,
+     "kernel_pct": 67.4
+    },
+    "zone-forward": {
+     "threads": 4,
+     "cores": 0.89,
+     "kernel_pct": 10.8
+    },
+    "cluster-merger": {
+     "threads": 1,
+     "cores": 0.82,
+     "kernel_pct": 1.0
+    },
+    "pnet-server": {
+     "threads": 13,
+     "cores": 0.63,
+     "kernel_pct": 27.5
+    }
+   },
+   "roam": true,
+   "drivers": 3533,
+   "driving": 3533,
+   "claims_refused": 0,
+   "travelled_km": 14883.238372183143,
+   "handoffs_per_s": 27.0,
+   "targeted_frames_per_s": 11763.2,
+   "broadcast_frames_per_s": 0.1,
+   "vehicles": 7939
+  },
+  {
+   "system": "cluster",
+   "clients": 16000,
+   "connected": 16000,
+   "welcomed": 16000,
+   "synced": 16000,
+   "hz_avg": 19.677952471390203,
+   "hz_p05": 19.33319657674515,
+   "hz_p50": 19.722082714783124,
+   "below_15hz": 0,
+   "gap_p50_ms": 170,
+   "gap_max_ms": 495,
+   "rtt_p50_ms": 52,
+   "rtt_p95_ms": 115,
+   "down_kbps": 68.78184321016842,
+   "server_cores": 26.01,
+   "bots_cores": 17.92,
+   "ramp_ms": 4662,
+   "machine_busy_cores": 51.1,
+   "gateway_kernel_pct": 29.9,
+   "gateway_threads": {
+    "pnet-snapshot": {
+     "threads": 40,
+     "cores": 14.09,
+     "kernel_pct": 32.2
+    },
+    "gateway-front": {
+     "threads": 7,
+     "cores": 4.17,
+     "kernel_pct": 28.5
+    },
+    "zone-poll": {
+     "threads": 4,
+     "cores": 1.39,
+     "kernel_pct": 3.2
+    },
+    "pnet-receive": {
+     "threads": 8,
+     "cores": 1.28,
+     "kernel_pct": 64.1
+    },
+    "cluster-merger": {
+     "threads": 1,
+     "cores": 0.87,
+     "kernel_pct": 0.7
+    },
+    "zone-forward": {
+     "threads": 4,
+     "cores": 0.62,
+     "kernel_pct": 17.0
+    },
+    "pnet-server": {
+     "threads": 13,
+     "cores": 0.61,
+     "kernel_pct": 28.4
+    }
+   },
+   "roam": true,
+   "drivers": 2340,
+   "driving": 2340,
+   "claims_refused": 0,
+   "travelled_km": 9681.388991945634,
+   "handoffs_per_s": 22.1,
+   "targeted_frames_per_s": 6571.9,
+   "broadcast_frames_per_s": 0.0,
+   "vehicles": 10279
+  },
+  {
+   "system": "cluster",
+   "clients": 8000,
+   "connected": 8000,
+   "welcomed": 8000,
+   "synced": 8000,
+   "hz_avg": 19.998223937771296,
+   "hz_p05": 19.988861450622974,
+   "hz_p50": 19.99997254648213,
+   "below_15hz": 0,
+   "gap_p50_ms": 77,
+   "gap_max_ms": 225,
+   "rtt_p50_ms": 27,
+   "rtt_p95_ms": 34,
+   "down_kbps": 42.83671694343502,
+   "server_cores": 11.05,
+   "bots_cores": 7.09,
+   "ramp_ms": 2353,
+   "machine_busy_cores": 23.5,
+   "gateway_kernel_pct": 31.0,
+   "gateway_threads": {
+    "pnet-snapshot": {
+     "threads": 40,
+     "cores": 4.39,
+     "kernel_pct": 36.7
+    },
+    "gateway-front": {
+     "threads": 7,
+     "cores": 1.75,
+     "kernel_pct": 30.2
+    },
+    "pnet-receive": {
+     "threads": 8,
+     "cores": 1.02,
+     "kernel_pct": 55.9
+    },
+    "zone-poll": {
+     "threads": 4,
+     "cores": 0.97,
+     "kernel_pct": 4.4
+    },
+    "cluster-merger": {
+     "threads": 1,
+     "cores": 0.67,
+     "kernel_pct": 0.2
+    },
+    "zone-forward": {
+     "threads": 4,
+     "cores": 0.31,
+     "kernel_pct": 24.7
+    },
+    "pnet-server": {
+     "threads": 13,
+     "cores": 0.3,
+     "kernel_pct": 31.5
+    }
+   },
+   "roam": true,
+   "drivers": 1156,
+   "driving": 1156,
+   "claims_refused": 0,
+   "travelled_km": 4690.025871989764,
+   "handoffs_per_s": 19.0,
+   "targeted_frames_per_s": 1857.4,
+   "broadcast_frames_per_s": 0.0,
+   "vehicles": 11435
+  },
+  {
+   "system": "cluster",
+   "clients": 4000,
+   "connected": 4000,
+   "welcomed": 4000,
+   "synced": 4000,
+   "hz_avg": 19.999770064248363,
+   "hz_p05": 19.988867298247026,
+   "hz_p50": 19.999978397356667,
+   "below_15hz": 0,
+   "gap_p50_ms": 72,
+   "gap_max_ms": 209,
+   "rtt_p50_ms": 25,
+   "rtt_p95_ms": 26,
+   "down_kbps": 32.97131385325153,
+   "server_cores": 6.61,
+   "bots_cores": 3.22,
+   "ramp_ms": 1352,
+   "machine_busy_cores": 14.3,
+   "gateway_kernel_pct": 29.5,
+   "gateway_threads": {
+    "pnet-snapshot": {
+     "threads": 40,
+     "cores": 2.01,
+     "kernel_pct": 37.2
+    },
+    "gateway-front": {
+     "threads": 7,
+     "cores": 1.03,
+     "kernel_pct": 32.4
+    },
+    "zone-poll": {
+     "threads": 4,
+     "cores": 0.81,
+     "kernel_pct": 4.9
+    },
+    "pnet-receive": {
+     "threads": 8,
+     "cores": 0.67,
+     "kernel_pct": 52.2
+    },
+    "cluster-merger": {
+     "threads": 1,
+     "cores": 0.51,
+     "kernel_pct": 0.1
+    },
+    "zone-forward": {
+     "threads": 4,
+     "cores": 0.19,
+     "kernel_pct": 34.2
+    },
+    "pnet-server": {
+     "threads": 13,
+     "cores": 0.14,
+     "kernel_pct": 33.0
+    }
+   },
+   "roam": true,
+   "drivers": 559,
+   "driving": 559,
+   "claims_refused": 0,
+   "travelled_km": 2264.3719153269158,
+   "handoffs_per_s": 14.3,
+   "targeted_frames_per_s": 542.8,
+   "broadcast_frames_per_s": 0.0,
+   "vehicles": 11994
+  },
+  {
+   "system": "cluster",
+   "clients": 2000,
+   "connected": 2000,
+   "welcomed": 2000,
+   "synced": 2000,
+   "hz_avg": 19.998998009601422,
+   "hz_p05": 19.98887024127184,
+   "hz_p50": 19.999981342017406,
+   "below_15hz": 0,
+   "gap_p50_ms": 66,
+   "gap_max_ms": 197,
+   "rtt_p50_ms": 22,
+   "rtt_p95_ms": 25,
+   "down_kbps": 35.22114349775079,
+   "server_cores": 4.69,
+   "bots_cores": 1.71,
+   "ramp_ms": 1351,
+   "machine_busy_cores": 10.8,
+   "gateway_kernel_pct": 27.1,
+   "gateway_threads": {
+    "pnet-snapshot": {
+     "threads": 40,
+     "cores": 0.9,
+     "kernel_pct": 34.7
+    },
+    "gateway-front": {
+     "threads": 7,
+     "cores": 0.8,
+     "kernel_pct": 32.3
+    },
+    "zone-poll": {
+     "threads": 4,
+     "cores": 0.72,
+     "kernel_pct": 5.4
+    },
+    "pnet-receive": {
+     "threads": 8,
+     "cores": 0.57,
+     "kernel_pct": 51.4
+    },
+    "cluster-merger": {
+     "threads": 1,
+     "cores": 0.45,
+     "kernel_pct": 0.1
+    },
+    "zone-forward": {
+     "threads": 4,
+     "cores": 0.13,
+     "kernel_pct": 41.8
+    },
+    "pnet-server": {
+     "threads": 13,
+     "cores": 0.11,
+     "kernel_pct": 34.2
+    }
+   },
+   "roam": true,
+   "drivers": 280,
+   "driving": 280,
+   "claims_refused": 0,
+   "travelled_km": 1085.6031568562016,
+   "handoffs_per_s": 13.3,
+   "targeted_frames_per_s": 250.1,
+   "broadcast_frames_per_s": 0.0,
+   "vehicles": 12274
+  },
+  {
+   "system": "cluster",
+   "clients": 1000,
+   "connected": 1000,
+   "welcomed": 1000,
+   "synced": 1000,
+   "hz_avg": 19.997974049740073,
+   "hz_p05": 19.98886295045193,
+   "hz_p50": 19.99997404714479,
+   "below_15hz": 0,
+   "gap_p50_ms": 66,
+   "gap_max_ms": 109,
+   "rtt_p50_ms": 21,
+   "rtt_p95_ms": 23,
+   "down_kbps": 51.62244581241998,
+   "server_cores": 3.75,
+   "bots_cores": 1.13,
+   "ramp_ms": 1351,
+   "machine_busy_cores": 15.1,
+   "gateway_kernel_pct": 27.3,
+   "gateway_threads": {
+    "gateway-front": {
+     "threads": 7,
+     "cores": 0.82,
+     "kernel_pct": 33.4
+    },
+    "pnet-receive": {
+     "threads": 8,
+     "cores": 0.56,
+     "kernel_pct": 51.1
+    },
+    "zone-poll": {
+     "threads": 4,
+     "cores": 0.53,
+     "kernel_pct": 7.0
+    },
+    "pnet-snapshot": {
+     "threads": 40,
+     "cores": 0.44,
+     "kernel_pct": 27.7
+    },
+    "cluster-merger": {
+     "threads": 1,
+     "cores": 0.42,
+     "kernel_pct": 0.1
+    },
+    "zone-forward": {
+     "threads": 4,
+     "cores": 0.12,
+     "kernel_pct": 50.6
+    },
+    "pnet-server": {
+     "threads": 13,
+     "cores": 0.11,
+     "kernel_pct": 35.3
+    }
+   },
+   "roam": true,
+   "drivers": 129,
+   "driving": 129,
+   "claims_refused": 0,
+   "travelled_km": 481.72230922739203,
+   "handoffs_per_s": 12.6,
+   "targeted_frames_per_s": 569.8,
+   "broadcast_frames_per_s": 0.0,
+   "vehicles": 12403
+  },
+  {
+   "system": "stock_pnet",
+   "clients": 8000,
+   "connected": 8000,
+   "welcomed": 7968,
+   "synced": 7937,
+   "hz_avg": 1.868243532887228,
+   "hz_p05": 0.0,
+   "hz_p50": 0.0,
+   "below_15hz": 8000,
+   "gap_p50_ms": 119993,
+   "gap_max_ms": 120016,
+   "rtt_p50_ms": 159,
+   "rtt_p95_ms": 857,
+   "down_kbps": 2.5672281055317328,
+   "server_cores": 1.34,
+   "bots_cores": 2.73,
+   "ramp_ms": 360003,
+   "machine_busy_cores": 8.6,
+   "gateway_kernel_pct": 48.5,
+   "gateway_threads": {
+    "pnet-server": {
+     "threads": 1,
+     "cores": 0.47,
+     "kernel_pct": 47.7
+    },
+    "pnet-receive": {
+     "threads": 1,
+     "cores": 0.31,
+     "kernel_pct": 50.6
+    }
+   },
+   "roam": true,
+   "drivers": 1156,
+   "driving": 1142,
+   "claims_refused": 0,
+   "travelled_km": 13435.310207887222
+  },
+  {
+   "system": "stock_pnet",
+   "clients": 4000,
+   "connected": 4000,
+   "welcomed": 4000,
+   "synced": 4000,
+   "hz_avg": 18.381521154444425,
+   "hz_p05": 18.31108791035236,
+   "hz_p50": 18.377754492550242,
+   "below_15hz": 0,
+   "gap_p50_ms": 1497,
+   "gap_max_ms": 2586,
+   "rtt_p50_ms": 22,
+   "rtt_p95_ms": 42,
+   "down_kbps": 30.43800416736745,
+   "server_cores": 4.65,
+   "bots_cores": 2.57,
+   "ramp_ms": 146458,
+   "machine_busy_cores": 11.7,
+   "gateway_kernel_pct": 31.7,
+   "gateway_threads": {
+    "pnet-server": {
+     "threads": 1,
+     "cores": 0.8,
+     "kernel_pct": 26.6
+    },
+    "pnet-receive": {
+     "threads": 1,
+     "cores": 0.21,
+     "kernel_pct": 51.2
+    }
+   },
+   "roam": true,
+   "drivers": 559,
+   "driving": 559,
+   "claims_refused": 0,
+   "travelled_km": 4006.824878702209
+  },
+  {
+   "system": "stock_pnet",
+   "clients": 2000,
+   "connected": 2000,
+   "welcomed": 2000,
+   "synced": 2000,
+   "hz_avg": 19.933680819629544,
+   "hz_p05": 19.922197500545987,
+   "hz_p50": 19.933308597869214,
+   "below_15hz": 0,
+   "gap_p50_ms": 178,
+   "gap_max_ms": 241,
+   "rtt_p50_ms": 21,
+   "rtt_p95_ms": 23,
+   "down_kbps": 39.243701079833066,
+   "server_cores": 1.72,
+   "bots_cores": 1.53,
+   "ramp_ms": 67346,
+   "machine_busy_cores": 7.7,
+   "gateway_kernel_pct": 33.0,
+   "gateway_threads": {
+    "pnet-server": {
+     "threads": 1,
+     "cores": 0.35,
+     "kernel_pct": 24.4
+    },
+    "pnet-receive": {
+     "threads": 1,
+     "cores": 0.16,
+     "kernel_pct": 52.0
+    }
+   },
+   "roam": true,
+   "drivers": 280,
+   "driving": 280,
+   "claims_refused": 0,
+   "travelled_km": 1435.730647441566
+  },
+  {
+   "system": "stock_pnet",
+   "clients": 1000,
+   "connected": 1000,
+   "welcomed": 1000,
+   "synced": 1000,
+   "hz_avg": 19.985543055746103,
+   "hz_p05": 19.977754176058994,
+   "hz_p50": 19.988865274043455,
+   "below_15hz": 0,
+   "gap_p50_ms": 102,
+   "gap_max_ms": 145,
+   "rtt_p50_ms": 21,
+   "rtt_p95_ms": 23,
+   "down_kbps": 60.78021468314327,
+   "server_cores": 0.99,
+   "bots_cores": 0.84,
+   "ramp_ms": 33255,
+   "machine_busy_cores": 6.4,
+   "gateway_kernel_pct": 35.6,
+   "gateway_threads": {
+    "pnet-server": {
+     "threads": 1,
+     "cores": 0.21,
+     "kernel_pct": 27.3
+    },
+    "pnet-receive": {
+     "threads": 1,
+     "cores": 0.1,
+     "kernel_pct": 54.5
+    }
+   },
+   "roam": true,
+   "drivers": 129,
+   "driving": 129,
+   "claims_refused": 0,
+   "travelled_km": 563.938440482609
+  },
+  {
+   "system": "gns",
+   "clients": 2000,
+   "connected": 1670,
+   "welcomed": 1670,
+   "synced": 1235,
+   "hz_avg": 0.17,
+   "hz_p05": 0.0,
+   "hz_p50": 0.03,
+   "below_15hz": 2000,
+   "gap_p50_ms": 47991,
+   "gap_max_ms": 90087,
+   "server_cores": 1.1,
+   "bots_cores": 24.56,
+   "machine_busy_cores": 27.5,
+   "roam": true,
+   "drivers": 288,
+   "driving": 80,
+   "claims_refused": 34,
+   "travelled_km": 725.8,
+   "disconnected": 765
+  },
+  {
+   "system": "gns",
+   "clients": 1000,
+   "connected": 991,
+   "welcomed": 991,
+   "synced": 967,
+   "hz_avg": 3.56,
+   "hz_p05": 0.0,
+   "hz_p50": 4.8,
+   "below_15hz": 1000,
+   "gap_p50_ms": 38298,
+   "gap_max_ms": 64804,
+   "server_cores": 1.48,
+   "bots_cores": 2.96,
+   "machine_busy_cores": 8.4,
+   "roam": true,
+   "drivers": 142,
+   "driving": 100,
+   "claims_refused": 79,
+   "travelled_km": 699.9,
+   "disconnected": 33
+  },
+  {
+   "system": "gns",
+   "clients": 500,
+   "connected": 500,
+   "welcomed": 500,
+   "synced": 500,
+   "hz_avg": 20.0,
+   "hz_p05": 20.0,
+   "hz_p50": 20.0,
+   "below_15hz": 0,
+   "gap_p50_ms": 80,
+   "gap_max_ms": 100,
+   "server_cores": 1.08,
+   "bots_cores": 1.55,
+   "machine_busy_cores": 6.9,
+   "roam": true,
+   "drivers": 72,
+   "driving": 67,
+   "claims_refused": 33,
+   "travelled_km": 454.3,
+   "disconnected": 0
+  },
+  {
+   "system": "gns",
+   "clients": 250,
+   "connected": 250,
+   "welcomed": 250,
+   "synced": 250,
+   "hz_avg": 20.0,
+   "hz_p05": 20.0,
+   "hz_p50": 20.0,
+   "below_15hz": 0,
+   "gap_p50_ms": 60,
+   "gap_max_ms": 80,
+   "server_cores": 0.36,
+   "bots_cores": 0.64,
+   "machine_busy_cores": 5.3,
+   "roam": true,
+   "drivers": 36,
+   "driving": 36,
+   "claims_refused": 0,
+   "travelled_km": 239.2,
+   "disconnected": 0
+  }
+ ],
+ "rows_still": [
+  {
+   "system": "cluster",
+   "clients": 30000,
+   "connected": 30000,
+   "welcomed": 30000,
+   "synced": 30000,
+   "hz_avg": 10.184221349959577,
+   "hz_p05": 9.113331293374879,
+   "hz_p50": 10.258886592505519,
+   "below_15hz": 30000,
+   "gap_p50_ms": 311,
+   "gap_max_ms": 455,
+   "rtt_p50_ms": 132,
+   "rtt_p95_ms": 178,
+   "down_kbps": 49.23242442972408,
+   "server_cores": 26.17,
+   "bots_cores": 20.14,
+   "ramp_ms": 10782,
+   "machine_busy_cores": 53.4,
+   "gateway_kernel_pct": 31.3,
+   "gateway_threads": {
+    "pnet-snapshot": {
+     "threads": 40,
+     "cores": 12.3,
+     "kernel_pct": 35.2
+    },
+    "gateway-front": {
+     "threads": 7,
+     "cores": 4.56,
+     "kernel_pct": 29.3
+    },
+    "zone-poll": {
+     "threads": 4,
+     "cores": 1.48,
+     "kernel_pct": 2.6
+    },
+    "pnet-receive": {
+     "threads": 8,
+     "cores": 1.41,
+     "kernel_pct": 67.1
+    },
+    "zone-forward": {
+     "threads": 4,
+     "cores": 1.02,
+     "kernel_pct": 9.1
+    },
+    "cluster-merger": {
+     "threads": 1,
+     "cores": 0.79,
+     "kernel_pct": 0.8
+    },
+    "pnet-server": {
+     "threads": 13,
+     "cores": 0.65,
+     "kernel_pct": 30.9
+    }
+   }
+  },
+  {
+   "system": "cluster",
+   "clients": 24000,
+   "connected": 24000,
+   "welcomed": 24000,
+   "synced": 24000,
+   "hz_avg": 16.05815277680726,
+   "hz_p05": 14.066437129607822,
+   "hz_p50": 16.288623090051395,
+   "below_15hz": 9000,
+   "gap_p50_ms": 207,
+   "gap_max_ms": 369,
+   "rtt_p50_ms": 69,
+   "rtt_p95_ms": 147,
+   "down_kbps": 67.0088442415087,
+   "server_cores": 26.56,
+   "bots_cores": 19.68,
+   "ramp_ms": 7472,
+   "machine_busy_cores": 53.5,
+   "gateway_kernel_pct": 34.2,
+   "gateway_threads": {
+    "pnet-snapshot": {
+     "threads": 40,
+     "cores": 13.59,
+     "kernel_pct": 38.6
+    },
+    "gateway-front": {
+     "threads": 7,
+     "cores": 4.41,
+     "kernel_pct": 31.1
+    },
+    "zone-poll": {
+     "threads": 4,
+     "cores": 1.41,
+     "kernel_pct": 3.0
+    },
+    "pnet-receive": {
+     "threads": 8,
+     "cores": 1.3,
+     "kernel_pct": 67.0
+    },
+    "zone-forward": {
+     "threads": 4,
+     "cores": 0.83,
+     "kernel_pct": 12.4
+    },
+    "cluster-merger": {
+     "threads": 1,
+     "cores": 0.76,
+     "kernel_pct": 1.1
+    },
+    "pnet-server": {
+     "threads": 13,
+     "cores": 0.64,
+     "kernel_pct": 32.0
+    }
+   }
+  },
+  {
+   "system": "cluster",
+   "clients": 16000,
+   "connected": 16000,
+   "welcomed": 16000,
+   "synced": 16000,
+   "hz_avg": 20.00115300760312,
+   "hz_p05": 19.988862745899503,
+   "hz_p50": 19.999973842478656,
+   "below_15hz": 0,
+   "gap_p50_ms": 95,
+   "gap_max_ms": 161,
+   "rtt_p50_ms": 32,
+   "rtt_p95_ms": 48,
+   "down_kbps": 56.57771832548171,
+   "server_cores": 17.91,
+   "bots_cores": 11.28,
+   "ramp_ms": 5108,
+   "machine_busy_cores": 34.9,
+   "gateway_kernel_pct": 40.6,
+   "gateway_threads": {
+    "pnet-snapshot": {
+     "threads": 40,
+     "cores": 8.61,
+     "kernel_pct": 48.1
+    },
+    "gateway-front": {
+     "threads": 7,
+     "cores": 3.06,
+     "kernel_pct": 36.5
+    },
+    "pnet-receive": {
+     "threads": 8,
+     "cores": 1.25,
+     "kernel_pct": 59.5
+    },
+    "zone-poll": {
+     "threads": 4,
+     "cores": 1.01,
+     "kernel_pct": 4.4
+    },
+    "cluster-merger": {
+     "threads": 1,
+     "cores": 0.63,
+     "kernel_pct": 0.3
+    },
+    "zone-forward": {
+     "threads": 4,
+     "cores": 0.5,
+     "kernel_pct": 19.5
+    },
+    "pnet-server": {
+     "threads": 13,
+     "cores": 0.44,
+     "kernel_pct": 35.6
+    }
+   }
+  },
+  {
+   "system": "cluster",
+   "clients": 8000,
+   "connected": 8000,
+   "welcomed": 8000,
+   "synced": 8000,
+   "hz_avg": 19.999875099967976,
+   "hz_p05": 19.98885845007734,
+   "hz_p50": 19.999969544268602,
+   "below_15hz": 0,
+   "gap_p50_ms": 75,
+   "gap_max_ms": 103,
+   "rtt_p50_ms": 24,
+   "rtt_p95_ms": 29,
+   "down_kbps": 35.42718337410102,
+   "server_cores": 7.77,
+   "bots_cores": 4.71,
+   "ramp_ms": 2153,
+   "machine_busy_cores": 17.2,
+   "gateway_kernel_pct": 44.0,
+   "gateway_threads": {
+    "pnet-snapshot": {
+     "threads": 40,
+     "cores": 2.99,
+     "kernel_pct": 54.5
+    },
+    "gateway-front": {
+     "threads": 7,
+     "cores": 1.46,
+     "kernel_pct": 38.6
+    },
+    "pnet-receive": {
+     "threads": 8,
+     "cores": 0.91,
+     "kernel_pct": 55.7
+    },
+    "zone-poll": {
+     "threads": 4,
+     "cores": 0.52,
+     "kernel_pct": 7.4
+    },
+    "zone-forward": {
+     "threads": 4,
+     "cores": 0.28,
+     "kernel_pct": 27.1
+    },
+    "cluster-merger": {
+     "threads": 1,
+     "cores": 0.21,
+     "kernel_pct": 0.3
+    },
+    "pnet-server": {
+     "threads": 13,
+     "cores": 0.18,
+     "kernel_pct": 39.5
+    }
+   }
+  },
+  {
+   "system": "cluster",
+   "clients": 4000,
+   "connected": 4000,
+   "welcomed": 4000,
+   "synced": 4000,
+   "hz_avg": 19.99994779565557,
+   "hz_p05": 19.988850594693115,
+   "hz_p50": 19.99996168451785,
+   "below_15hz": 0,
+   "gap_p50_ms": 70,
+   "gap_max_ms": 115,
+   "rtt_p50_ms": 22,
+   "rtt_p95_ms": 27,
+   "down_kbps": 28.0798662274385,
+   "server_cores": 4.42,
+   "bots_cores": 2.05,
+   "ramp_ms": 1354,
+   "machine_busy_cores": 11.0,
+   "gateway_kernel_pct": 43.4,
+   "gateway_threads": {
+    "pnet-snapshot": {
+     "threads": 40,
+     "cores": 1.48,
+     "kernel_pct": 55.1
+    },
+    "gateway-front": {
+     "threads": 7,
+     "cores": 0.88,
+     "kernel_pct": 37.4
+    },
+    "pnet-receive": {
+     "threads": 8,
+     "cores": 0.66,
+     "kernel_pct": 50.7
+    },
+    "zone-poll": {
+     "threads": 4,
+     "cores": 0.27,
+     "kernel_pct": 11.4
+    },
+    "zone-forward": {
+     "threads": 4,
+     "cores": 0.18,
+     "kernel_pct": 36.4
+    },
+    "cluster-merger": {
+     "threads": 1,
+     "cores": 0.14,
+     "kernel_pct": 0.3
+    },
+    "pnet-server": {
+     "threads": 13,
+     "cores": 0.12,
+     "kernel_pct": 37.7
+    }
+   }
+  },
+  {
+   "system": "cluster",
+   "clients": 2000,
+   "connected": 2000,
+   "welcomed": 2000,
+   "synced": 2000,
+   "hz_avg": 20.000273287114634,
+   "hz_p05": 19.99996773205206,
+   "hz_p50": 19.99996773205206,
+   "below_15hz": 0,
+   "gap_p50_ms": 65,
+   "gap_max_ms": 107,
+   "rtt_p50_ms": 22,
+   "rtt_p95_ms": 23,
+   "down_kbps": 30.681615564948114,
+   "server_cores": 2.72,
+   "bots_cores": 1.24,
+   "ramp_ms": 1352,
+   "machine_busy_cores": 8.0,
+   "gateway_kernel_pct": 43.2,
+   "gateway_threads": {
+    "gateway-front": {
+     "threads": 7,
+     "cores": 0.68,
+     "kernel_pct": 38.6
+    },
+    "pnet-snapshot": {
+     "threads": 40,
+     "cores": 0.64,
+     "kernel_pct": 52.6
+    },
+    "pnet-receive": {
+     "threads": 8,
+     "cores": 0.53,
+     "kernel_pct": 49.8
+    },
+    "zone-poll": {
+     "threads": 4,
+     "cores": 0.15,
+     "kernel_pct": 16.9
+    },
+    "zone-forward": {
+     "threads": 4,
+     "cores": 0.13,
+     "kernel_pct": 44.6
+    },
+    "pnet-server": {
+     "threads": 13,
+     "cores": 0.09,
+     "kernel_pct": 40.4
+    },
+    "cluster-merger": {
+     "threads": 1,
+     "cores": 0.06,
+     "kernel_pct": 0.2
+    }
+   }
+  },
+  {
+   "system": "cluster",
+   "clients": 1000,
+   "connected": 1000,
+   "welcomed": 1000,
+   "synced": 1000,
+   "hz_avg": 19.999901236992518,
+   "hz_p05": 19.98886791523608,
+   "hz_p50": 19.999979014688684,
+   "below_15hz": 0,
+   "gap_p50_ms": 63,
+   "gap_max_ms": 105,
+   "rtt_p50_ms": 21,
+   "rtt_p95_ms": 21,
+   "down_kbps": 44.09541346548583,
+   "server_cores": 1.93,
+   "bots_cores": 0.68,
+   "ramp_ms": 1351,
+   "machine_busy_cores": 6.6,
+   "gateway_kernel_pct": 43.8,
+   "gateway_threads": {
+    "gateway-front": {
+     "threads": 7,
+     "cores": 0.62,
+     "kernel_pct": 39.4
+    },
+    "pnet-receive": {
+     "threads": 8,
+     "cores": 0.49,
+     "kernel_pct": 49.7
+    },
+    "pnet-snapshot": {
+     "threads": 40,
+     "cores": 0.23,
+     "kernel_pct": 53.6
+    },
+    "zone-forward": {
+     "threads": 4,
+     "cores": 0.11,
+     "kernel_pct": 50.8
+    },
+    "zone-poll": {
+     "threads": 4,
+     "cores": 0.09,
+     "kernel_pct": 25.0
+    },
+    "pnet-server": {
+     "threads": 13,
+     "cores": 0.07,
+     "kernel_pct": 43.3
+    },
+    "cluster-merger": {
+     "threads": 1,
+     "cores": 0.03,
+     "kernel_pct": 0.7
+    }
+   }
+  },
+  {
+   "system": "stock_pnet",
+   "clients": 8000,
+   "connected": 8000,
+   "welcomed": 8000,
+   "synced": 8000,
+   "hz_avg": 15.927122429491305,
+   "hz_p05": 15.766651747998006,
+   "hz_p50": 15.924984931513842,
+   "below_15hz": 0,
+   "gap_p50_ms": 236,
+   "gap_max_ms": 261,
+   "rtt_p50_ms": 76,
+   "rtt_p95_ms": 100,
+   "down_kbps": 29.20167094389226,
+   "server_cores": 4.81,
+   "bots_cores": 4.62,
+   "ramp_ms": 254278,
+   "machine_busy_cores": 14.9,
+   "gateway_kernel_pct": 32.0,
+   "gateway_threads": {
+    "pnet-server": {
+     "threads": 1,
+     "cores": 0.93,
+     "kernel_pct": 23.5
+    },
+    "pnet-receive": {
+     "threads": 1,
+     "cores": 0.43,
+     "kernel_pct": 50.1
+    }
+   }
+  },
+  {
+   "system": "stock_pnet",
+   "clients": 4000,
+   "connected": 4000,
+   "welcomed": 4000,
+   "synced": 4000,
+   "hz_avg": 19.9886076249298,
+   "hz_p05": 19.988857624538777,
+   "hz_p50": 19.988857624538777,
+   "below_15hz": 0,
+   "gap_p50_ms": 128,
+   "gap_max_ms": 150,
+   "rtt_p50_ms": 22,
+   "rtt_p95_ms": 26,
+   "down_kbps": 27.25438063839274,
+   "server_cores": 3.82,
+   "bots_cores": 2.13,
+   "ramp_ms": 126956,
+   "machine_busy_cores": 10.4,
+   "gateway_kernel_pct": 32.5,
+   "gateway_threads": {
+    "pnet-server": {
+     "threads": 1,
+     "cores": 0.63,
+     "kernel_pct": 26.9
+    },
+    "pnet-receive": {
+     "threads": 1,
+     "cores": 0.2,
+     "kernel_pct": 50.7
+    }
+   }
+  },
+  {
+   "system": "stock_pnet",
+   "clients": 2000,
+   "connected": 2000,
+   "welcomed": 2000,
+   "synced": 2000,
+   "hz_avg": 19.99907715660965,
+   "hz_p05": 19.988866057161882,
+   "hz_p50": 19.99997715558165,
+   "below_15hz": 0,
+   "gap_p50_ms": 83,
+   "gap_max_ms": 87,
+   "rtt_p50_ms": 21,
+   "rtt_p95_ms": 23,
+   "down_kbps": 29.771645638609208,
+   "server_cores": 1.98,
+   "bots_cores": 1.08,
+   "ramp_ms": 64839,
+   "machine_busy_cores": 7.5,
+   "gateway_kernel_pct": 35.9,
+   "gateway_threads": {
+    "pnet-server": {
+     "threads": 1,
+     "cores": 0.37,
+     "kernel_pct": 30.8
+    },
+    "pnet-receive": {
+     "threads": 1,
+     "cores": 0.12,
+     "kernel_pct": 51.9
+    }
+   }
+  },
+  {
+   "system": "stock_pnet",
+   "clients": 1000,
+   "connected": 1000,
+   "welcomed": 1000,
+   "synced": 1000,
+   "hz_avg": 19.99849060843633,
+   "hz_p05": 19.98886839607891,
+   "hz_p50": 19.999979495798797,
+   "below_15hz": 0,
+   "gap_p50_ms": 63,
+   "gap_max_ms": 66,
+   "rtt_p50_ms": 21,
+   "rtt_p95_ms": 22,
+   "down_kbps": 42.84864060443089,
+   "server_cores": 1.17,
+   "bots_cores": 0.62,
+   "ramp_ms": 33004,
+   "machine_busy_cores": 6.1,
+   "gateway_kernel_pct": 38.4,
+   "gateway_threads": {
+    "pnet-server": {
+     "threads": 1,
+     "cores": 0.25,
+     "kernel_pct": 33.4
+    },
+    "pnet-receive": {
+     "threads": 1,
+     "cores": 0.08,
+     "kernel_pct": 53.5
+    }
+   }
+  },
+  {
+   "system": "gns",
+   "clients": 2000,
+   "connected": 1916,
+   "welcomed": 1916,
+   "synced": 1640,
+   "hz_avg": 0.55,
+   "hz_p05": 0.0,
+   "hz_p50": 0.21,
+   "below_15hz": 2000,
+   "gap_p50_ms": 46221,
+   "gap_max_ms": 90029,
+   "server_cores": 1.0,
+   "bots_cores": 9.9,
+   "machine_busy_cores": 13.7,
+   "disconnected": 360
+  },
+  {
+   "system": "gns",
+   "clients": 1000,
+   "connected": 999,
+   "welcomed": 999,
+   "synced": 997,
+   "hz_avg": 13.65,
+   "hz_p05": 0.0,
+   "hz_p50": 19.2,
+   "below_15hz": 308,
+   "gap_p50_ms": 3340,
+   "gap_max_ms": 90020,
+   "server_cores": 2.03,
+   "bots_cores": 2.83,
+   "machine_busy_cores": 8.8,
+   "disconnected": 3
+  },
+  {
+   "system": "gns",
+   "clients": 500,
+   "connected": 500,
+   "welcomed": 500,
+   "synced": 500,
+   "hz_avg": 20.0,
+   "hz_p05": 20.0,
+   "hz_p50": 20.0,
+   "below_15hz": 0,
+   "gap_p50_ms": 80,
+   "gap_max_ms": 200,
+   "server_cores": 1.05,
+   "bots_cores": 1.54,
+   "machine_busy_cores": 6.8,
+   "disconnected": 0
+  },
+  {
+   "system": "gns",
+   "clients": 250,
+   "connected": 250,
+   "welcomed": 250,
+   "synced": 250,
+   "hz_avg": 20.0,
+   "hz_p05": 20.0,
+   "hz_p50": 20.0,
+   "below_15hz": 0,
+   "gap_p50_ms": 80,
+   "gap_max_ms": 80,
+   "server_cores": 0.44,
+   "bots_cores": 0.67,
+   "machine_busy_cores": 5.5,
+   "disconnected": 0
+  }
+ ],
+ "ingame": [
+  {
+   "round": 1,
+   "adapter": "0.10.5",
+   "result": "FAIL",
+   "players_sent_max": 80,
+   "bodies_avg": 5.7,
+   "bodies_max": 29,
+   "snapshots_avg": 6.1,
+   "snapshots_min": 5.0,
+   "longest_wait_ms": 172,
+   "fps_avg": 6,
+   "clone_queue_max": 520
+  },
+  {
+   "round": 2,
+   "adapter": "working tree with the clone-queue fix (0.10.8)",
+   "result": "FAIL",
+   "players_sent_max": 121,
+   "bodies_avg": 9.8,
+   "bodies_max": 60,
+   "snapshots_avg": 8.5,
+   "snapshots_min": 6.8,
+   "longest_wait_ms": 141,
+   "fps_avg": 5,
+   "clone_queue_max": 342
+  },
+  {
+   "round": "run 4 (strolling bots, two clients)",
+   "adapter": "0.10.5",
+   "result": "PASS",
+   "alpha": {
+    "snapshots_avg": 15.2,
+    "bodies_max": 64,
+    "bodies_avg": 56.4,
+    "longest_wait_ms": 16
+   },
+   "beta": {
+    "snapshots_avg": 10.1,
+    "bodies_max": 60,
+    "bodies_avg": 52.0,
+    "longest_wait_ms": 110
+   }
+  }
+ ]
+}

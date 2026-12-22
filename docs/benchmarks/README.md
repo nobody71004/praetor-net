@@ -28,6 +28,8 @@ multi-shard test (cells, handoff, ghosts, exactly-once edge events).
 | [`crowd40-mixed-load.json`](crowd40-mixed-load.json), [`crowd40-mixed-server.json`](crowd40-mixed-server.json) | The same scene with 20 protocol 9 and 20 protocol 10 clients on one server |
 | [`game-2k-v10-load.json`](game-2k-v10-load.json), [`game-2k-v10-server.json`](game-2k-v10-server.json) | 2,000 game clients, 48 entities, 250 m, same 2-core machine: 19.9 Hz |
 | [`game-8k-v10-load.json`](game-8k-v10-load.json), [`game-8k-v10-server.json`](game-8k-v10-server.json) | 8,000 game clients, 24 entities, 80 m, same 2-core machine: all in sync after 3.3 s, 6 Hz (the machine is the limit) |
+| [`zone-cluster-stress-30k-2026-12-20.png`](zone-cluster-stress-30k-2026-12-20.png), [`.html`](zone-cluster-stress-30k-2026-12-20.html), [`.json`](zone-cluster-stress-30k-2026-12-20.json) | Stress on the VPS: bots run and drive over the whole map; the cluster at 1,000 to 30,000, stock PNET to 8,000, GNS to 2,000 |
+| [`zone-cluster-stress-30k-ingame-2026-12-20.jpg`](zone-cluster-stress-30k-ingame-2026-12-20.jpg) | One game client inside that 30,000-bot run |
 
 ## Load report fields
 

@@ -23,7 +23,7 @@
 //! entity for a changed one. Varints have no range limit, so a pinned vehicle
 //! 700 m away cannot overflow an `i16`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use crate::game_protocol::{
@@ -90,10 +90,27 @@ const PITCH_STEP: f32 = 1.0 / 1024.0;
 /// Both NPC budgets (40 and 24) divide 240, so a density survives exactly.
 const DENSITY_STEPS: f32 = 240.0;
 const CELL_M: f32 = 64.0;
-/// Entities already in the base rank as if they were this much closer
-/// (squared distance), so two entities at the cap edge do not swap every pass
-/// and get re-sent in full each time.
+/// A crowded grid shrinks its cells to keep about this many entities per
+/// cell. A 30,000-bot crowd packed in 200 m x 600 m put about 750 players in
+/// every 64 m cell, so the interest query for each of 30,000 snapshots read
+/// thousands of candidates to pick its nearest 12 players and held the
+/// gateway's packet loop for 300-680 ms a pass. At about 16 entities a cell,
+/// a nearest search for 12 players usually reads only its own cell (16) and
+/// its eight neighbours (128); farther rings are still read where they could
+/// hold a nearer entity, as at the edge of a crowd.
+const DENSE_CELL_TARGET: f32 = 16.0;
+/// Smallest cell a crowded grid uses (a line or a single point has no area).
+const MIN_CELL_M: f32 = 2.0;
+/// NPCs already in the base rank as if they were this much closer (squared
+/// distance), so two NPCs at the cap edge do not swap every pass and get
+/// re-sent in full each time.
 const STICKY_RANK: f32 = 0.81;
+
+/// Frames a slot held for an entity that the world frame does not have. The
+/// entity keeps it for 0.8 s at 20 Hz and 1.6 s at 10 Hz: longer than a zone
+/// handoff hides it and shorter than the three seconds the game adapter keeps
+/// a remote it no longer hears about.
+const HOLD_FRAMES: u8 = 16;
 
 // ---------------------------------------------------------------------------
 // Raw state from a backend
@@ -676,7 +693,7 @@ impl Record for PlayerQ {
                 10,
             )
             | bit(self.level != b.level || self.xp != b.xp, 11)
-            | bit(self.name != b.name, 12)
+            | bit(!Arc::ptr_eq(&self.name, &b.name) && self.name != b.name, 12)
     }
 
     fn write(&self, b: &Self, mask: u32, out: &mut Vec<u8>) {
@@ -1031,58 +1048,242 @@ impl Record for NpcQ {
 // The shared frame and its grid
 // ---------------------------------------------------------------------------
 
-/// Entity indices bucketed by ground cell, for radius queries.
+/// Entities by ground cell, as one compressed table: the cells of a row follow
+/// each other in `order`, so a radius query reads one contiguous run per row
+/// (11 runs for 350 m) instead of hashing every cell (121 lookups). Built by a
+/// counting sort, without comparing anything.
 #[derive(Debug, Default)]
 struct Grid {
-    cells: HashMap<(i32, i32), (u32, u32)>,
+    /// The corner of cell (0, 0).
+    min: [f32; 2],
+    /// Cell side: `CELL_M`, smaller in a crowd (about `DENSE_CELL_TARGET`
+    /// entities a cell, down to `MIN_CELL_M`), larger when the entities
+    /// spread so far that the table would pass `MAX_GRID_SIDE` cells a side.
+    cell: f32,
+    cols: i32,
+    rows: i32,
+    /// `starts[c]..starts[c + 1]` is cell `c` (row-major) in `order`.
+    starts: Vec<u32>,
+    /// Entity indices by cell; ascending inside a cell.
     order: Vec<u32>,
+    /// `pos` in `order`'s order: a query reads its rows' positions from
+    /// contiguous memory instead of one random load per candidate.
+    sorted: Vec<[f32; 3]>,
     pos: Vec<[f32; 3]>,
 }
 
-fn cell_of(v: f32) -> i32 {
-    (v / CELL_M).floor() as i32
-}
+/// Cells a side at most: 512 x 512 x 4 bytes is 1 MB a grid. At 64 m cells
+/// that is 32 km, more than the whole game map; past it the cells grow.
+const MAX_GRID_SIDE: f32 = 512.0;
 
 impl Grid {
     fn build(pos: Vec<[f32; 3]>) -> Self {
-        let key = |i: &u32| (cell_of(pos[*i as usize][0]), cell_of(pos[*i as usize][1]));
-        let mut order: Vec<u32> = (0..pos.len() as u32).collect();
-        order.sort_unstable_by_key(key);
-        let mut cells: HashMap<(i32, i32), (u32, u32)> = HashMap::new();
-        for (at, index) in order.iter().enumerate() {
-            cells.entry(key(index)).or_insert((at as u32, 0)).1 += 1;
+        let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+        for p in &pos {
+            for axis in 0..2 {
+                // `min`/`max` skip NaN, so a broken position cannot poison
+                // the bounds; it lands in a border cell and never passes a
+                // distance test.
+                lo[axis] = lo[axis].min(p[axis]);
+                hi[axis] = hi[axis].max(p[axis]);
+            }
         }
-        Self { cells, order, pos }
+        if pos.is_empty() || !(lo[0] <= hi[0] && lo[1] <= hi[1]) {
+            return Self {
+                cell: CELL_M,
+                order: (0..pos.len() as u32).collect(),
+                sorted: pos.clone(),
+                starts: vec![0, pos.len() as u32],
+                cols: 1,
+                rows: 1,
+                pos,
+                ..Self::default()
+            };
+        }
+        let extent = (hi[0] - lo[0]).max(hi[1] - lo[1]);
+        let width = (hi[0] - lo[0]).max(0.0);
+        let height = (hi[1] - lo[1]).max(0.0);
+        let dense = (DENSE_CELL_TARGET * width * height / pos.len() as f32).sqrt();
+        let cell = dense.min(CELL_M).max(MIN_CELL_M).max(extent / MAX_GRID_SIDE);
+        let side = MAX_GRID_SIDE as i32 + 1;
+        let cols = (((hi[0] - lo[0]) / cell) as i32 + 1).clamp(1, side);
+        let rows = (((hi[1] - lo[1]) / cell) as i32 + 1).clamp(1, side);
+        let mut grid = Self {
+            min: lo,
+            cell,
+            cols,
+            rows,
+            starts: vec![0; (cols * rows) as usize + 1],
+            order: vec![0; pos.len()],
+            sorted: Vec::new(),
+            pos: Vec::new(),
+        };
+        let keys: Vec<u32> = pos.iter().map(|p| grid.key(p)).collect();
+        for key in &keys {
+            grid.starts[*key as usize + 1] += 1;
+        }
+        for c in 1..grid.starts.len() {
+            grid.starts[c] += grid.starts[c - 1];
+        }
+        // Ascending index inside each cell: each cell's fill point walks
+        // forward from its start.
+        let mut fill = grid.starts.clone();
+        for (index, key) in keys.iter().enumerate() {
+            let at = &mut fill[*key as usize];
+            grid.order[*at as usize] = index as u32;
+            *at += 1;
+        }
+        grid.sorted = grid.order.iter().map(|index| pos[*index as usize]).collect();
+        grid.pos = pos;
+        grid
     }
 
-    fn dist_sq(&self, index: u32, from: [f32; 3]) -> f32 {
-        let p = self.pos[index as usize];
-        let (dx, dy, dz) = (p[0] - from[0], p[1] - from[1], p[2] - from[2]);
-        dx * dx + dy * dy + dz * dz
+    fn col(&self, x: f32) -> i32 {
+        (((x - self.min[0]) / self.cell).floor() as i32).clamp(0, self.cols - 1)
+    }
+
+    fn row(&self, y: f32) -> i32 {
+        (((y - self.min[1]) / self.cell).floor() as i32).clamp(0, self.rows - 1)
+    }
+
+    fn key(&self, p: &[f32; 3]) -> u32 {
+        (self.row(p[1]) * self.cols + self.col(p[0])) as u32
+    }
+
+    /// Keep up to `cap` entities within `radius` that are nearest to `from`,
+    /// skipping entities where `skip` is true, in `out` (cleared first). Ties
+    /// break on the index. Cells are read in rings around the player's cell
+    /// and the scan stops once no unvisited cell can hold an entity nearer
+    /// than the farthest kept one (or outside `radius`), so a dense crowd
+    /// reads the cells around the player instead of every entity in the
+    /// radius square.
+    fn nearest_within(
+        &self,
+        from: [f32; 3],
+        radius: f32,
+        cap: usize,
+        skip: impl Fn(u32) -> bool,
+        out: &mut Vec<(f32, u32)>,
+    ) {
+        out.clear();
+        if cap == 0 || self.order.is_empty() || !(radius >= 0.0) {
+            return;
+        }
+        let r2 = radius * radius;
+        let col0 = self.col(from[0]);
+        let row0 = self.row(from[1]);
+        let farther = |a: &(f32, u32), b: &(f32, u32)| {
+            a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)) == std::cmp::Ordering::Greater
+        };
+        let mut worst = f32::INFINITY;
+        let mut worst_at = 0usize;
+        let max_ring = (self.cols - 1 - col0).max(col0).max(self.rows - 1 - row0).max(row0);
+        for ring in 0..=max_ring {
+            let c_lo = (col0 - ring).max(0);
+            let c_hi = (col0 + ring).min(self.cols - 1);
+            let r_lo = (row0 - ring).max(0);
+            let r_hi = (row0 + ring).min(self.rows - 1);
+            for row in r_lo..=r_hi {
+                for col in c_lo..=c_hi {
+                    // Clamping at the grid edge shrinks the box of a ring so
+                    // that inner cells would repeat: read only the true ring.
+                    if (row - row0).abs().max((col - col0).abs()) != ring {
+                        continue;
+                    }
+                    let x0 = self.min[0] + col as f32 * self.cell;
+                    let y0 = self.min[1] + row as f32 * self.cell;
+                    let gx = if from[0] < x0 {
+                        x0 - from[0]
+                    } else if from[0] > x0 + self.cell {
+                        from[0] - x0 - self.cell
+                    } else {
+                        0.0
+                    };
+                    let gy = if from[1] < y0 {
+                        y0 - from[1]
+                    } else if from[1] > y0 + self.cell {
+                        from[1] - y0 - self.cell
+                    } else {
+                        0.0
+                    };
+                    if gx * gx + gy * gy > worst.min(r2) {
+                        continue;
+                    }
+                    let base = (row * self.cols + col) as usize;
+                    let start = self.starts[base] as usize;
+                    let end = self.starts[base + 1] as usize;
+                    for (index, p) in self.order[start..end].iter().zip(&self.sorted[start..end]) {
+                        let (dx, dy, dz) = (p[0] - from[0], p[1] - from[1], p[2] - from[2]);
+                        let d = dx * dx + dy * dy + dz * dz;
+                        if d > r2 || skip(*index) {
+                            continue;
+                        }
+                        if out.len() < cap {
+                            out.push((d, *index));
+                            if out.len() == cap {
+                                for i in 1..cap {
+                                    if farther(&out[i], &out[worst_at]) {
+                                        worst_at = i;
+                                    }
+                                }
+                                worst = out[worst_at].0;
+                            }
+                        } else if farther(&out[worst_at], &(d, *index)) {
+                            out[worst_at] = (d, *index);
+                            worst_at = 0;
+                            for i in 1..cap {
+                                if farther(&out[i], &out[worst_at]) {
+                                    worst_at = i;
+                                }
+                            }
+                            worst = out[worst_at].0;
+                        }
+                    }
+                }
+            }
+            // Closest any cell outside the block read so far can be.
+            let bx0 = self.min[0] + c_lo as f32 * self.cell;
+            let bx1 = self.min[0] + (c_hi + 1) as f32 * self.cell;
+            let by0 = self.min[1] + r_lo as f32 * self.cell;
+            let by1 = self.min[1] + (r_hi + 1) as f32 * self.cell;
+            let mut outside = f32::INFINITY;
+            if c_lo > 0 {
+                outside = outside.min((from[0] - bx0).max(0.0));
+            }
+            if c_hi < self.cols - 1 {
+                outside = outside.min((bx1 - from[0]).max(0.0));
+            }
+            if r_lo > 0 {
+                outside = outside.min((from[1] - by0).max(0.0));
+            }
+            if r_hi < self.rows - 1 {
+                outside = outside.min((by1 - from[1]).max(0.0));
+            }
+            if outside * outside > worst.min(r2) {
+                break;
+            }
+        }
     }
 
     /// Call `f(index, distance squared)` for everything within `radius`.
     fn within(&self, from: [f32; 3], radius: f32, mut f: impl FnMut(u32, f32)) {
-        let r2 = radius * radius;
-        let (x0, x1) = (cell_of(from[0] - radius), cell_of(from[0] + radius));
-        let (y0, y1) = (cell_of(from[1] - radius), cell_of(from[1] + radius));
-        let span = (x1 as i64 - x0 as i64 + 1).saturating_mul(y1 as i64 - y0 as i64 + 1);
-        let mut visit = |index: u32| {
-            let d = self.dist_sq(index, from);
-            if d <= r2 {
-                f(index, d);
-            }
-        };
-        if span > self.cells.len() as i64 {
-            (0..self.pos.len() as u32).for_each(visit);
+        if self.order.is_empty() || !(radius >= 0.0) {
             return;
         }
-        for x in x0..=x1 {
-            for y in y0..=y1 {
-                if let Some((start, len)) = self.cells.get(&(x, y)) {
-                    self.order[*start as usize..(*start + *len) as usize]
-                        .iter()
-                        .for_each(|index| visit(*index));
+        let r2 = radius * radius;
+        let (c0, c1) = (self.col(from[0] - radius), self.col(from[0] + radius));
+        let (r0, r1) = (self.row(from[1] - radius), self.row(from[1] + radius));
+        // Clamping keeps a query from beyond the table on its border cells;
+        // the distance test then rejects what is there.
+        for row in r0..=r1 {
+            let base = (row * self.cols) as usize;
+            let start = self.starts[base + c0 as usize] as usize;
+            let end = self.starts[base + c1 as usize + 1] as usize;
+            for (index, p) in self.order[start..end].iter().zip(&self.sorted[start..end]) {
+                let (dx, dy, dz) = (p[0] - from[0], p[1] - from[1], p[2] - from[2]);
+                let d = dx * dx + dy * dy + dz * dz;
+                if d <= r2 {
+                    f(*index, d);
                 }
             }
         }
@@ -1144,10 +1345,11 @@ impl StateFrame {
 
     /// The same, with the index the player had last time as a first guess.
     fn player_index_near(&self, id: u64, guess: u32) -> Option<u32> {
-        match self.players.get(guess as usize) {
-            Some(player) if player.id == id => Some(guess),
-            _ => self.player_index(id),
-        }
+        index_near(&self.players, id, guess)
+    }
+
+    fn vehicle_index_near(&self, id: u64, guess: u32) -> Option<u32> {
+        index_near(&self.vehicles, id, guess)
     }
 }
 
@@ -1155,6 +1357,28 @@ fn index_of<E: Record>(list: &[E], id: u64) -> Option<u32> {
     list.binary_search_by_key(&id, Record::id)
         .ok()
         .map(|i| i as u32)
+}
+
+/// `index_of` with the index an entity had in the base frame as a first guess.
+/// The binary search costs about 15 cache misses in a 30,000-player frame; an
+/// entity that did not cross a zone or gain a lower id keeps its index.
+fn index_near<E: Record>(list: &[E], id: u64, guess: u32) -> Option<u32> {
+    match list.get(guess as usize) {
+        Some(entity) if entity.id() == id => Some(guess),
+        _ => index_of(list, id),
+    }
+}
+
+/// The base view's entities that may keep their slot: their index in the base
+/// frame (a guess for this frame) and their id. Held ids have no index left.
+fn base_candidates<'a, E: Record>(
+    view: &'a [u32],
+    frame: &'a [E],
+    held: &'a [(u64, u8)],
+) -> impl Iterator<Item = (Option<u32>, u64)> + 'a {
+    view.iter()
+        .filter_map(move |&old| frame.get(old as usize).map(|entity| (Some(old), entity.id())))
+        .chain(held.iter().map(|&(id, _)| (None, id)))
 }
 
 /// Interest limits of one server.
@@ -1186,6 +1410,10 @@ struct View {
     npcs: Vec<u32>,
     ped_density: u8,
     vehicle_density: u8,
+    /// Base-view entities this frame did not have, with the frames they have
+    /// been missing. Their slots stay reserved until they return.
+    held_players: Vec<(u64, u8)>,
+    held_vehicles: Vec<(u64, u8)>,
 }
 
 /// Reused per worker so interest allocates nothing in steady state.
@@ -1196,33 +1424,29 @@ pub struct Scratch {
     sticky: Marks,
 }
 
-/// A set of indices that is emptied without touching its memory: an index is in
-/// it when its entry holds the current round.
+/// A set of indices, small enough to stay in cache: 30,000 players are under
+/// 4 KB of bits, where the round-stamped array was 120 KB and every test
+/// waited on an L2 or L3 load in the middle of the nearest search.
 #[derive(Default)]
 struct Marks {
-    round: u32,
-    marked: Vec<u32>,
+    bits: Vec<u64>,
 }
 
 impl Marks {
     /// Empties the set, for indices below `len`.
     fn start(&mut self, len: usize) {
-        if self.round == u32::MAX {
-            self.marked.clear();
-            self.round = 0;
-        }
-        self.round += 1;
-        if self.marked.len() < len {
-            self.marked.resize(len, 0);
-        }
+        self.bits.clear();
+        self.bits.resize(len.div_ceil(64).max(1), 0);
     }
 
     fn insert(&mut self, index: u32) {
-        self.marked[index as usize] = self.round;
+        let i = index as usize;
+        self.bits[i >> 6] |= 1u64 << (i & 63);
     }
 
     fn contains(&self, index: u32) -> bool {
-        self.marked[index as usize] == self.round
+        let i = index as usize;
+        self.bits[i >> 6] & (1u64 << (i & 63)) != 0
     }
 }
 
@@ -1238,9 +1462,27 @@ fn keep_nearest(ranked: &mut Vec<(f32, u32)>, cap: usize) {
     }
 }
 
-/// Marks the current-frame indices of the entities in a base list.
-fn carry<E: Record>(now: &[E], base: &[E], picked: &[u32], out: &mut Marks) {
+/// Marks the current-frame indices of the sticky entities, and collects in
+/// `next_held` the slots that stay reserved: base-view entities and earlier
+/// held ones that this frame does not have. A zone handoff can hide an entity
+/// for a frame; without the hold the client would drop it and build it again
+/// when it comes back.
+fn carry<E: Record>(
+    now: &[E],
+    base: &[E],
+    picked: &[u32],
+    held: &[(u64, u8)],
+    out: &mut Marks,
+    next_held: &mut Vec<(u64, u8)>,
+) {
     out.start(now.len());
+    for &(id, missing) in held {
+        if let Some(index) = index_of(now, id) {
+            out.insert(index);
+        } else if missing < HOLD_FRAMES {
+            next_held.push((id, missing.saturating_add(1)));
+        }
+    }
     for index in picked {
         let id = base[*index as usize].id();
         // Nobody with a lower id came or went since the base: same index. The
@@ -1248,6 +1490,8 @@ fn carry<E: Record>(now: &[E], base: &[E], picked: &[u32], out: &mut Marks) {
         let same = now.get(*index as usize).is_some_and(|e| e.id() == id);
         if let Some(at) = same.then_some(*index).or_else(|| index_of(now, id)) {
             out.insert(at);
+        } else {
+            next_held.push((id, 1));
         }
     }
 }
@@ -1261,7 +1505,10 @@ impl StateFrame {
         with_npcs: bool,
         scratch: &mut Scratch,
     ) -> View {
-        let mut view = View::default();
+        let mut view = View {
+            players: Vec::with_capacity(limits.max_players.saturating_add(2)),
+            ..View::default()
+        };
         let at = self.player_grid.pos[me as usize];
         let own_vehicle = self.players[me as usize].vehicle_id;
         let Scratch {
@@ -1273,81 +1520,150 @@ impl StateFrame {
         // Self and everyone in the same vehicle are pinned: a passenger must
         // never lose its driver to the radius or the cap.
         ranked.clear();
+        seated.clear();
         sticky.start(self.players.len());
+        let mut held_players: Vec<(u64, u8)> = Vec::new();
         if let Some(base) = base {
             carry(
                 &self.players,
                 &base.frame.players,
                 &base.view.players,
+                &base.view.held_players,
                 sticky,
+                &mut held_players,
             );
         }
-        let rank = |sticky: &Marks, index: u32, d: f32| {
-            if sticky.contains(index) {
-                d * STICKY_RANK
-            } else {
-                d
-            }
-        };
         let pinned = |index: u32| {
             index == me
                 || (own_vehicle != 0 && self.players[index as usize].vehicle_id == own_vehicle)
         };
         view.players.push(me);
-        self.player_grid
-            .within(at, limits.player_radius, |index, d| {
-                if pinned(index) {
-                    view.players.push(index);
-                } else {
-                    ranked.push((rank(sticky, index, d), index));
-                }
-            });
         if own_vehicle != 0 {
             if let Some(vehicle) = index_of(&self.vehicles, own_vehicle) {
                 for (_, player) in &self.vehicles[vehicle as usize].occupants {
-                    // Occupants the radius query missed.
                     view.players.extend(index_of(&self.players, *player));
                 }
             }
         }
         view.players.sort_unstable();
         view.players.dedup();
-        // The seat list and a player's own vehicle_id can disagree for a tick:
-        // an occupant added above may also have been ranked as a bystander.
-        ranked.retain(|(_, index)| view.players.binary_search(index).is_err());
-        keep_nearest(
+        let room = limits
+            .max_players
+            .max(1)
+            .saturating_sub(view.players.len() + held_players.len());
+        // In the base view: a sticky player keeps its slot before any newcomer.
+        // There are at most `max_players` of them, so check those ids directly
+        // instead of searching the radius for them.
+        seated.clear();
+        if let Some(base) = base {
+            let limit2 = limits.player_radius.max(0.0).powi(2);
+            // A base-view player that did not cross a zone or gain a lower id
+            // keeps its index: check that first. In a 30,000-player frame the
+            // binary search is about 15 cache misses for each of these.
+            for &old in &base.view.players {
+                if let Some(player) = self.players.get(old as usize) {
+                    prefetch(player);
+                }
+            }
+            let candidates = base_candidates(
+                &base.view.players,
+                &base.frame.players,
+                &base.view.held_players,
+            );
+            for (old, id) in candidates {
+                let found = match old {
+                    Some(old) => self.player_index_near(id, old),
+                    None => index_of(&self.players, id),
+                };
+                let Some(index) = found else {
+                    continue;
+                };
+                if pinned(index) || view.players.binary_search(&index).is_ok() {
+                    continue;
+                }
+                let p = self.player_grid.pos[index as usize];
+                let (dx, dy, dz) = (p[0] - at[0], p[1] - at[1], p[2] - at[2]);
+                let d = dx * dx + dy * dy + dz * dz;
+                if d <= limit2 {
+                    seated.push((d, index));
+                }
+            }
+        }
+        keep_nearest(seated, room);
+        view.players.extend(seated.iter().map(|(_, index)| *index));
+        let left = room.saturating_sub(seated.len());
+        self.player_grid.nearest_within(
+            at,
+            limits.player_radius,
+            left,
+            |index| pinned(index) || view.players.binary_search(&index).is_ok() || sticky.contains(index),
             ranked,
-            limits.max_players.max(1).saturating_sub(view.players.len()),
         );
         view.players.extend(ranked.iter().map(|(_, index)| *index));
         view.players.sort_unstable();
 
         ranked.clear();
+        seated.clear();
         sticky.start(self.vehicles.len());
+        let mut held_vehicles: Vec<(u64, u8)> = Vec::new();
         if let Some(base) = base {
             carry(
                 &self.vehicles,
                 &base.frame.vehicles,
                 &base.view.vehicles,
+                &base.view.held_vehicles,
                 sticky,
+                &mut held_vehicles,
             );
         }
         let own = (own_vehicle != 0)
             .then(|| index_of(&self.vehicles, own_vehicle))
             .flatten();
-        self.vehicle_grid
-            .within(at, limits.vehicle_radius, |index, d| {
-                if Some(index) != own {
-                    ranked.push((rank(sticky, index, d), index));
+        let room = limits
+            .max_vehicles
+            .saturating_sub(own.is_some() as usize + held_vehicles.len());
+        seated.clear();
+        if let Some(base) = base {
+            let limit2 = limits.vehicle_radius.max(0.0).powi(2);
+            let candidates = base_candidates(
+                &base.view.vehicles,
+                &base.frame.vehicles,
+                &base.view.held_vehicles,
+            );
+            for (old, id) in candidates {
+                let found = match old {
+                    Some(old) => self.vehicle_index_near(id, old),
+                    None => index_of(&self.vehicles, id),
+                };
+                let Some(index) = found else {
+                    continue;
+                };
+                if Some(index) == own {
+                    continue;
                 }
-            });
+                let p = self.vehicle_grid.pos[index as usize];
+                let (dx, dy, dz) = (p[0] - at[0], p[1] - at[1], p[2] - at[2]);
+                let d = dx * dx + dy * dy + dz * dz;
+                if d <= limit2 {
+                    seated.push((d, index));
+                }
+            }
+        }
+        keep_nearest(seated, room);
         view.vehicles.extend(own);
-        keep_nearest(
+        view.vehicles.extend(seated.iter().map(|(_, index)| *index));
+        let left = room.saturating_sub(seated.len());
+        self.vehicle_grid.nearest_within(
+            at,
+            limits.vehicle_radius,
+            left,
+            |index| Some(index) == own || sticky.contains(index),
             ranked,
-            limits.max_vehicles.saturating_sub(view.vehicles.len()),
         );
         view.vehicles.extend(ranked.iter().map(|(_, index)| *index));
         view.vehicles.sort_unstable();
+        view.held_players = held_players;
+        view.held_vehicles = held_vehicles;
 
         if with_npcs {
             self.view_npcs(me, at, base, ranked, seated, sticky, &mut view);
@@ -1372,7 +1688,15 @@ impl StateFrame {
         let my_id = self.players[me as usize].id;
         sticky.start(self.npcs.len());
         if let Some(base) = base {
-            carry(&self.npcs, &base.frame.npcs, &base.view.npcs, sticky);
+            let mut npc_held: Vec<(u64, u8)> = Vec::new();
+            carry(
+                &self.npcs,
+                &base.frame.npcs,
+                &base.view.npcs,
+                &[],
+                sticky,
+                &mut npc_held,
+            );
         }
         let (mut near_peds, mut near_vehicles) = (0usize, 0usize);
         let mut peds: Vec<(f32, u32)> = Vec::new();
@@ -1478,6 +1802,9 @@ pub struct StateEncoder {
     root: Option<Baseline>,
     /// Complete frames that may still be confirmed, oldest first.
     sent: VecDeque<Baseline>,
+    /// The last frame sent before a reset. A keyframe after a reset picks its
+    /// view against it, so the client keeps its entities across the reset.
+    kept: Option<Baseline>,
     last_key_ms: u64,
     /// Keyframes in a row that nothing confirmed.
     unanswered: u32,
@@ -1502,6 +1829,7 @@ impl StateEncoder {
             self.doubts = 0;
             self.root = None;
             self.base = self.sent.drain(..=at).next_back();
+            self.kept = None;
         }
     }
 
@@ -1515,6 +1843,9 @@ impl StateEncoder {
         self.doubts += 1;
         if self.base.is_none() || self.doubts >= NACKS_AGAINST_ACK {
             self.doubts = 0;
+            if let Some(last) = self.sent.back() {
+                self.kept = Some(last.clone());
+            }
             self.base = None;
             self.root = None;
             self.sent.clear();
@@ -1574,7 +1905,13 @@ impl StateEncoder {
                 .map_or(true, |last| number.wrapping_sub(last) >= 2);
         let mut limits = *limits;
         loop {
-            let view = frame.view(me, &limits, self.delta_base(), npcs, scratch);
+            let view = frame.view(
+                me,
+                &limits,
+                self.delta_base().or(self.kept.as_ref()),
+                npcs,
+                scratch,
+            );
             let anchor = frame.players[me as usize].pos;
             out.clear();
             let bytes = match (self.delta_base(), keyframe) {
@@ -1754,6 +2091,30 @@ fn write_delta(
     }
 }
 
+/// Ask the CPU to load `value`'s cache lines into cache: the first, the one
+/// 64 bytes on and the last, which covers every line of a record up to 129
+/// bytes (a 104-byte `PlayerQ` can touch three).
+#[inline(always)]
+fn prefetch<T>(value: &T) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{_mm_prefetch, _MM_HINT_T0};
+        let at = value as *const T as *const i8;
+        let size = std::mem::size_of::<T>();
+        // SAFETY: a prefetch is a hint; it never faults, and every address
+        // here lies inside `value`.
+        unsafe {
+            _mm_prefetch::<_MM_HINT_T0>(at);
+            if size > 64 {
+                _mm_prefetch::<_MM_HINT_T0>(at.wrapping_add(64));
+                _mm_prefetch::<_MM_HINT_T0>(at.wrapping_add(size - 1));
+            }
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = value;
+}
+
 /// Removed base slots, then changed base slots, then new entities. A base
 /// entity that is in neither list is present and unchanged.
 fn write_changes<E: Record>(
@@ -1765,6 +2126,17 @@ fn write_changes<E: Record>(
     dt: u64,
     out: &mut Vec<u8>,
 ) {
+    // The records are scattered over two frames of up to 30,000 entities each,
+    // usually not in cache: ask for all of them before the merge needs the
+    // first, so the loads overlap instead of waiting one after another. On the
+    // 30,000-player run the comparison of a record with its base (`mask`) and
+    // the merge were 31% of the gateway's CPU, most of it waiting for memory.
+    for index in picked {
+        prefetch(&now[*index as usize]);
+    }
+    for index in key_picked {
+        prefetch(&key[*index as usize]);
+    }
     // Both lists are in id order: one merge finds all three groups. Each group
     // is written to the end of `out`, then its count is put in front.
     let mut removed: Vec<u32> = Vec::new();
@@ -2228,6 +2600,276 @@ pub fn decode_feedback(body: &[u8]) -> Option<u32> {
 mod tests {
     use super::*;
 
+    /// cargo test --release -p pnet-core -- --ignored encode_cost --nocapture
+    #[test]
+    #[ignore]
+    fn encode_cost_at_30k_players() {
+        let n = 30_000usize;
+        // The gateway's merge keeps one name per player across frames.
+        let names: Vec<Arc<str>> = (0..n).map(|i| format!("bot-{i}").into()).collect();
+        let world = |t: f32| {
+            let players: Vec<PlayerState> = (0..n)
+                .map(|i| {
+                    // splitmix64, as pnet-load's area_point.
+                    let mix = |mut z: u64| {
+                        z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                        ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64
+                    };
+                    let (x, y) = if i < 400 {
+                        (-322.8 + (i % 20) as f32 * 3.0, 45.6 + (i / 20) as f32 * 3.0)
+                    } else {
+                        (
+                            -6000.0 + 12000.0 * mix(i as u64 * 2 + 1) as f32,
+                            -6000.0 + 14000.0 * mix(i as u64 * 2 + 2) as f32,
+                        )
+                    };
+                    let a = i as f32 * 0.37 + t * 0.15;
+                    PlayerState {
+                        id: (((i % 4) as u64 + 1) << 32) | (i as u64 + 1),
+                        name: names[i].clone(),
+                        position: Vec3::new(x + a.cos() * 1.5, y + a.sin() * 1.5, 3.4),
+                        velocity: Vec3::default(),
+                        yaw: a,
+                        pitch: 0.0,
+                        health: 100.0,
+                        armor: 0.0,
+                        weapon: 0,
+                        flags: 513,
+                        vehicle_id: 0,
+                        seat: 0,
+                        seq: (t * 10.0) as u32,
+                        age_ms: 0,
+                        character_hash: 0,
+                        model: 0x6B13_B6B4_3F95_9856,
+                        level: 1,
+                        xp: 0,
+                    }
+                })
+                .collect();
+            RawState {
+                tick: (t * 20.0) as u64,
+                server_time_ms: (t * 1000.0) as u64,
+                world: WorldSnapshot::default(),
+                players,
+                vehicles: Vec::new(),
+                npcs: Vec::new(),
+            }
+        };
+        let limits = StateLimits::default();
+        let sample: Vec<u64> = (0..n).step_by(15).map(|i| (((i % 4) as u64 + 1) << 32) | (i as u64 + 1)).collect();
+        let mut encoders: Vec<StateEncoder> = sample.iter().map(|_| StateEncoder::default()).collect();
+        let mut scratch = Scratch::default();
+        let mut out = Vec::new();
+        let mut entities = 0usize;
+        for round in 0..12u32 {
+            let started = std::time::Instant::now();
+            let frame = Arc::new(StateFrame::build(world(round as f32 * 0.05)));
+            let build = started.elapsed();
+            let started = std::time::Instant::now();
+            let mut bytes = 0usize;
+            for (encoder, id) in encoders.iter_mut().zip(&sample) {
+                if let Some(encoded) = encoder.encode(&frame, round, *id, &limits, round as u64 * 50, 30, &mut scratch, &mut out) {
+                    bytes += out.len();
+                    let _ = encoded;
+                }
+                encoder.on_ack(round);
+            }
+            let each = started.elapsed() / sample.len() as u32;
+            if round == 11 {
+                let mut hist = [0usize; 8];
+                for id in &sample {
+                    let me = frame.player_index_near(*id, 0).unwrap();
+                    let mut count = 0usize;
+                    frame.player_grid.within(frame.player_grid.pos[me as usize], limits.player_radius, |_, _| count += 1);
+                    hist[(count / 100).min(7)] += 1;
+                }
+                println!("candidates per view, by hundreds: {hist:?}");
+                entities = frame.view(frame.player_index_near(sample[100], 0).unwrap(), &limits, None, false, &mut scratch).players.len();
+            }
+            println!("round {round}: frame build {build:?}, encode {each:?} per client, {} bytes avg", bytes / sample.len());
+        }
+        println!("entities in one view: {entities}");
+    }
+
+    /// The dense case: the 30,000-bot lie on the pnet-load crowd grid (2 m
+    /// spacing around (-149.8, 217.6)), in four zones' id order, with the
+    /// gateway's limits for a protocol 10 client (`--radius 250 --entities 12
+    /// --vehicles 6`). Each round every bot walks its slow circle.
+    /// cargo test --release -p pnet-core -- --ignored dip_crowd --nocapture
+    #[test]
+    #[ignore]
+    fn encode_cost_dip_crowd() {
+        let n = 30_000usize;
+        let per_row = (n as f64).sqrt().ceil() as usize;
+        let rows = n.div_ceil(per_row);
+        let names: Vec<Arc<str>> = (0..n).map(|i| format!("bot-{i}").into()).collect();
+        let ids: Vec<u64> = (0..n)
+            .map(|i| (((i % 4) as u64 + 1) << 32) | (i as u64 + 1))
+            .collect();
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_unstable_by_key(|i| ids[*i]);
+        let world = |t: f32| {
+            let players: Vec<PlayerState> = order
+                .iter()
+                .map(|&i| {
+                    let col = (i % per_row) as f32;
+                    let row = (i / per_row) as f32;
+                    let a = i as f32 * 0.37 + t * 0.15;
+                    let x = -149.8 + (col - (per_row as f32 - 1.0) / 2.0) * 2.0 + a.cos() * 1.5;
+                    let y = 217.6 + (row - (rows as f32 - 1.0) / 2.0) * 2.0 + a.sin() * 1.5;
+                    PlayerState {
+                        id: ids[i],
+                        name: names[i].clone(),
+                        position: Vec3::new(x, y, 3.4),
+                        velocity: Vec3::default(),
+                        yaw: a,
+                        pitch: 0.0,
+                        health: 100.0,
+                        armor: 0.0,
+                        weapon: 0,
+                        flags: 513,
+                        vehicle_id: 0,
+                        seat: 0,
+                        seq: (t * 10.0) as u32,
+                        age_ms: 0,
+                        character_hash: 0,
+                        model: 0x6B13_B6B4_3F95_9856,
+                        level: 1,
+                        xp: 0,
+                    }
+                })
+                .collect();
+            RawState {
+                tick: (t * 20.0) as u64,
+                server_time_ms: (t * 1000.0) as u64,
+                world: WorldSnapshot::default(),
+                players,
+                vehicles: Vec::new(),
+                npcs: Vec::new(),
+            }
+        };
+        let limits = StateLimits {
+            player_radius: 250.0,
+            max_players: 12,
+            vehicle_radius: 250.0,
+            max_vehicles: 6,
+        };
+        let sample: Vec<u64> = (0..n).step_by(15).map(|i| ids[i]).collect();
+        let mut encoders: Vec<StateEncoder> = sample.iter().map(|_| StateEncoder::default()).collect();
+        let mut scratch = Scratch::default();
+        let mut out = Vec::new();
+        let mut prev: Option<Arc<StateFrame>> = None;
+        let mut prev_views: Vec<View> = Vec::new();
+        for round in 0..24u32 {
+            let started = std::time::Instant::now();
+            let frame = Arc::new(StateFrame::build(world(round as f32 * 0.05)));
+            let build = started.elapsed();
+            let mes: Vec<u32> = sample.iter().map(|id| frame.player_index(*id).unwrap()).collect();
+            // The interest selection alone, with no base view.
+            let started = std::time::Instant::now();
+            let mut plain_views: Vec<View> = Vec::with_capacity(sample.len());
+            let mut entities = 0usize;
+            for me in &mes {
+                let view = frame.view(*me, &limits, None, false, &mut scratch);
+                entities += view.players.len();
+                plain_views.push(view);
+            }
+            let plain = started.elapsed() / sample.len() as u32;
+            // The selection against the previous frame as base: carry and the
+            // re-check of the base's players.
+            let with_base = if let Some(prev) = &prev {
+                let baselines: Vec<Baseline> = sample
+                    .iter()
+                    .enumerate()
+                    .map(|(k, id)| {
+                        let me_prev = prev.player_index(*id).unwrap();
+                        Baseline {
+                            number: round.wrapping_sub(1),
+                            anchor: prev.players[me_prev as usize].pos,
+                            frame: prev.clone(),
+                            view: prev_views[k].clone(),
+                        }
+                    })
+                    .collect();
+                let started = std::time::Instant::now();
+                let mut count = 0usize;
+                for (k, me) in mes.iter().enumerate() {
+                    let view = frame.view(*me, &limits, Some(&baselines[k]), false, &mut scratch);
+                    count += view.players.len();
+                    std::hint::black_box(&view);
+                }
+                let each = started.elapsed() / sample.len() as u32;
+                println!("  round {round}: view with base {each:?} per client ({count} entities in sample)");
+                each
+            } else {
+                std::time::Duration::ZERO
+            };
+            // The whole encode, as a snapshot worker runs it.
+            let started = std::time::Instant::now();
+            let mut bytes = 0usize;
+            let mut sent = 0usize;
+            for (encoder, id) in encoders.iter_mut().zip(&sample) {
+                if encoder
+                    .encode(&frame, round, *id, &limits, round as u64 * 50, 30, &mut scratch, &mut out)
+                    .is_some()
+                {
+                    bytes += out.len();
+                    sent += 1;
+                }
+                encoder.on_ack(round);
+            }
+            let each = started.elapsed() / sample.len() as u32;
+            println!(
+                "round {round}: build {build:?}, encode {each:?} per client, view {plain:?} (base {with_base:?}), {} bytes avg, {} entities avg",
+                bytes / sent.max(1),
+                entities / sample.len()
+            );
+            prev = Some(frame.clone());
+            prev_views = plain_views;
+        }
+    }
+
+    #[test]
+    fn nearest_search_matches_a_full_scan_in_a_dense_crowd() {
+        let mut pos: Vec<[f32; 3]> = Vec::new();
+        for row in 0..60 {
+            for col in 0..50 {
+                pos.push([col as f32 * 2.0, row as f32 * 2.0, 3.4]);
+            }
+        }
+        // Same-distance ties and points just off the grid.
+        pos.push([13.0, 7.0, 3.4]);
+        pos.push([13.0, 7.0, 4.4]);
+        pos.push([-5.0, 130.0, 3.4]);
+        let grid = Grid::build(pos);
+        assert!(grid.cell < CELL_M, "dense grid cell {} did not shrink", grid.cell);
+        let order = |a: &(f32, u32), b: &(f32, u32)| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1));
+        for from in [[0.0, 0.0, 3.4], [25.0, 41.0, 3.4], [99.0, 118.0, 3.4], [500.0, 500.0, 3.4]] {
+            for (radius, cap) in [(250.0f32, 12usize), (30.0, 6), (250.0, 64), (12.0, 5)] {
+                for skip_every in [0u32, 3] {
+                    let skip = |index: u32| skip_every != 0 && index % skip_every == 0;
+                    let mut all = Vec::new();
+                    grid.within(from, radius, |index, d| {
+                        if !skip(index) {
+                            all.push((d, index));
+                        }
+                    });
+                    all.sort_unstable_by(order);
+                    all.truncate(cap);
+                    let mut expected: Vec<u32> = all.into_iter().map(|(_, index)| index).collect();
+                    expected.sort_unstable();
+                    let mut near = Vec::new();
+                    grid.nearest_within(from, radius, cap, skip, &mut near);
+                    let mut got: Vec<u32> = near.into_iter().map(|(_, index)| index).collect();
+                    got.sort_unstable();
+                    assert_eq!(got, expected, "from {from:?} radius {radius} cap {cap} skip {skip_every}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn marks_forget_the_last_round_and_grow() {
         let mut marks = Marks::default();
@@ -2237,13 +2879,14 @@ mod tests {
         marks.start(6);
         assert!((0..6).all(|index| !marks.contains(index)));
         marks.insert(5);
-        assert!(marks.contains(5));
-        // The round counter starts over without old marks coming back.
-        marks.round = u32::MAX - 1;
+        assert!(marks.contains(5) && !marks.contains(4));
+        // Indices past the first 64-bit word.
+        marks.start(200);
+        marks.insert(64);
+        marks.insert(199);
+        assert!(marks.contains(64) && marks.contains(199));
+        assert!(!marks.contains(0) && !marks.contains(63) && !marks.contains(198));
         marks.start(6);
-        marks.insert(1);
-        marks.start(6);
-        assert_eq!(marks.round, 1);
         assert!((0..6).all(|index| !marks.contains(index)));
     }
 
@@ -2254,6 +2897,7 @@ mod tests {
         let list = |ids: &[u64]| -> Vec<PlayerQ> { ids.iter().map(|id| PlayerQ::blank(*id, [0; 3])).collect() };
         let base = list(&[1, 2, 4, 7, 9]);
         let mut marks = Marks::default();
+        let mut held = Vec::new();
         for (now, expected) in [
             (list(&[1, 2, 4, 7, 9]), vec![1, 3, 4]),
             (list(&[1, 2, 3, 4, 7, 9]), vec![1, 4, 5]),
@@ -2261,9 +2905,102 @@ mod tests {
             (list(&[1, 4, 9, 11, 12]), vec![2]),
             (list(&[]), vec![]),
         ] {
-            carry(&now, &base, &[1, 3, 4], &mut marks);
+            held.clear();
+            carry(&now, &base, &[1, 3, 4], &[], &mut marks, &mut held);
             let found: Vec<u32> = (0..now.len() as u32).filter(|index| marks.contains(*index)).collect();
             assert_eq!(found, expected);
+            assert_eq!(held.len(), 3 - expected.len());
         }
+    }
+
+    /// A lower id that joins in front of the base view shifts every index: the
+    /// seated players and vehicles must still be found by id, and the base
+    /// view keeps its slots ahead of the newcomer.
+    #[test]
+    fn seated_entities_are_found_when_lower_ids_join() {
+        let player = |id: u64, x: f32| PlayerState {
+            id,
+            name: Arc::from(format!("p{id}")),
+            position: Vec3::new(x, 0.0, 3.4),
+            velocity: Vec3::default(),
+            yaw: 0.0,
+            pitch: 0.0,
+            health: 100.0,
+            armor: 0.0,
+            weapon: 0,
+            flags: 513,
+            vehicle_id: 0,
+            seat: 0,
+            seq: 1,
+            age_ms: 0,
+            character_hash: 0,
+            model: 0x6B13_B6B4_3F95_9856,
+            level: 1,
+            xp: 0,
+        };
+        let car = |id: u64, x: f32| VehicleSnapshot {
+            id,
+            model: 0x65A4_6D35_B8A9_CFAD,
+            position: Vec3::new(x, 0.0, 3.4),
+            rotation: Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+            velocity: Vec3::default(),
+            health: 1000.0,
+            doors: 0,
+            honk: false,
+            engine: true,
+            flags: 0,
+            driver: 0,
+            owner: 0,
+            occupants: Vec::new(),
+            seq: 1,
+            age_ms: 0,
+        };
+        let frame = |tick: u64, ids: std::ops::RangeInclusive<u64>, cars: &[u64]| {
+            Arc::new(StateFrame::build(RawState {
+                tick,
+                server_time_ms: tick * 50,
+                world: WorldSnapshot::default(),
+                players: ids.clone().map(|id| player(id, (id % 100) as f32)).collect(),
+                vehicles: cars.iter().map(|&id| car(id, (id % 100) as f32 + 1.0)).collect(),
+                npcs: Vec::new(),
+            }))
+        };
+        let limits = StateLimits {
+            player_radius: 250.0,
+            max_players: 12,
+            vehicle_radius: 250.0,
+            max_vehicles: 6,
+        };
+        let mut scratch = Scratch::default();
+        let me = 100u64;
+        // Players 1..=11 (at 1..=11 m) are the nearest eleven to 100.
+        // Vehicles 500 and 501 are both in view.
+        let a = frame(0, 1..=100, &[500, 501]);
+        let me_a = a.player_index(me).unwrap();
+        let base_view = a.view(me_a, &limits, None, false, &mut scratch);
+        let ids = |frame: &StateFrame, view: &View| -> Vec<u64> {
+            view.players.iter().map(|&i| frame.players[i as usize].id).collect()
+        };
+        let cars = |frame: &StateFrame, view: &View| -> Vec<u64> {
+            view.vehicles.iter().map(|&i| frame.vehicles[i as usize].id).collect()
+        };
+        assert_eq!(ids(&a, &base_view), (1..=11).chain([me]).collect::<Vec<_>>());
+        assert_eq!(cars(&a, &base_view), vec![500, 501]);
+        let base = Baseline {
+            number: 0,
+            anchor: a.players[me_a as usize].pos,
+            frame: a,
+            view: base_view,
+        };
+        // Player 0 and vehicle 400 join in front of everything: every index
+        // of the base view moves up by one, so every guess is wrong.
+        let b = frame(1, 0..=100, &[400, 500, 501]);
+        let me_b = b.player_index(me).unwrap();
+        let view_b = b.view(me_b, &limits, Some(&base), false, &mut scratch);
+        assert_eq!(ids(&b, &view_b), (1..=11).chain([me]).collect::<Vec<_>>());
+        assert_eq!(cars(&b, &view_b), vec![400, 500, 501]);
+        // Without a base the newcomer takes the far end's slot.
+        let plain = b.view(me_b, &limits, None, false, &mut scratch);
+        assert_eq!(ids(&b, &plain), (0..=10).chain([me]).collect::<Vec<_>>());
     }
 }

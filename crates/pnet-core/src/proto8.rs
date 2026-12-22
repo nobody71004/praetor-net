@@ -93,6 +93,12 @@ pub fn welcome_with_peers(
 }
 
 pub fn player_input(input: &Input) -> Vec<u8> {
+    player_input_look(input, 0, 0)
+}
+
+/// A player input that also carries the character hash and model, as the
+/// game sends them, so other game clients can draw the body.
+pub fn player_input_look(input: &Input, character_hash: u32, model: u64) -> Vec<u8> {
     bincode::serialize(&ClientMessage::Player(PlayerInput {
         seq: input.seq,
         position: to_game_position([input.x, input.y, input.z]),
@@ -105,8 +111,8 @@ pub fn player_input(input: &Input) -> Vec<u8> {
         flags: input.flags,
         vehicle_id: 0,
         seat: 0,
-        character_hash: 0,
-        model: 0,
+        character_hash,
+        model,
     }))
     .expect("bincode of Player cannot fail")
 }

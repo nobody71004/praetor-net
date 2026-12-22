@@ -4,7 +4,7 @@
 //! checks, and one 20 Hz snapshot pass. Nodes shard by UDP port or source
 //! address (SO_REUSEPORT on Linux); a single shard carries 8,192 sessions.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
@@ -13,8 +13,8 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::game_backend::{AppFrame, GameBackend};
-use crate::inbox::Inbox;
+use crate::game_backend::{AppFrame, GameBackend, JOIN_PENDING};
+use crate::inbox::{Inbox, Packet};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -107,10 +107,27 @@ fn process_cpu_seconds() -> Option<f64> {
 
 pub const DEFAULT_PORT: u16 = 39400;
 pub const SESSION_IDLE_MS: u64 = 20_000;
+/// A round of the packet loop longer than this is the server's own delay (`forgive_own_stall`).
+const STALL_MS: u64 = 250;
+/// Packets one round reads at least before it leaves any out.
+const MIN_ROUND_PACKETS: usize = 1_024;
+/// Closed sessions with a log line of their own in one housekeeping round.
+const CLOSE_LINES: usize = 20;
 /// How long a join may wait (`GameBackend::join_retry_ms`). A client gives up after
-/// `client::JOIN_TIMEOUT_MS` (12 s): the reason must reach it before that.
+/// `client::JOIN_TIMEOUT_MS` (12 s until 0.10.8): the reason must reach it before that.
 const JOIN_WAIT_MS: u64 = 8_000;
 const JOIN_RETRY_MS: u64 = 500;
+/// How soon a join the backend is still working on (`JOIN_PENDING`) is asked
+/// for again. A cluster gateway answers it from its zone in a few ms.
+const JOIN_PENDING_RETRY_MS: u64 = 15;
+/// And once it has waited for this long: thousands are waiting, and asking for
+/// all of them every 15 ms would take the time their answers need.
+const JOIN_PENDING_SLOW_AFTER_MS: u64 = 300;
+const JOIN_PENDING_SLOW_RETRY_MS: u64 = 120;
+/// How long a join the backend is still working on (`JOIN_PENDING`) may wait:
+/// just under the client's `client::JOIN_TIMEOUT_MS`, so the answer or the
+/// reason still reaches it.
+const JOIN_PENDING_WAIT_MS: u64 = 23_000;
 pub const PENDING_TTL_MS: u64 = 10_000;
 const SOCKET_BUFFER: usize = 16 * 1024 * 1024;
 
@@ -164,6 +181,8 @@ pub struct ServerConfig {
     /// Full authoritative game core. When set, protocol-8 messages go to it
     /// instead of the small built-in world.
     pub backend: Option<Arc<dyn GameBackend>>,
+    /// Share the UDP port with other servers of this process (Linux).
+    pub shared_port: bool,
     /// Set by the process signal handler to stop the loop cleanly.
     pub shutdown: Option<Arc<AtomicBool>>,
     /// Optional sink rendered at the loopback `/metrics` endpoint.
@@ -214,6 +233,7 @@ impl Default for ServerConfig {
             state_v10: true,
             state_limits: StateLimits::default(),
             backend: None,
+            shared_port: false,
             shutdown: None,
             metrics: None,
             priority_snapshots: false,
@@ -310,6 +330,9 @@ pub struct ServerReport {
     /// most that ever waited for it.
     pub recv_dropped: u64,
     pub recv_queue_peak: usize,
+    /// Packets left out unread because the packet loop was behind: only the
+    /// newest ones of each player were read.
+    pub packets_shed: u64,
     pub reliable_sent: u64,
     pub reliable_retransmits: u64,
     pub world_players: usize,
@@ -420,6 +443,42 @@ struct LoopTime {
     idle: Duration,
 }
 
+/// Thin out packets that waited too long: of every player only the newest
+/// `keep` state packets and the newest confirmation stay, with everything that
+/// has to arrive (reliable messages, handshakes, address checks). Positions
+/// are whole and acknowledgements are cumulative, so an older one says nothing
+/// the newer one does not. Costs about 0.1 us a packet, where reading one
+/// costs 5-20. Returns how many went.
+fn shed(batch: &mut Vec<Packet>, keep: u8) -> usize {
+    let before = batch.len();
+    let mut seen: HashMap<u32, (u8, bool)> = HashMap::with_capacity(before / 4);
+    let mut stay = vec![true; before];
+    for (index, packet) in batch.iter().enumerate().rev() {
+        let data = &packet.data;
+        if data.len() >= 4 && &data[..4] == b"PNET" {
+            continue;
+        }
+        let Some(header) = Header::decode(data) else {
+            stay[index] = false;
+            continue;
+        };
+        let (states, confirmed) = seen.entry(header.conn).or_insert((0, false));
+        match header.ty {
+            TYPE_DATA if *states >= keep => stay[index] = false,
+            TYPE_DATA => *states += 1,
+            TYPE_REL_ACK if *confirmed => stay[index] = false,
+            TYPE_REL_ACK => *confirmed = true,
+            _ => {}
+        }
+    }
+    let mut index = 0;
+    batch.retain(|_| {
+        index += 1;
+        stay[index - 1]
+    });
+    before - batch.len()
+}
+
 /// The shares of `LoopTime`, in percent.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
 pub struct LoopPercent {
@@ -515,10 +574,15 @@ struct PassStats {
     compressed: u64,
     prioritized: u64,
     state10: State10Report,
+    /// `sendmmsg` calls and the datagrams they carried (`SendBatch`).
+    send_calls: u64,
+    batched: u64,
 }
 
 impl PassStats {
     fn add(&mut self, other: &PassStats) {
+        self.send_calls += other.send_calls;
+        self.batched += other.batched;
         self.sent += other.sent;
         self.bytes += other.bytes;
         self.errors += other.errors;
@@ -586,6 +650,12 @@ struct Counters {
     bytes_in: u64,
     bytes_out: u64,
     snapshots_sent: u64,
+    /// Snapshot datagrams sent through `SendBatch`, and its system calls.
+    batched_datagrams: u64,
+    batched_calls: u64,
+    /// `recvmmsg` calls of the receive thread and the datagrams they read.
+    recv_calls: u64,
+    recv_datagrams: u64,
     inputs: u64,
     violations: u64,
     violation_reasons: ViolationReasons,
@@ -593,6 +663,8 @@ struct Counters {
     recv_errors: u64,
     recv_dropped: u64,
     recv_queue_peak: usize,
+    /// Packets left out unread because the loop was behind (`shed`).
+    packets_shed: u64,
     sessions_peak: usize,
     priority_snapshots: u64,
     reliable_overflow_closed: u64,
@@ -674,10 +746,51 @@ pub struct Server {
     /// Sessions in `slots`, so a join does not count all 8,192.
     live_sessions: usize,
     next_drop_log_ms: u64,
+    /// Joins that worked after a wait since the last housekeeping, and the longest wait in ms. One line a second,
+    /// not one for each player: 30,000 joins at once wrote 30,000 lines from the packet loop.
+    waited_joins: (u32, u64),
+    /// When the last round of the packet loop began.
+    round_ms: u64,
+    /// Smoothed cost of one packet in the packet loop, in microseconds.
+    packet_cost_us: f64,
+    next_shed_log_ms: u64,
     /// Slot of every backend player, see `slot_of_player`.
     player_slots: HashMap<u64, u32>,
     /// Slots with a `waiting_hello`.
     waiting_joins: Vec<u32>,
+    /// The snapshot pass's threads besides the packet loop, started at the
+    /// first pass that needs them, and one worker state per thread.
+    snapshot_pool: Option<crate::pool::Pool>,
+    snapshot_workers: Vec<Mutex<Worker>>,
+    /// The earliest retry time in `waiting_joins`: the loop runs thousands of
+    /// times a second and 30,000 joins can wait at once during a ramp.
+    next_join_retry_ms: u64,
+}
+
+/// Several servers of one process can take the same UDP port on Linux. The
+/// kernel sends all packets of one client address to the same one of them, so
+/// a client only needs one address for a cluster of any size.
+pub fn can_share_port() -> bool {
+    cfg!(target_os = "linux")
+}
+
+fn bind_udp(addr: SocketAddr, shared: bool) -> Result<UdpSocket> {
+    if !shared {
+        return Ok(UdpSocket::bind(addr)?);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let socket = socket2::Socket::new(
+            socket2::Domain::for_address(addr),
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )?;
+        socket.set_reuse_port(true)?;
+        socket.bind(&addr.into())?;
+        Ok(socket.into())
+    }
+    #[cfg(not(target_os = "linux"))]
+    bail!("only Linux can share one UDP port between several servers");
 }
 
 impl Server {
@@ -698,7 +811,7 @@ impl Server {
             Some(shard_cfg) => Some(crate::shard::ShardLink::start(shard_cfg)?),
             None => None,
         };
-        let socket = UdpSocket::bind(addr)?;
+        let socket = bind_udp(addr, cfg.shared_port)?;
         let sref = SockRef::from(&socket);
         let _ = sref.set_recv_buffer_size(SOCKET_BUFFER);
         let _ = sref.set_send_buffer_size(SOCKET_BUFFER);
@@ -819,7 +932,12 @@ impl Server {
         let max_sessions = cfg.max_sessions.min(SLOT_COUNT).max(1);
         let players = Arc::new(AtomicU32::new(0));
         if let Some(heartbeat) = cfg.heartbeat.clone() {
-            spawn_heartbeat(heartbeat, players.clone(), max_sessions as u32);
+            spawn_heartbeat(
+                heartbeat,
+                players.clone(),
+                max_sessions as u32,
+                cfg.backend.clone(),
+            );
         }
         let mut free: Vec<u32> = (0..max_sessions as u32).collect();
         free.reverse();
@@ -827,10 +945,10 @@ impl Server {
         slots.truncate(SLOT_COUNT);
 
         if !cfg.quiet {
-            println!(
+            crate::line::status(format!(
                 "pnet-server listening on {local} protocol={:?} sessions={max_sessions} tick={}Hz snap={}Hz",
                 cfg.protocol, cfg.tick_hz, cfg.snapshot_hz
-            );
+            ));
         }
 
         Ok(Self {
@@ -890,8 +1008,15 @@ impl Server {
             start_cpu_secs: process_cpu_seconds(),
             live_sessions: 0,
             next_drop_log_ms: 0,
+            waited_joins: (0, 0),
+            round_ms: 0,
+            packet_cost_us: 5.0,
+            next_shed_log_ms: 0,
             player_slots: HashMap::new(),
             waiting_joins: Vec::new(),
+            snapshot_pool: None,
+            snapshot_workers: Vec::new(),
+            next_join_retry_ms: 0,
         })
     }
 
@@ -913,23 +1038,16 @@ impl Server {
                 break;
             }
             let now = self.now_ms();
-            let mut received = 0usize;
+            self.forgive_own_stall(now);
             // Everything that waited, but not what arrives meanwhile: that would
             // starve the snapshot pass. A fixed number per round is worse on a
             // full server: the queue then stays full, every packet is old, and
-            // the flow control takes the delay for a bad link.
-            let batch = inbox.waiting();
-            while received < batch {
-                let Some(mut packet) = inbox.next() else {
-                    break;
-                };
-                received += 1;
-                self.counters.packets_in += 1;
-                self.counters.bytes_in += packet.data.len() as u64;
-                self.handle(&mut packet.data, packet.from, now);
-            }
+            // the flow control takes the delay for a bad link. What does not fit
+            // in the time of two snapshots is thinned out first (`shed`).
+            let received = self.read_packets(&inbox, now);
             self.counters.recv_errors = inbox.errors();
             self.counters.recv_queue_peak = inbox.peak();
+            (self.counters.recv_calls, self.counters.recv_datagrams) = inbox.batches();
             let dropped = inbox.dropped();
             if dropped > self.counters.recv_dropped && now >= self.next_drop_log_ms {
                 self.next_drop_log_ms = now + 10_000;
@@ -989,7 +1107,7 @@ impl Server {
                 }
                 self.next_sweep_ms = now + 1000;
             }
-            if !self.waiting_joins.is_empty() {
+            if !self.waiting_joins.is_empty() && now >= self.next_join_retry_ms {
                 self.retry_waiting_joins(now);
             }
             if now >= self.next_house_ms {
@@ -1026,7 +1144,7 @@ impl Server {
         }
         let report = self.report();
         if !self.cfg.quiet {
-            println!("{}", serde_json::to_string(&report)?);
+            crate::line::status(serde_json::to_string(&report)?);
         }
         if let Some(path) = &self.cfg.report {
             std::fs::write(path, serde_json::to_string_pretty(&report)?)?;
@@ -1076,6 +1194,77 @@ impl Server {
         }
     }
 
+    /// A round of the loop that took long was this server's fault: what the
+    /// players sent lay in the queue, or was refused because it was full. The
+    /// time does not count against anybody's "silent" or "not confirming". On
+    /// 22 December 2026 a gateway that stood still for a while ended 12,855 of
+    /// 30,000 sessions for it.
+    fn forgive_own_stall(&mut self, now: u64) {
+        let round = now.saturating_sub(self.round_ms);
+        self.round_ms = now;
+        if round <= STALL_MS {
+            return;
+        }
+        for session in self.slots.iter_mut().flatten() {
+            session.forgive(round - STALL_MS, now);
+        }
+    }
+
+    /// Read what waits in the queue. Returns how many packets that were.
+    fn read_packets(&mut self, inbox: &Inbox, now: u64) -> usize {
+        let waiting = inbox.waiting();
+        if waiting == 0 {
+            return 0;
+        }
+        let started = Instant::now();
+        let period_ms = 1000.0 / f64::from(self.cfg.snapshot_hz.max(1));
+        let affordable = ((2.0 * period_ms * 1000.0 / self.packet_cost_us) as usize).max(MIN_ROUND_PACKETS);
+        let mut read = 0usize;
+        if waiting <= affordable {
+            while read < waiting {
+                let Some(mut packet) = inbox.next() else {
+                    break;
+                };
+                read += 1;
+                self.counters.packets_in += 1;
+                self.counters.bytes_in += packet.data.len() as u64;
+                self.handle(&mut packet.data, packet.from, now);
+            }
+        } else {
+            let mut batch = Vec::with_capacity(waiting);
+            while batch.len() < waiting {
+                let Some(packet) = inbox.next() else {
+                    break;
+                };
+                batch.push(packet);
+            }
+            let keep = (affordable / self.live_sessions.max(1)).clamp(1, 255) as u8;
+            let shed = shed(&mut batch, keep);
+            self.counters.packets_shed += shed as u64;
+            if shed > 0 && now >= self.next_shed_log_ms {
+                self.next_shed_log_ms = now + 10_000;
+                tracing::warn!(
+                    waiting,
+                    shed,
+                    keep,
+                    packet_cost_us = format_args!("{:.1}", self.packet_cost_us),
+                    "more packets than this server can read in time: only the newest of each player count"
+                );
+            }
+            for packet in &mut batch {
+                read += 1;
+                self.counters.packets_in += 1;
+                self.counters.bytes_in += packet.data.len() as u64;
+                self.handle(&mut packet.data, packet.from, now);
+            }
+        }
+        if read >= 64 {
+            let cost = started.elapsed().as_secs_f64() * 1e6 / read as f64;
+            self.packet_cost_us += (cost - self.packet_cost_us) * 0.2;
+        }
+        read
+    }
+
     fn report(&self) -> ServerReport {
         let flow = self.flow_averages();
         ServerReport {
@@ -1113,6 +1302,7 @@ impl Server {
             recv_errors: self.counters.recv_errors,
             recv_dropped: self.counters.recv_dropped,
             recv_queue_peak: self.counters.recv_queue_peak,
+            packets_shed: self.counters.packets_shed,
             reliable_sent: self
                 .slots
                 .iter()
@@ -1437,10 +1627,25 @@ impl Server {
             "packets_out": self.counters.packets_out,
             "recv_dropped": self.counters.recv_dropped,
             "recv_queue_peak": self.counters.recv_queue_peak,
+            "packets_shed": self.counters.packets_shed,
             "mbps_in": (self.counters.bytes_in as f64 * 8.0 / 1e6 / (now as f64 / 1000.0).max(0.001)),
             "mbps_out": (self.counters.bytes_out as f64 * 8.0 / 1e6 / (now as f64 / 1000.0).max(0.001)),
             "inputs": self.counters.inputs,
             "snapshots": self.counters.snapshots_sent,
+            "recv_batch": {
+                "datagrams": self.counters.recv_datagrams,
+                "calls": self.counters.recv_calls,
+                "per_call": (self.counters.recv_datagrams as f64
+                    / self.counters.recv_calls.max(1) as f64
+                    * 10.0).round() / 10.0,
+            },
+            "send_batch": {
+                "datagrams": self.counters.batched_datagrams,
+                "calls": self.counters.batched_calls,
+                "per_call": (self.counters.batched_datagrams as f64
+                    / self.counters.batched_calls.max(1) as f64
+                    * 10.0).round() / 10.0,
+            },
             "cpu_pct": (cpu_pct * 10.0).round() / 10.0,
             "snapshot_lag_ms": self.snapshot_lag_last_ms,
             "snapshot_pass_ms": self.snapshot_pass_last_ms,
@@ -1471,7 +1676,7 @@ impl Server {
             "flow_paced_window": paced.1,
             "state10": state10,
         });
-        println!("{status}");
+        crate::line::status(status.to_string());
         self.status_loop_time = self.loop_time;
         self.status_last_ms = now;
         self.status_last_tick = self.current_tick();
@@ -1549,11 +1754,13 @@ impl Server {
                 let _ = session.send_plain_to(&self.socket, TYPE_PATH_CHALLENGE, addr, &nonce, now);
                 return;
             }
-            session.last_seen_ms = now;
-            session.bytes_in += data.len() as u64;
+            // Only what the player's key opens counts: a forged packet with their
+            // address must not keep a dead session alive.
             let Some((header, plain_len)) = session.rx.open(data) else {
                 return;
             };
+            session.last_seen_ms = now;
+            session.bytes_in += data.len() as u64;
             session.last_send_ms = now;
             session.flow.on_feedback(peer_ack, peer_ack_bits, now);
             let ty = header.ty;
@@ -1835,7 +2042,10 @@ impl Server {
             self.counters.join_us_max = self.counters.join_us_max.max(join_us);
             if let Some(session) = self.slots[slot as usize].as_mut() {
                 if let Some((_, since, _)) = session.waiting_hello.take() {
-                    tracing::info!(name, waited_ms = now.saturating_sub(since), "join worked after a wait");
+                    let waited_ms = now.saturating_sub(since);
+                    tracing::debug!(name, waited_ms, "join worked after a wait");
+                    self.waited_joins.0 += 1;
+                    self.waited_joins.1 = self.waited_joins.1.max(waited_ms);
                 }
             }
             if ticket.welcome.len() > crate::session::MAX_RELIABLE_BODY {
@@ -1896,19 +2106,36 @@ impl Server {
             return false;
         };
         let since = session.waiting_hello.take().map(|(_, since, _)| since);
-        let wait = backend.join_retry_ms(reason).min(JOIN_WAIT_MS);
+        let pending = reason == JOIN_PENDING;
+        // A join the backend is still working on may wait almost as long as
+        // the client does: a 30,000-player ramp queues thousands at once.
+        let limit = if pending { JOIN_PENDING_WAIT_MS } else { JOIN_WAIT_MS };
+        let wait = backend.join_retry_ms(reason).min(limit);
         if wait <= now.saturating_sub(since.unwrap_or(now)) {
             return false;
         }
         if since.is_none() {
-            tracing::info!(slot, "join waits: {reason}");
+            if pending {
+                tracing::debug!(slot, "join waits: {reason}");
+            } else {
+                tracing::info!(slot, "join waits: {reason}");
+            }
             self.waiting_joins.push(slot);
         }
-        session.waiting_hello = Some((body.to_vec(), since.unwrap_or(now), now + JOIN_RETRY_MS));
+        let waited = now.saturating_sub(since.unwrap_or(now));
+        let retry = match pending {
+            true if waited < JOIN_PENDING_SLOW_AFTER_MS => JOIN_PENDING_RETRY_MS,
+            true => JOIN_PENDING_SLOW_RETRY_MS,
+            false => JOIN_RETRY_MS,
+        };
+        session.waiting_hello = Some((body.to_vec(), since.unwrap_or(now), now + retry));
+        self.next_join_retry_ms = self.next_join_retry_ms.min(now + retry);
         true
     }
 
     fn retry_waiting_joins(&mut self, now: u64) {
+        let mut still = Vec::with_capacity(self.waiting_joins.len());
+        let mut next = u64::MAX;
         for slot in std::mem::take(&mut self.waiting_joins) {
             let due = match self.slots[slot as usize]
                 .as_ref()
@@ -1921,13 +2148,25 @@ impl Server {
             if let Some(body) = due {
                 self.on_hello(slot, &body, now);
             }
-            let waits = self.slots[slot as usize]
+            if let Some((_, _, at)) = self.slots[slot as usize]
                 .as_ref()
-                .is_some_and(|session| session.waiting_hello.is_some());
-            if waits && !self.waiting_joins.contains(&slot) {
-                self.waiting_joins.push(slot);
+                .and_then(|session| session.waiting_hello.as_ref())
+            {
+                still.push(slot);
+                next = next.min(*at);
             }
         }
+        // `contains` per slot here made a ramp quadratic: 7,500 waiting joins
+        // on one front cost 56 million comparisons a loop.
+        let added = std::mem::take(&mut self.waiting_joins);
+        if !added.is_empty() {
+            still.extend(added);
+            still.sort_unstable();
+            still.dedup();
+            next = 0;
+        }
+        self.waiting_joins = still;
+        self.next_join_retry_ms = next;
     }
 
     fn reject_join(&mut self, slot: u32, reason: &str, now: u64) {
@@ -2781,39 +3020,63 @@ impl Server {
             server_ms,
             world_snapshot: self.world_snapshot,
         };
-        let mut total = PassStats::default();
-        if threads == 1 {
-            let mut worker = Worker::default();
-            send_chunk(&pass, &mut live, &mut worker);
-            total = worker.stats;
+        // One worker state per thread, kept across passes: its buffers (the
+        // plain text, the view scratch, a 77 KB send batch) are not
+        // allocated again 20 times a second.
+        let helpers = self.cfg.snapshot_threads.clamp(1, 32) - 1;
+        while self.snapshot_workers.len() < helpers + 1 {
+            self.snapshot_workers.push(Mutex::new(Worker::default()));
+        }
+        let total = if threads == 1 {
+            let worker = self.snapshot_workers[0]
+                .get_mut()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            send_chunk(&pass, &mut live, worker);
+            std::mem::take(&mut worker.stats)
         } else {
+            // Persistent threads (`Pool`): 0.10.7 started 15 threads per pass
+            // and ended them after it.
+            let pool = self
+                .snapshot_pool
+                .get_or_insert_with(|| crate::pool::Pool::new(helpers, "pnet-snapshot"));
+            let workers = &self.snapshot_workers;
             // Workers take the next few sessions when they are done with the
             // last ones. With one fixed share each, the pass took as long as
             // the worker that the system gave the least time.
             let shares = Mutex::new(live.chunks_mut(SESSIONS_PER_SHARE));
+            let totals = Mutex::new(PassStats::default());
             let work = || {
-                let mut worker = Worker::default();
+                // As many worker states as threads: one is always free.
+                let Some(mut worker) = workers.iter().find_map(|worker| worker.try_lock().ok())
+                else {
+                    return;
+                };
                 loop {
                     // Not `while let`: that would hold the lock while sending.
-                    let share = shares.lock().expect("a sender panicked").next();
+                    let share = shares
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .next();
                     let Some(share) = share else {
-                        return worker.stats;
+                        break;
                     };
                     send_chunk(&pass, share, &mut worker);
                 }
+                let stats = std::mem::take(&mut worker.stats);
+                totals
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .add(&stats);
             };
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = (1..threads).map(|_| scope.spawn(&work)).collect();
-                total = work();
-                for handle in handles {
-                    total.add(&handle.join().expect("sender panicked"));
-                }
-            });
-        }
+            pool.run(&work);
+            totals.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner())
+        };
         self.counters.priority_snapshots += total.prioritized;
         self.counters.packets_out += total.sent;
         self.counters.bytes_out += total.bytes;
         self.counters.snapshots_sent += total.sent;
+        self.counters.batched_datagrams += total.batched;
+        self.counters.batched_calls += total.send_calls;
         self.counters.send_errors += total.errors;
         self.counters.delta_snapshots += total.deltas;
         self.counters.compressed_snapshots += total.compressed;
@@ -2855,6 +3118,7 @@ impl Server {
         }
         let mut stale_slots = Vec::new();
         let mut stale_players = Vec::new();
+        let mut closed: BTreeMap<&'static str, u32> = BTreeMap::new();
         for slot in 0..self.slots.len() {
             let overflow = self.slots[slot].as_ref().and_then(|s| {
                 // A join wave delays the server's own packet loop, so a Welcome
@@ -2907,15 +3171,18 @@ impl Server {
                 self.counters.retired_interest.add(&interest.stats);
             }
             self.live_sessions = self.live_sessions.saturating_sub(1);
-            tracing::info!(
-                player = session.player_id,
-                joined = session.joined,
-                addr = %session.addr,
-                seconds = now.saturating_sub(session.created_ms) / 1000,
-                silent_ms = now.saturating_sub(session.last_seen_ms),
-                unconfirmed = session.rel_tx.pending(),
-                "session closed: {reason}"
-            );
+            *closed.entry(reason).or_insert(0u32) += 1;
+            if stale_slots.len() < CLOSE_LINES {
+                tracing::info!(
+                    player = session.player_id,
+                    joined = session.joined,
+                    addr = %session.addr,
+                    seconds = now.saturating_sub(session.created_ms) / 1000,
+                    silent_ms = now.saturating_sub(session.last_seen_ms),
+                    unconfirmed = session.rel_tx.pending(),
+                    "session closed: {reason}"
+                );
+            }
             stale_slots.push(session.slot);
             if session.joined {
                 stale_players.push(session.player_id);
@@ -2924,6 +3191,9 @@ impl Server {
                 self.player_slots.remove(&session.player_id);
             }
             self.push_free(session.slot);
+        }
+        if stale_slots.len() > CLOSE_LINES {
+            tracing::info!(sessions = stale_slots.len(), ?closed, "sessions closed; the first {CLOSE_LINES} are above");
         }
         if !stale_slots.is_empty() {
             if let Some(backend) = self.backend.clone() {
@@ -2941,6 +3211,10 @@ impl Server {
                     self.broadcast_event(event, now);
                 }
             }
+        }
+        let (waited, longest_ms) = std::mem::take(&mut self.waited_joins);
+        if waited > 0 {
+            tracing::info!(joins = waited, longest_ms, "joins worked after a wait");
         }
         self.recent
             .retain(|_, (_, created)| now.saturating_sub(*created) <= PENDING_TTL_MS);
@@ -3016,6 +3290,8 @@ struct Worker {
     scratch: Scratch,
     candidates: Vec<crate::interest::Candidate>,
     stats: PassStats,
+    /// Protocol 10 snapshots, sent many per system call.
+    batch: crate::sendbatch::SendBatch,
 }
 
 /// The bincode variant index of `ServerMessage::NpcSnapshot`.
@@ -3052,6 +3328,7 @@ fn send_chunk(pass: &Pass, sessions: &mut [(u32, &mut Session)], worker: &mut Wo
         scratch,
         candidates,
         stats,
+        batch,
     } = worker;
     for (slot, session) in sessions.iter_mut() {
         let slot = *slot;
@@ -3214,7 +3491,7 @@ fn send_chunk(pass: &Pass, sessions: &mut [(u32, &mut Session)], worker: &mut Wo
                     one.delta_bytes += plain.len() as u64;
                 }
                 was_delta = !encoded.keyframe;
-                send_payload(session, sock, plain, now)
+                send_payload_into(session, Some(&mut *batch), sock, plain, now)
             }
             Protocol::Game if backend.is_some() => {
                 if !session.flow.try_snapshot(now) {
@@ -3271,6 +3548,15 @@ fn send_chunk(pass: &Pass, sessions: &mut [(u32, &mut Session)], worker: &mut Wo
                 tracing::debug!(player = session.player_id, %error, "snapshot send failed");
             }
         }
+    }
+    batch.flush(sock);
+    let flushed = batch.take_totals();
+    stats.send_calls += flushed.calls;
+    stats.batched += flushed.sent + flushed.failed;
+    if flushed.failed > 0 {
+        // Counted as sent when queued; the kernel refused them.
+        stats.errors += flushed.failed;
+        stats.sent = stats.sent.saturating_sub(flushed.failed);
     }
 }
 
@@ -3365,9 +3651,24 @@ fn send_payload(
     framed: &[u8],
     now_ms: u64,
 ) -> io::Result<usize> {
+    send_payload_into(session, None, sock, framed, now_ms)
+}
+
+/// `send_payload`, queueing the datagrams in `batch` when there is one.
+fn send_payload_into(
+    session: &mut Session,
+    mut batch: Option<&mut crate::sendbatch::SendBatch>,
+    sock: &UdpSocket,
+    framed: &[u8],
+    now_ms: u64,
+) -> io::Result<usize> {
     use crate::packet::MAX_PLAIN;
+    let mut send = |session: &mut Session, plain: &[u8]| match batch.as_deref_mut() {
+        Some(batch) => session.queue_plain(batch, sock, TYPE_DATA, plain, now_ms),
+        None => session.send_plain(sock, TYPE_DATA, plain, now_ms),
+    };
     if framed.len() <= MAX_PLAIN {
-        return session.send_plain(sock, TYPE_DATA, framed, now_ms);
+        return send(session, framed);
     }
     let chunk = MAX_PLAIN - proto::FRAG_HDR;
     let count = framed.len().div_ceil(chunk);
@@ -3392,7 +3693,7 @@ fn send_payload(
             &framed[from..to],
             &mut packet,
         );
-        total += session.send_plain(sock, TYPE_DATA, &packet, now_ms)?;
+        total += send(session, &packet)?;
     }
     Ok(total)
 }
@@ -3403,7 +3704,12 @@ fn pnet_core_protocol_version() -> u16 {
 
 /// Publish this server to the master registry. Failures are logged, never
 /// fatal: a master outage must not stop the game server.
-fn spawn_heartbeat(mut heartbeat: HeartbeatConfig, players: Arc<AtomicU32>, max_players: u32) {
+fn spawn_heartbeat(
+    mut heartbeat: HeartbeatConfig,
+    players: Arc<AtomicU32>,
+    max_players: u32,
+    backend: Option<Arc<dyn GameBackend>>,
+) {
     thread::spawn(move || {
         let interval = Duration::from_secs(heartbeat.interval_secs.max(10));
         let auto_address = heartbeat.address.is_none();
@@ -3448,7 +3754,11 @@ fn spawn_heartbeat(mut heartbeat: HeartbeatConfig, players: Arc<AtomicU32>, max_
                     }
                 }
             }
-            let count = players.load(Ordering::Relaxed);
+            // A gateway with several UDP fronts publishes the whole cluster.
+            let (count, max_players) = backend
+                .as_ref()
+                .and_then(|backend| backend.population())
+                .unwrap_or((players.load(Ordering::Relaxed), max_players));
             let result = heartbeat_once(&heartbeat, count, max_players);
             let address = heartbeat.address.as_deref().unwrap_or("");
             match (&result, last_ok) {
@@ -3656,6 +3966,44 @@ mod tests {
         );
         session.joined = true;
         session
+    }
+
+    fn wire(conn: u32, ty: u8, seq: u32) -> Packet {
+        let mut data = Header { ty, conn, epoch: 0, seq, ack: 0, ack_bits: 0 }.encode().to_vec();
+        data.extend_from_slice(&[0u8; 32]);
+        Packet { data, from: "127.0.0.1:9".parse().unwrap() }
+    }
+
+    #[test]
+    fn a_crowded_queue_keeps_the_newest_of_each_player() {
+        let mut batch = Vec::new();
+        for seq in 0..10 {
+            for conn in 1..=3 {
+                batch.push(wire(conn, TYPE_DATA, seq));
+            }
+            batch.push(wire(1, TYPE_REL_ACK, 100 + seq));
+        }
+        batch.insert(4, wire(2, TYPE_REL, 50));
+        let mut init = b"PNET".to_vec();
+        init.extend_from_slice(&[2, 1, 0, 0]);
+        batch.insert(0, Packet { data: init, from: "127.0.0.1:10".parse().unwrap() });
+        batch.insert(1, Packet { data: vec![1, 2], from: "127.0.0.1:11".parse().unwrap() });
+        let before = batch.len();
+        let gone = shed(&mut batch, 2);
+        assert_eq!(before - gone, batch.len());
+        assert_eq!(&batch[0].data[..4], b"PNET", "handshakes stay");
+        let left: Vec<(u32, u8, u32)> = batch[1..]
+            .iter()
+            .map(|packet| Header::decode(&packet.data).unwrap())
+            .map(|header| (header.conn, header.ty, header.seq))
+            .collect();
+        assert_eq!(left[0], (2, TYPE_REL, 50), "what has to arrive stays, and first");
+        for conn in 1..=3 {
+            let seqs: Vec<u32> = left.iter().filter(|p| p.0 == conn && p.1 == TYPE_DATA).map(|p| p.2).collect();
+            assert_eq!(seqs, [8, 9], "the newest two of player {conn}, in order");
+        }
+        let acks: Vec<u32> = left.iter().filter(|p| p.1 == TYPE_REL_ACK).map(|p| p.2).collect();
+        assert_eq!(acks, [109]);
     }
 
     #[test]

@@ -560,10 +560,19 @@ fn account_character_survives_crossing_zones_and_reconnect() {
         wait_welcome(&mut returned, Duration::from_secs(10)).as_deref(),
         Some("Cluster Account Test")
     );
+    // Like the game: it stands at the saved position and says so.
+    let returned_at = Instant::now();
+    let mut seq = 1;
     let again = wait(
         "the returned character on zone 2",
         Duration::from_secs(10),
         || {
+            seq += 1;
+            returned.send_raw_data(
+                KIND_PLAYER8,
+                &bincode::serialize(&player_input(seq, 102.0)).unwrap(),
+            );
+            returned.tick(returned_at.elapsed().as_millis() as u64);
             let row = player_on(admin_two, &player)?;
             (row["balance"].as_i64() == Some(750)).then_some(row)
         },

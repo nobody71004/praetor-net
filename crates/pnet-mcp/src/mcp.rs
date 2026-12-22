@@ -168,8 +168,205 @@ impl McpServer {
                     .map_err(|error| error.to_string())
             }
             "pnet_maintenance" => self.maintenance(arguments),
+            "pnet_server_status" => self
+                .admin
+                .get("/v1/status")
+                .map_err(|error| error.to_string()),
+            "pnet_player_detail" => self.player_detail(arguments),
+            "pnet_grant" => {
+                let id = required_id(arguments)?;
+                let amount = arguments
+                    .get("amount")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| "amount (non-zero integer) is required".to_string())?;
+                if amount == 0 || !(-1_000_000..=1_000_000).contains(&amount) {
+                    return Err("amount must be between -1000000 and 1000000".to_string());
+                }
+                self.require_write()?;
+                self.admin
+                    .post(
+                        &format!("/v1/players/{id}/grant"),
+                        json!({"amount": amount, "reason": optional_reason(arguments)}),
+                    )
+                    .map_err(|error| error.to_string())
+            }
+            "pnet_world_time" => {
+                let hour = arguments
+                    .get("hour")
+                    .and_then(Value::as_u64)
+                    .filter(|hour| *hour <= 23)
+                    .ok_or_else(|| "hour (0-23) is required".to_string())?;
+                let minute = arguments
+                    .get("minute")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                if minute > 59 {
+                    return Err("minute must be 0-59".to_string());
+                }
+                self.require_write()?;
+                self.admin
+                    .post(
+                        "/v1/world/time",
+                        json!({"hour": hour, "minute": minute}),
+                    )
+                    .map_err(|error| error.to_string())
+            }
+            "pnet_world_weather" => {
+                let index = arguments
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .filter(|index| *index <= 8)
+                    .ok_or_else(|| "index (0-8) is required".to_string())?;
+                self.require_write()?;
+                self.admin
+                    .post("/v1/world/weather", json!({"index": index}))
+                    .map_err(|error| error.to_string())
+            }
+            "pnet_resources" => self
+                .admin
+                .get("/v1/resources")
+                .map_err(|error| error.to_string()),
+            "pnet_resource" => {
+                let name = arguments
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|name| {
+                        !name.is_empty()
+                            && name.len() <= 32
+                            && name
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                    })
+                    .ok_or_else(|| "name (1-32 letters, digits, _ or -) is required".to_string())?;
+                let action = arguments
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .filter(|action| matches!(*action, "start" | "stop" | "restart"))
+                    .ok_or_else(|| "action must be start, stop or restart".to_string())?;
+                self.require_write()?;
+                self.admin
+                    .post(
+                        &format!("/v1/resources/{name}/{action}"),
+                        json!({"reason": optional_reason(arguments)}),
+                    )
+                    .map_err(|error| error.to_string())
+            }
+            "pnet_vehicle_remove" => {
+                let id = required_id(arguments)?;
+                self.require_write()?;
+                self.admin
+                    .post(
+                        &format!("/v1/vehicles/{id}/remove"),
+                        json!({"reason": optional_reason(arguments)}),
+                    )
+                    .map_err(|error| error.to_string())
+            }
+            "pnet_server_restart" => {
+                self.require_write()?;
+                self.admin
+                    .post("/v1/server/restart", json!({}))
+                    .map_err(|error| error.to_string())
+            }
+            "pnet_server_stop" => {
+                self.require_write()?;
+                self.admin
+                    .post("/v1/server/stop", json!({}))
+                    .map_err(|error| error.to_string())
+            }
+            "pnet_server_start" => {
+                self.require_write()?;
+                self.admin
+                    .post("/v1/server/start", json!({}))
+                    .map_err(|error| error.to_string())
+            }
+            "pnet_characters" => self
+                .admin
+                .get("/v1/characters")
+                .map_err(|error| error.to_string()),
+            "pnet_vehicle_spawn" => {
+                let model = arguments
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|model| {
+                        !model.is_empty()
+                            && model.len() <= 32
+                            && model
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    })
+                    .ok_or_else(|| "model (1-32 letters, digits or _) is required".to_string())?
+                    .to_string();
+                let mut position = serde_json::Map::new();
+                for axis in ["x", "y", "z"] {
+                    if let Some(value) = arguments.get(axis) {
+                        let number = value
+                            .as_f64()
+                            .filter(|number| number.is_finite() && number.abs() <= 100_000.0)
+                            .ok_or_else(|| {
+                                format!("{axis} must be a number between -100000 and 100000")
+                            })?;
+                        position.insert(axis.to_string(), json!(number));
+                    }
+                }
+                self.require_write()?;
+                self.admin
+                    .post(
+                        "/v1/vehicles/spawn",
+                        json!({"model": model, "position": position}),
+                    )
+                    .map_err(|error| error.to_string())
+            }
+            "pnet_economy_transfer" => {
+                let from = arguments
+                    .get("from")
+                    .and_then(Value::as_u64)
+                    .filter(|id| *id > 0)
+                    .ok_or_else(|| "from (positive integer) is required".to_string())?;
+                let to = arguments
+                    .get("to")
+                    .and_then(Value::as_u64)
+                    .filter(|id| *id > 0)
+                    .ok_or_else(|| "to (positive integer) is required".to_string())?;
+                let amount = arguments
+                    .get("amount")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| "amount (positive integer) is required".to_string())?;
+                if amount <= 0 || amount > 1_000_000 {
+                    return Err("amount must be between 1 and 1000000".to_string());
+                }
+                self.require_write()?;
+                self.admin
+                    .post(
+                        "/v1/economy/transfer",
+                        json!({"from": from, "to": to, "amount": amount}),
+                    )
+                    .map_err(|error| error.to_string())
+            }
             _ => Err(format!("unknown tool: {name}")),
         }
+    }
+
+    /// One live player: the admin list entry plus a balance hint from the
+    /// same view. Player addresses are never part of the admin API.
+    fn player_detail(&self, arguments: &Value) -> Result<Value, String> {
+        let id = required_id(arguments)?;
+        let players = self
+            .admin
+            .get("/v1/players")
+            .map_err(|error| error.to_string())?;
+        let Some(player) = players
+            .get("players")
+            .and_then(Value::as_array)
+            .and_then(|list| {
+                list.iter()
+                    .find(|player| player.get("id").and_then(Value::as_u64) == Some(id))
+            })
+            .cloned()
+        else {
+            return Err(format!("player {id} is not online"));
+        };
+        Ok(json!({"ok": true, "player": player}))
     }
 
     fn require_write(&self) -> Result<(), String> {
@@ -461,6 +658,103 @@ fn tool_definitions(read_only: bool) -> Value {
             "inputSchema": object_schema(json!({
                 "enabled": {"type": "boolean"}
             }), json!(["enabled"])),
+        },
+        {
+            "name": "pnet_server_status",
+            "description": "Read the full live status: state (running, stopped, starting), players, vehicles, NPCs, world clock and weather, allowlist mode and the running and available resources.",
+            "inputSchema": object_schema(json!({}), json!([])),
+        },
+        {
+            "name": "pnet_player_detail",
+            "description": "Read one online player: name, health, armor, vehicle, seat, balance, level, XP and admin flag. Call pnet_players for the full list.",
+            "inputSchema": object_schema(json!({
+                "id": {"type": "integer", "minimum": 1}
+            }), json!(["id"])),
+        },
+        {
+            "name": "pnet_grant",
+            "description": "Add or remove money from one online player's balance (live player management). This is a mutating action.",
+            "inputSchema": object_schema(json!({
+                "id": {"type": "integer", "minimum": 1},
+                "amount": {"type": "integer", "minimum": -1000000, "maximum": 1000000},
+                "reason": {"type": "string", "maxLength": 200}
+            }), json!(["id", "amount"])),
+        },
+        {
+            "name": "pnet_world_time",
+            "description": "Set the server world clock to hour:minute (UTC-style 24 h clock of the game world). Every player sees the new time. Mutating action.",
+            "inputSchema": object_schema(json!({
+                "hour": {"type": "integer", "minimum": 0, "maximum": 23},
+                "minute": {"type": "integer", "minimum": 0, "maximum": 59}
+            }), json!(["hour"])),
+        },
+        {
+            "name": "pnet_world_weather",
+            "description": "Set the server weather by index 0-8 (0 clear; the game's own weather order). Every player sees the new weather. Mutating action.",
+            "inputSchema": object_schema(json!({
+                "index": {"type": "integer", "minimum": 0, "maximum": 8}
+            }), json!(["index"])),
+        },
+        {
+            "name": "pnet_resources",
+            "description": "List the Lua/JavaScript resources that are running and the ones on disk that can be started.",
+            "inputSchema": object_schema(json!({}), json!([])),
+        },
+        {
+            "name": "pnet_resource",
+            "description": "Start, stop or restart one resource while players are online. Mutating action.",
+            "inputSchema": object_schema(json!({
+                "name": {"type": "string", "minLength": 1, "maxLength": 32},
+                "action": {"type": "string", "enum": ["start", "stop", "restart"]},
+                "reason": {"type": "string", "maxLength": 200}
+            }), json!(["name", "action"])),
+        },
+        {
+            "name": "pnet_vehicle_remove",
+            "description": "Remove one vehicle from the server; its occupants end up on foot. Mutating action.",
+            "inputSchema": object_schema(json!({
+                "id": {"type": "integer", "minimum": 1},
+                "reason": {"type": "string", "maxLength": 200}
+            }), json!(["id"])),
+        },
+        {
+            "name": "pnet_server_restart",
+            "description": "Restart the game shard: everyone is disconnected, the world is saved and a fresh shard starts. The admin API stays up. Mutating action.",
+            "inputSchema": object_schema(json!({}), json!([])),
+        },
+        {
+            "name": "pnet_server_stop",
+            "description": "Stop the game shard: everyone is disconnected and the world is saved. The process and admin API stay up so pnet_server_start can bring it back. Mutating action.",
+            "inputSchema": object_schema(json!({}), json!([])),
+        },
+        {
+            "name": "pnet_server_start",
+            "description": "Start a stopped game shard again and wait until it accepts players. Mutating action.",
+            "inputSchema": object_schema(json!({}), json!([])),
+        },
+        {
+            "name": "pnet_characters",
+            "description": "List saved player characters from the shard's character store (up to 200).",
+            "inputSchema": object_schema(json!({}), json!([])),
+        },
+        {
+            "name": "pnet_vehicle_spawn",
+            "description": "Spawn one vehicle at a map position from its model key (hex like 6B13B6B43F959856, or decimal). Mutating action.",
+            "inputSchema": object_schema(json!({
+                "model": {"type": "string", "minLength": 1, "maxLength": 32},
+                "x": {"type": "number", "minimum": -100000, "maximum": 100000},
+                "y": {"type": "number", "minimum": -100000, "maximum": 100000},
+                "z": {"type": "number", "minimum": -100000, "maximum": 100000}
+            }), json!(["model"])),
+        },
+        {
+            "name": "pnet_economy_transfer",
+            "description": "Transfer money from one online player to another (1 to 1000000). Mutating action.",
+            "inputSchema": object_schema(json!({
+                "from": {"type": "integer", "minimum": 1},
+                "to": {"type": "integer", "minimum": 1},
+                "amount": {"type": "integer", "minimum": 1, "maximum": 1000000}
+            }), json!(["from", "to", "amount"])),
         }
     ]);
     if !read_only {
@@ -473,7 +767,21 @@ fn tool_definitions(read_only: bool) -> Value {
         .filter(|tool| {
             !matches!(
                 tool["name"].as_str().unwrap_or_default(),
-                "pnet_kick" | "pnet_ban" | "pnet_allow" | "pnet_block" | "pnet_maintenance"
+                "pnet_kick"
+                    | "pnet_ban"
+                    | "pnet_allow"
+                    | "pnet_block"
+                    | "pnet_maintenance"
+                    | "pnet_grant"
+                    | "pnet_world_time"
+                    | "pnet_world_weather"
+                    | "pnet_resource"
+                    | "pnet_vehicle_remove"
+                    | "pnet_server_restart"
+                    | "pnet_server_stop"
+                    | "pnet_server_start"
+                    | "pnet_vehicle_spawn"
+                    | "pnet_economy_transfer"
             )
         })
         .cloned()
@@ -523,6 +831,20 @@ mod tests {
             "pnet_allow",
             "pnet_block",
             "pnet_maintenance",
+            "pnet_server_status",
+            "pnet_player_detail",
+            "pnet_grant",
+            "pnet_world_time",
+            "pnet_world_weather",
+            "pnet_resources",
+            "pnet_resource",
+            "pnet_vehicle_remove",
+            "pnet_server_restart",
+            "pnet_server_stop",
+            "pnet_server_start",
+            "pnet_characters",
+            "pnet_vehicle_spawn",
+            "pnet_economy_transfer",
         ] {
             assert!(names.contains(&expected), "missing {expected}");
         }
@@ -540,17 +862,94 @@ mod tests {
             .filter_map(|tool| tool["name"].as_str())
             .collect();
         assert!(names.contains(&"pnet_audit_tail"));
+        assert!(names.contains(&"pnet_server_status"));
+        assert!(names.contains(&"pnet_player_detail"));
+        assert!(names.contains(&"pnet_resources"));
+        assert!(names.contains(&"pnet_characters"));
         for hidden in [
             "pnet_kick",
             "pnet_ban",
             "pnet_allow",
             "pnet_block",
             "pnet_maintenance",
+            "pnet_grant",
+            "pnet_world_time",
+            "pnet_world_weather",
+            "pnet_resource",
+            "pnet_vehicle_remove",
+            "pnet_server_restart",
+            "pnet_server_stop",
+            "pnet_server_start",
+            "pnet_vehicle_spawn",
+            "pnet_economy_transfer",
         ] {
             assert!(
                 !names.contains(&hidden),
                 "read-only catalog exposed {hidden}"
             );
+        }
+    }
+
+    #[test]
+    fn new_tools_validate_their_arguments_before_connecting() {
+        for (name, arguments, needle) in [
+            ("pnet_grant", json!({"id": 3, "amount": 0}), "amount"),
+            ("pnet_grant", json!({"id": 3, "amount": 5000000}), "amount"),
+            ("pnet_grant", json!({"id": 3, "amount": i64::MIN}), "amount"),
+            ("pnet_grant", json!({"id": 3, "amount": i64::MAX}), "amount"),
+            ("pnet_world_time", json!({"hour": 24}), "hour"),
+            ("pnet_world_time", json!({"hour": 12, "minute": 60}), "minute"),
+            ("pnet_world_weather", json!({"index": 9}), "index"),
+            ("pnet_resource", json!({"name": "../etc", "action": "start"}), "name"),
+            ("pnet_resource", json!({"name": "demo", "action": "explode"}), "action"),
+            ("pnet_player_detail", json!({}), "id"),
+            ("pnet_vehicle_remove", json!({"id": 0}), "id"),
+            ("pnet_vehicle_spawn", json!({}), "model"),
+            ("pnet_vehicle_spawn", json!({"model": "../etc"}), "model"),
+            ("pnet_vehicle_spawn", json!({"model": "6B13B6B43F959856", "x": 1000000}), "x"),
+            ("pnet_economy_transfer", json!({"from": 1, "to": 2, "amount": 0}), "amount"),
+            ("pnet_economy_transfer", json!({"from": 1, "to": 2, "amount": 5000000}), "amount"),
+            ("pnet_economy_transfer", json!({"from": 0, "to": 2, "amount": 5}), "from"),
+            ("pnet_economy_transfer", json!({"from": 1, "to": 2}), "amount"),
+        ] {
+            let response = server(false)
+                .handle(json!({
+                    "jsonrpc": "2.0",
+                    "id": 30,
+                    "method": "tools/call",
+                    "params": {"name": name, "arguments": arguments}
+                }))
+                .unwrap();
+            assert_eq!(response["result"]["isError"], true, "{name} accepted bad arguments");
+            let text = response["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains(needle), "{name}: {text}");
+        }
+    }
+
+    #[test]
+    fn read_only_blocks_live_management_tools() {
+        for (name, arguments) in [
+            ("pnet_grant", json!({"id": 3, "amount": 100})),
+            ("pnet_resource", json!({"name": "demo", "action": "restart"})),
+            ("pnet_server_restart", json!({})),
+            ("pnet_server_stop", json!({})),
+            ("pnet_server_start", json!({})),
+            ("pnet_vehicle_spawn", json!({"model": "6B13B6B43F959856", "x": 1.0})),
+            ("pnet_economy_transfer", json!({"from": 1, "to": 2, "amount": 10})),
+        ] {
+            let response = server(true)
+                .handle(json!({
+                    "jsonrpc": "2.0",
+                    "id": 31,
+                    "method": "tools/call",
+                    "params": {"name": name, "arguments": arguments}
+                }))
+                .unwrap();
+            assert_eq!(response["result"]["isError"], true, "{name}");
+            assert!(response["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("read-only"));
         }
     }
 

@@ -10,9 +10,9 @@
 //! touching the game protocol.
 
 use crate::protocol::Vec3;
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use mysql::prelude::*;
-use mysql::{params, Opts, Pool};
+use mysql::{Opts, Pool};
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -100,7 +100,25 @@ const MIGRATIONS: &[(i32, &str)] = &[
             KEY online_accounts_seen (seen_ms)
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"#,
     ),
+    // Servers read each other's new sessions every two seconds (0.10.9: only
+    // the recent ones, no longer the whole table).
+    (8, "ALTER TABLE sessions ADD KEY sessions_last_seen (last_seen)"),
 ];
+
+/// Rows in one multi-row statement.
+const ROWS_PER_STATEMENT: usize = 250;
+
+/// An account with its character, for the list of people an owner picks from.
+#[derive(Clone, Debug)]
+pub struct Person {
+    pub account_id: u64,
+    pub username: String,
+    pub display_name: String,
+    /// Empty: the account has not played yet.
+    pub character: String,
+    pub level: u16,
+    pub last_seen_ms: u64,
+}
 
 /// One server account. `password_hash` is an Argon2 string and never leaves
 /// the server through a public response.
@@ -215,6 +233,53 @@ pub struct Database {
     label: String,
 }
 
+/// The upsert behind `Database::save`, for `rows` characters. `last_seen_ms` is
+/// set last: every line above it compares with the old value.
+fn upsert_characters(rows: usize) -> String {
+    const GUARD: &str = "characters.account_id <=> VALUES(account_id) AND VALUES(last_seen_ms) >= characters.last_seen_ms";
+    const VALUES: &str = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?)";
+    let columns = [
+        "xp", "level", "balance", "character_hash", "model", "position_x", "position_y", "position_z", "health",
+        "armor",
+    ];
+    let mut updates: Vec<String> = columns
+        .iter()
+        .map(|column| format!("{column} = IF({GUARD}, VALUES({column}), {column})"))
+        .collect();
+    updates.push(format!("last_seen = IF({GUARD}, CURRENT_TIMESTAMP, last_seen)"));
+    updates.push(format!("last_seen_ms = IF({GUARD}, VALUES(last_seen_ms), last_seen_ms)"));
+    format!(
+        "INSERT INTO characters
+            (name, name_key, account_id, xp, level, balance, character_hash, model,
+             position_x, position_y, position_z, health, armor, last_seen, last_seen_ms)
+         VALUES {}
+         ON DUPLICATE KEY UPDATE {}",
+        vec![VALUES; rows].join(", "),
+        updates.join(", ")
+    )
+}
+
+fn character_values(saves: &[CharacterSave]) -> Vec<mysql::Value> {
+    let mut values: Vec<mysql::Value> = Vec::with_capacity(saves.len() * 14);
+    for save in saves {
+        values.push(save.name.as_str().into());
+        values.push(save.name.trim().to_lowercase().into());
+        values.push(save.account_id.into());
+        values.push(save.xp.into());
+        values.push(save.level.into());
+        values.push(save.balance.into());
+        values.push(save.character_hash.into());
+        values.push(save.model.into());
+        values.push(f64::from(save.position.x).into());
+        values.push(f64::from(save.position.y).into());
+        values.push(f64::from(save.position.z).into());
+        values.push(save.health.into());
+        values.push(save.armor.into());
+        values.push(save.saved_ms.into());
+    }
+    values
+}
+
 impl Database {
     /// Connect, create the schema and verify the connection.
     pub fn connect(url: &str) -> Result<Self> {
@@ -241,6 +306,17 @@ impl Database {
 
     fn migrate(&self) -> Result<()> {
         let mut conn = self.pool.get_conn()?;
+        // The zones of a cluster start together on one database.
+        let locked: Option<Option<i32>> = conn.query_first("SELECT GET_LOCK('leonidamp_schema', 60)")?;
+        if locked.flatten() != Some(1) {
+            bail!("another server is still changing the database schema");
+        }
+        let result = Self::migrate_locked(&mut conn);
+        conn.query_drop("DO RELEASE_LOCK('leonidamp_schema')")?;
+        result
+    }
+
+    fn migrate_locked(conn: &mut mysql::PooledConn) -> Result<()> {
         conn.query_drop(
             r#"CREATE TABLE IF NOT EXISTS schema_migrations (
                 version INT NOT NULL PRIMARY KEY,
@@ -273,46 +349,21 @@ impl Database {
     /// above it compares with the old value.
     pub fn save(&self, save: &CharacterSave) -> Result<bool> {
         let mut conn = self.pool.get_conn()?;
-        let name_key = save.name.trim().to_lowercase();
-        conn.exec_drop(
-            r#"INSERT INTO characters
-                (name, name_key, account_id, xp, level, balance, character_hash, model,
-                 position_x, position_y, position_z, health, armor,
-                 last_seen, last_seen_ms)
-               VALUES (:name, :name_key, :account_id, :xp, :level, :balance,
-                       :character_hash, :model, :position_x, :position_y, :position_z,
-                       :health, :armor, CURRENT_TIMESTAMP, :last_seen_ms)
-               ON DUPLICATE KEY UPDATE
-                 xp = IF(characters.account_id <=> VALUES(account_id) AND VALUES(last_seen_ms) >= characters.last_seen_ms, VALUES(xp), xp),
-                 level = IF(characters.account_id <=> VALUES(account_id) AND VALUES(last_seen_ms) >= characters.last_seen_ms, VALUES(level), level),
-                 balance = IF(characters.account_id <=> VALUES(account_id) AND VALUES(last_seen_ms) >= characters.last_seen_ms, VALUES(balance), balance),
-                 character_hash = IF(characters.account_id <=> VALUES(account_id) AND VALUES(last_seen_ms) >= characters.last_seen_ms, VALUES(character_hash), character_hash),
-                 model = IF(characters.account_id <=> VALUES(account_id) AND VALUES(last_seen_ms) >= characters.last_seen_ms, VALUES(model), model),
-                 position_x = IF(characters.account_id <=> VALUES(account_id) AND VALUES(last_seen_ms) >= characters.last_seen_ms, VALUES(position_x), position_x),
-                 position_y = IF(characters.account_id <=> VALUES(account_id) AND VALUES(last_seen_ms) >= characters.last_seen_ms, VALUES(position_y), position_y),
-                 position_z = IF(characters.account_id <=> VALUES(account_id) AND VALUES(last_seen_ms) >= characters.last_seen_ms, VALUES(position_z), position_z),
-                 health = IF(characters.account_id <=> VALUES(account_id) AND VALUES(last_seen_ms) >= characters.last_seen_ms, VALUES(health), health),
-                 armor = IF(characters.account_id <=> VALUES(account_id) AND VALUES(last_seen_ms) >= characters.last_seen_ms, VALUES(armor), armor),
-                 last_seen = IF(characters.account_id <=> VALUES(account_id) AND VALUES(last_seen_ms) >= characters.last_seen_ms, CURRENT_TIMESTAMP, last_seen),
-                 last_seen_ms = IF(characters.account_id <=> VALUES(account_id) AND VALUES(last_seen_ms) >= characters.last_seen_ms, VALUES(last_seen_ms), last_seen_ms)"#,
-            params! {
-                "name" => &save.name,
-                "name_key" => name_key,
-                "account_id" => save.account_id,
-                "xp" => save.xp,
-                "level" => save.level,
-                "balance" => save.balance,
-                "character_hash" => save.character_hash,
-                "model" => save.model,
-                "position_x" => save.position.x as f64,
-                "position_y" => save.position.y as f64,
-                "position_z" => save.position.z as f64,
-                "health" => save.health,
-                "armor" => save.armor,
-                "last_seen_ms" => save.saved_ms,
-            },
-        )?;
+        conn.exec_drop(upsert_characters(1), character_values(std::slice::from_ref(save)))?;
         Ok(conn.affected_rows() > 0)
+    }
+
+    /// Many characters in one transaction: one commit (one disk flush) for a
+    /// thousand players instead of a thousand. The same guards as `save`, per
+    /// row. All or nothing: after an error every row may be sent again.
+    pub fn save_many(&self, saves: &[CharacterSave]) -> Result<()> {
+        let mut conn = self.pool.get_conn()?;
+        let mut transaction = conn.start_transaction(mysql::TxOpts::default())?;
+        for part in saves.chunks(ROWS_PER_STATEMENT) {
+            transaction.exec_drop(upsert_characters(part.len()), character_values(part))?;
+        }
+        transaction.commit()?;
+        Ok(())
     }
 
     /// Test-only: remove a character row to exercise the upsert recovery path.
@@ -350,16 +401,15 @@ impl Database {
         Ok(rows.into_iter().map(CharacterDbRow::into_row).collect())
     }
 
-    /// Say which accounts are on this server now: (account, since when). Rows
-    /// of players who left go, and so do rows of servers that died an hour ago.
-    pub fn announce_online(
-        &self,
-        shard: &str,
-        accounts: &[(u64, u64)],
-        now_ms: u64,
-    ) -> Result<()> {
+    /// Say which accounts came to this server and which left since the last
+    /// call: (account, since when). With 60,000 players online, 0.10.8 wrote
+    /// 60,000 rows every two seconds; this writes the few that changed.
+    pub fn announce_changes(&self, shard: &str, came: &[(u64, u64)], left: &[u64], now_ms: u64) -> Result<()> {
+        if came.is_empty() && left.is_empty() {
+            return Ok(());
+        }
         let mut conn = self.pool.get_conn()?;
-        for part in accounts.chunks(500) {
+        for part in came.chunks(500) {
             let marks = vec!["(?, ?, ?, ?)"; part.len()].join(", ");
             let mut values: Vec<mysql::Value> = Vec::with_capacity(part.len() * 4);
             for (account_id, since_ms) in part {
@@ -377,9 +427,36 @@ impl Database {
                 values,
             )?;
         }
+        for part in left.chunks(500) {
+            let marks = vec!["?"; part.len()].join(", ");
+            let mut values: Vec<mysql::Value> = vec![shard.into()];
+            values.extend(part.iter().map(|account| mysql::Value::from(*account)));
+            conn.exec_drop(
+                format!("DELETE FROM online_accounts WHERE shard = ? AND account_id IN ({marks})"),
+                values,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// This server is still there, with everybody it announced. One statement
+    /// for all its rows. Returns how many rows there were.
+    pub fn renew_online(&self, shard: &str, now_ms: u64) -> Result<u64> {
+        let mut conn = self.pool.get_conn()?;
         conn.exec_drop(
-            "DELETE FROM online_accounts WHERE (shard = ? AND seen_ms <> ?) OR seen_ms < ?",
-            (shard, now_ms, now_ms.saturating_sub(3_600_000)),
+            "UPDATE online_accounts SET seen_ms = ? WHERE shard = ?",
+            (now_ms, shard),
+        )?;
+        Ok(conn.affected_rows())
+    }
+
+    /// Start over: nobody is on this server. Rows of servers that died an hour
+    /// ago go too.
+    pub fn clear_online(&self, shard: &str, now_ms: u64) -> Result<()> {
+        let mut conn = self.pool.get_conn()?;
+        conn.exec_drop(
+            "DELETE FROM online_accounts WHERE shard = ? OR seen_ms < ?",
+            (shard, now_ms.saturating_sub(3_600_000)),
         )?;
         Ok(())
     }
@@ -398,12 +475,35 @@ impl Database {
     /// Unexpired sessions, loaded at startup into an in-memory cache and every
     /// two seconds after that. A join never queries the database.
     pub fn load_active_sessions(&self, now_ms: u64) -> Result<Vec<StoredSession>> {
+        self.sessions_where("s.expires_at_ms > ?", (now_ms,))
+    }
+
+    /// Sessions issued, used or ended in the last `seconds`, by the clock of
+    /// the database. An ended one has `expires_at_ms` 0.
+    pub fn load_recent_sessions(&self, seconds: u64) -> Result<Vec<StoredSession>> {
+        self.sessions_where("s.last_seen >= NOW() - INTERVAL ? SECOND", (seconds,))
+    }
+
+    /// Remove sessions that ended or expired and were not used for a day.
+    pub fn purge_sessions(&self, now_ms: u64) -> Result<u64> {
+        let mut conn = self.pool.get_conn()?;
+        conn.exec_drop(
+            "DELETE FROM sessions
+             WHERE last_seen < NOW() - INTERVAL 1 DAY AND expires_at_ms < ? LIMIT 5000",
+            (now_ms,),
+        )?;
+        Ok(conn.affected_rows())
+    }
+
+    fn sessions_where(&self, filter: &str, values: impl Into<mysql::Params>) -> Result<Vec<StoredSession>> {
         let mut conn = self.pool.get_conn()?;
         let rows: Vec<(String, u64, String, String, u64)> = conn.exec(
-            "SELECT s.token_hash, s.account_id, a.username, a.display_name, s.expires_at_ms
-             FROM sessions s JOIN accounts a ON a.id = s.account_id
-             WHERE s.expires_at_ms > ?",
-            (now_ms,),
+            format!(
+                "SELECT s.token_hash, s.account_id, a.username, a.display_name, s.expires_at_ms
+                 FROM sessions s JOIN accounts a ON a.id = s.account_id
+                 WHERE {filter}"
+            ),
+            values,
         )?;
         Ok(rows
             .into_iter()
@@ -459,6 +559,54 @@ impl Database {
         ))
     }
 
+    /// Accounts whose username, display name or character starts with (or
+    /// contains) `query`, the ones seen last first.
+    pub fn find_people(&self, query: &str, limit: usize) -> Result<Vec<Person>> {
+        let plain = query.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+        self.people(
+            "WHERE a.username LIKE ? OR a.display_name LIKE ? OR c.name LIKE ?",
+            vec![format!("%{plain}%").into(), format!("%{plain}%").into(), format!("%{plain}%").into()],
+            limit,
+        )
+    }
+
+    /// One account by its id, or by its username.
+    pub fn person(&self, account_id: u64, username: &str) -> Result<Option<Person>> {
+        let found = if account_id != 0 {
+            self.people("WHERE a.id = ?", vec![account_id.into()], 1)?
+        } else {
+            self.people("WHERE a.username_key = ?", vec![username.trim().to_lowercase().into()], 1)?
+        };
+        Ok(found.into_iter().next())
+    }
+
+    fn people(&self, filter: &str, params: Vec<mysql::Value>, limit: usize) -> Result<Vec<Person>> {
+        let mut conn = self.pool.get_conn()?;
+        type Row = (u64, String, String, Option<String>, Option<u16>, Option<u64>);
+        let rows: Vec<Row> = conn.exec(
+            format!(
+                "SELECT a.id, a.username, a.display_name, c.name, c.level,
+                        CAST(UNIX_TIMESTAMP(COALESCE(c.last_seen, a.last_login, a.created_at)) AS UNSIGNED)
+                 FROM accounts a LEFT JOIN characters c ON c.account_id = a.id
+                 {filter}
+                 ORDER BY COALESCE(c.last_seen, a.last_login, a.created_at) DESC
+                 LIMIT {limit}"
+            ),
+            params,
+        )?;
+        Ok(rows
+            .into_iter()
+            .map(|(account_id, username, display_name, character, level, seen)| Person {
+                account_id,
+                username,
+                display_name,
+                character: character.unwrap_or_default(),
+                level: level.unwrap_or(0),
+                last_seen_ms: seen.unwrap_or(0) * 1_000,
+            })
+            .collect())
+    }
+
     pub fn touch_account_login(&self, account_id: u64) -> Result<()> {
         let mut conn = self.pool.get_conn()?;
         conn.exec_drop(
@@ -510,14 +658,14 @@ impl Database {
         let mut conn = self.pool.get_conn()?;
         conn.exec_drop(
             "UPDATE sessions SET expires_at_ms = ?, last_seen = CURRENT_TIMESTAMP
-             WHERE token_hash = ?",
+             WHERE token_hash = ? AND expires_at_ms > 0",
             (expires_at_ms, token_hash),
         )?;
         Ok(())
     }
 
-    /// Replace an old token with a new one for the same account. The old hash
-    /// is deleted, so a stolen old token stops working after a refresh.
+    /// Replace an old token with a new one for the same account. The old one
+    /// ends, so a stolen old token stops working after a refresh.
     pub fn rotate_session(
         &self,
         old_hash: &str,
@@ -526,9 +674,15 @@ impl Database {
         expires_at_ms: u64,
     ) -> Result<bool> {
         let mut conn = self.pool.get_conn()?;
-        conn.exec_drop("DELETE FROM sessions WHERE token_hash = ?", (old_hash,))?;
+        // The row stays for a day, marked as ended (expires_at_ms 0), so the
+        // other servers read that it ended with the next round of recent rows.
+        conn.exec_drop(
+            "UPDATE sessions SET expires_at_ms = 0, last_seen = CURRENT_TIMESTAMP
+             WHERE token_hash = ? AND expires_at_ms > 0",
+            (old_hash,),
+        )?;
         // Two concurrent refreshes both resolve the old token. Only the one
-        // that actually deleted it may mint a replacement.
+        // that actually ended it may mint a replacement.
         if conn.affected_rows() == 0 {
             return Ok(false);
         }
@@ -809,9 +963,9 @@ mod tests {
 
         let (a, b) = (format!("a{stamp}"), format!("b{stamp}"));
         let many: Vec<(u64, u64)> = (0..1_200).map(|n| (1_000_000_000 + n, 5)).collect();
-        database.announce_online(&a, &many, 10_000).expect("announce");
+        database.announce_changes(&a, &many, &[], 10_000).expect("announce");
         database
-            .announce_online(&b, &[(account.id, 7)], 10_001)
+            .announce_changes(&b, &[(account.id, 7)], &[], 10_001)
             .expect("announce");
         let seen = |shard: &str, since| {
             database
@@ -824,11 +978,63 @@ mod tests {
         assert_eq!(seen(&b, 10_000).len(), 1_200);
         assert_eq!(seen(&a, 10_000), vec![(account.id, b.clone(), 7)]);
         assert!(seen(&a, 10_002).is_empty());
-        database.announce_online(&a, &many[..1], 12_000).expect("announce");
+        assert_eq!(database.renew_online(&a, 11_000).expect("renew"), 1_200);
+        assert_eq!(seen(&b, 11_000).len(), 1_200);
+        let left: Vec<u64> = many[1..].iter().map(|(account, _)| *account).collect();
+        database.announce_changes(&a, &[], &left, 12_000).expect("announce");
         assert_eq!(seen(&b, 0).len(), 1);
-        database.announce_online(&a, &[], 13_000).expect("announce");
-        database.announce_online(&b, &[], 13_000).expect("announce");
+        database.clear_online(&a, 13_000).expect("clear");
+        database.clear_online(&b, 13_000).expect("clear");
         assert!(seen("x", 0).is_empty());
         database.delete_account_for_test(&username);
+    }
+
+    /// A thousand characters in one transaction, with the guards of a single
+    /// save: older values and another account's name change nothing.
+    #[test]
+    fn many_characters_in_one_transaction() {
+        let Ok(url) = std::env::var("PRAETOR_TEST_DATABASE_URL") else {
+            return;
+        };
+        let database = Database::connect(&url).expect("connect test database");
+        let stamp = now_ms() % 100_000_000;
+        let first = 2_000_000_000 + stamp * 1_000;
+        let mut saves: Vec<CharacterSave> = (0..600)
+            .map(|n| CharacterSave {
+                account_id: first + n,
+                name: format!("M{stamp}x{n}"),
+                xp: n as u32,
+                level: 1,
+                balance: n as i64,
+                character_hash: 1,
+                model: 2,
+                position: Vec3::new(1.0, 2.0, 3.0),
+                health: 100.0,
+                armor: 0.0,
+                saved_ms: 5_000,
+            })
+            .collect();
+        database.save_many(&saves).expect("a new batch");
+        for save in &mut saves {
+            save.balance += 1_000;
+            save.saved_ms = 6_000;
+        }
+        saves[3].saved_ms = 4_000;
+        saves[4].account_id = first + 100_000;
+        database.save_many(&saves).expect("a second batch");
+        let balance = |n: u64| {
+            database
+                .load_character_for_account(first + n)
+                .expect("load")
+                .map(|row| row.balance)
+        };
+        assert_eq!(balance(599), Some(1_599));
+        assert_eq!(balance(3), Some(3), "older values must not win");
+        assert_eq!(balance(4), Some(4), "the name belongs to another account");
+        assert_eq!(balance(100_000), None);
+        for save in &saves {
+            database.delete_character_for_test(save.account_id);
+        }
+        database.delete_character_for_test(first + 4);
     }
 }

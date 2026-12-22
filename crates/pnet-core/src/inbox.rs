@@ -36,12 +36,112 @@ struct Shared {
     dropped: AtomicU64,
     errors: AtomicU64,
     peak: AtomicUsize,
+    calls: AtomicU64,
+    datagrams: AtomicU64,
 }
 
 pub struct Inbox {
     queue: Receiver<Packet>,
     shared: Arc<Shared>,
     thread: Option<JoinHandle<()>>,
+}
+
+/// Datagrams per `recvmmsg`: one call empties a burst instead of one call
+/// each (at 30,000 players a front takes over 100,000 datagrams a second).
+#[cfg(target_os = "linux")]
+const RECV_BATCH: usize = 64;
+
+/// The Linux receive loop: `recvmmsg` up to `RECV_BATCH` at a time.
+#[cfg(target_os = "linux")]
+fn receive_many(
+    socket: &UdpSocket,
+    max_len: usize,
+    tx: &crossbeam_channel::Sender<Packet>,
+    state: &Shared,
+) {
+    let mut bufs = vec![vec![0u8; max_len + 64]; RECV_BATCH];
+    let mut got = Vec::with_capacity(RECV_BATCH);
+    let mut last_packet = Instant::now();
+    while !state.stop.load(Ordering::Relaxed) {
+        match crate::sendbatch::recv_many(socket, &mut bufs, &mut got) {
+            Ok(0) => {
+                let quiet = last_packet.elapsed() > Duration::from_secs(1);
+                thread::sleep(if quiet { QUIET_WAIT } else { BUSY_WAIT });
+            }
+            Ok(count) => {
+                last_packet = Instant::now();
+                state.calls.fetch_add(1, Ordering::Relaxed);
+                state.datagrams.fetch_add(count as u64, Ordering::Relaxed);
+                for (index, (len, from)) in got.iter().enumerate() {
+                    let packet = Packet {
+                        data: bufs[index][..*len].to_vec(),
+                        from: *from,
+                    };
+                    match tx.try_send(packet) {
+                        Ok(()) => {
+                            state.peak.fetch_max(tx.len(), Ordering::Relaxed);
+                        }
+                        Err(TrySendError::Full(_)) => {
+                            state.dropped.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(TrySendError::Disconnected(_)) => return,
+                    }
+                }
+                // Read again at once: a burst is usually longer than one call.
+            }
+            Err(error)
+                if error.kind() == ErrorKind::ConnectionReset
+                    || error.kind() == ErrorKind::ConnectionAborted => {}
+            Err(_) => {
+                state.errors.fetch_add(1, Ordering::Relaxed);
+                thread::sleep(QUIET_WAIT);
+            }
+        }
+    }
+}
+
+/// The receive loop elsewhere: one `recv_from` per datagram.
+#[cfg(not(target_os = "linux"))]
+fn receive_each(
+    socket: &UdpSocket,
+    max_len: usize,
+    tx: &crossbeam_channel::Sender<Packet>,
+    state: &Shared,
+) {
+    let mut buf = vec![0u8; max_len + 64];
+    let mut last_packet = Instant::now();
+    while !state.stop.load(Ordering::Relaxed) {
+        match socket.recv_from(&mut buf) {
+            Ok((len, from)) => {
+                last_packet = Instant::now();
+                let packet = Packet {
+                    data: buf[..len].to_vec(),
+                    from,
+                };
+                match tx.try_send(packet) {
+                    Ok(()) => {
+                        state.peak.fetch_max(tx.len(), Ordering::Relaxed);
+                    }
+                    Err(TrySendError::Full(_)) => {
+                        state.dropped.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(TrySendError::Disconnected(_)) => return,
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                let quiet = last_packet.elapsed() > Duration::from_secs(1);
+                thread::sleep(if quiet { QUIET_WAIT } else { BUSY_WAIT });
+            }
+            // Windows reports an earlier send to a closed port here.
+            Err(error)
+                if error.kind() == ErrorKind::ConnectionReset
+                    || error.kind() == ErrorKind::ConnectionAborted => {}
+            Err(_) => {
+                state.errors.fetch_add(1, Ordering::Relaxed);
+                thread::sleep(QUIET_WAIT);
+            }
+        }
+    }
 }
 
 impl Inbox {
@@ -59,40 +159,10 @@ impl Inbox {
         let thread = thread::Builder::new()
             .name("pnet-receive".into())
             .spawn(move || {
-                let mut buf = vec![0u8; max_len + 64];
-                let mut last_packet = Instant::now();
-                while !state.stop.load(Ordering::Relaxed) {
-                    match socket.recv_from(&mut buf) {
-                        Ok((len, from)) => {
-                            last_packet = Instant::now();
-                            let packet = Packet {
-                                data: buf[..len].to_vec(),
-                                from,
-                            };
-                            match tx.try_send(packet) {
-                                Ok(()) => {
-                                    state.peak.fetch_max(tx.len(), Ordering::Relaxed);
-                                }
-                                Err(TrySendError::Full(_)) => {
-                                    state.dropped.fetch_add(1, Ordering::Relaxed);
-                                }
-                                Err(TrySendError::Disconnected(_)) => return,
-                            }
-                        }
-                        Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                            let quiet = last_packet.elapsed() > Duration::from_secs(1);
-                            thread::sleep(if quiet { QUIET_WAIT } else { BUSY_WAIT });
-                        }
-                        // Windows reports an earlier send to a closed port here.
-                        Err(error)
-                            if error.kind() == ErrorKind::ConnectionReset
-                                || error.kind() == ErrorKind::ConnectionAborted => {}
-                        Err(_) => {
-                            state.errors.fetch_add(1, Ordering::Relaxed);
-                            thread::sleep(QUIET_WAIT);
-                        }
-                    }
-                }
+                #[cfg(target_os = "linux")]
+                receive_many(&socket, max_len, &tx, &state);
+                #[cfg(not(target_os = "linux"))]
+                receive_each(&socket, max_len, &tx, &state);
             })
             .context("start the receive thread")?;
         Ok(Self {
@@ -100,6 +170,14 @@ impl Inbox {
             shared,
             thread: Some(thread),
         })
+    }
+
+    /// `recvmmsg` calls that returned datagrams, and how many they returned.
+    pub fn batches(&self) -> (u64, u64) {
+        (
+            self.shared.calls.load(Ordering::Relaxed),
+            self.shared.datagrams.load(Ordering::Relaxed),
+        )
     }
 
     pub fn waiting(&self) -> usize {

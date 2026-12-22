@@ -7,7 +7,7 @@
 //! wait from the init send to the first Welcome the load loop reads, so the
 //! wait for the next tick is part of the number.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Barrier};
@@ -22,8 +22,12 @@ use pnet_core::view::{Hist, ViewStats};
 use serde::Serialize;
 
 mod crowd;
+mod roam;
 
 use crowd::{Checked, CrowdBot};
+use roam::{RoamBot, RoamConfig};
+
+mod taxi;
 
 #[derive(Parser)]
 #[command(
@@ -32,10 +36,18 @@ use crowd::{Checked, CrowdBot};
     about = "Real encrypted UDP client swarm for PRAETOR NET/1"
 )]
 struct Cli {
+    /// Server address. Several, comma-separated (the UDP fronts of a cluster
+    /// gateway): bot i joins server i mod n.
     #[arg(long, default_value = "127.0.0.1:39400")]
     server: String,
     #[arg(long, default_value = "keys/server.pub")]
     public_key: PathBuf,
+    /// First bot number of this process: bots are named bot-<index_offset + i>
+    /// and take the model, server, socket address and area slot of that number,
+    /// so several processes (waves) can share one server without name clashes
+    /// or standing on each other.
+    #[arg(long, default_value_t = 0)]
+    index_offset: usize,
     #[arg(long, default_value_t = 8000)]
     clients: usize,
     #[arg(long, default_value_t = 16)]
@@ -115,8 +127,8 @@ struct Cli {
     /// game client at --center sees the swarm standing in the world.
     #[arg(long, default_value = "xz")]
     plane: String,
-    /// Grid centre on the plane, "X,Y" (with --plane xy).
-    #[arg(long, default_value = "0,0")]
+    /// Grid centre on the plane, "X,Y". Only with --plane xy.
+    #[arg(long, default_value = "0,0", allow_hyphen_values = true)]
     center: String,
     /// Metres between grid neighbours of the classic grid (100 per row).
     #[arg(long, default_value_t = 20.0)]
@@ -127,6 +139,93 @@ struct Cli {
     /// Height of the swarm with --plane xy (the ground there).
     #[arg(long, default_value_t = 0.0)]
     height: f32,
+    /// Spread the bots over the map: MINX,MINY,MAXX,MAXY (with --plane xy).
+    /// The first --crowd bots still stand on the grid at --center.
+    #[arg(long, allow_hyphen_values = true)]
+    area: Option<String>,
+    /// With --area: how many bots stand on the grid at --center (the crowd a
+    /// game client looks at); the rest spread over the area. Default 0.
+    #[arg(long, default_value_t = 0)]
+    crowd: usize,
+    /// Game model key(s), hex, comma-separated: every bot sends one with its
+    /// inputs (bot i sends model i mod n), so a game client draws its body.
+    #[arg(long)]
+    model: Option<String>,
+    /// Local addresses for the bots' sockets, comma-separated, or a range of
+    /// the last octet such as 127.0.0.1-8. One address has about 28,000
+    /// ephemeral ports on Linux; bot i binds address i mod n.
+    #[arg(long)]
+    bind_ips: Option<String>,
+    /// One bot with a car at X,Y, for a test with one real game (`taxi.rs`): it
+    /// takes a passenger for a round, then gets out for good.
+    #[arg(long, value_name = "X,Y", allow_hyphen_values = true)]
+    taxi: Option<String>,
+    /// Stress movement (`roam.rs`): bots run between waypoints over the whole
+    /// --area (the --crowd bots around --center) instead of circling their
+    /// spot, so they keep crossing zone borders. Needs --protocol game.
+    #[arg(long)]
+    roam: bool,
+    /// With --roam: this share of the bots (0..1) claims a car and drives.
+    #[arg(long, default_value_t = 0.0)]
+    drivers: f32,
+    /// With --roam: model key (hex) of the bots' cars. Default: the Ganado.
+    #[arg(long, default_value = "65A46D35B8A9CFAD")]
+    car_model: String,
+    /// With --roam: the --crowd bots dip back and forth across a zone
+    /// border at X,Y (a point on the border, such as the corner where four
+    /// zones meet): each bot alternates between its home spot and a dip
+    /// target 5..--dip-radius metres across the nearest border line (x = X or
+    /// y = Y), so the crowd keeps crossing between zones.
+    #[arg(long, allow_hyphen_values = true)]
+    dip: Option<String>,
+    /// With --dip: farthest a bot dips across the border, in metres (min 10).
+    #[arg(long, default_value_t = 80.0)]
+    dip_radius: f32,
+}
+
+/// "127.0.0.1-8" or "127.0.0.1,127.0.0.2".
+fn parse_bind_ips(text: &str) -> Result<Vec<IpAddr>> {
+    let mut out = Vec::new();
+    for part in text.split(',').map(str::trim).filter(|part| !part.is_empty()) {
+        if let Some((first, last)) = part.rsplit_once('-') {
+            let first: std::net::Ipv4Addr = first
+                .parse()
+                .with_context(|| format!("bad --bind-ips range {part}"))?;
+            let last: u8 = last
+                .parse()
+                .with_context(|| format!("bad --bind-ips range {part}"))?;
+            let octets = first.octets();
+            if last < octets[3] {
+                bail!("--bind-ips range {part} runs backwards");
+            }
+            for end in octets[3]..=last {
+                out.push(IpAddr::from([octets[0], octets[1], octets[2], end]));
+            }
+        } else {
+            out.push(part.parse().with_context(|| format!("bad --bind-ips address {part}"))?);
+        }
+    }
+    if out.is_empty() {
+        bail!("--bind-ips lists no address");
+    }
+    Ok(out)
+}
+
+/// A repeatable point in the area for bot `index` (splitmix64).
+fn area_point(index: usize, area: [f32; 4]) -> [f32; 2] {
+    let mix = |mut z: u64| {
+        z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    };
+    let a = mix(index as u64 * 2 + 1);
+    let b = mix(index as u64 * 2 + 2);
+    let unit = |v: u64| (v >> 11) as f64 / (1u64 << 53) as f64;
+    [
+        area[0] + (area[2] - area[0]) * unit(a) as f32,
+        area[1] + (area[3] - area[1]) * unit(b) as f32,
+    ]
 }
 
 /// How one bot moves. `at` gives (x, z, yaw) at time `t` seconds.
@@ -359,6 +458,12 @@ struct Live {
     inputs: AtomicU64,
     /// Clients whose scene is complete (synced, and crowd claims answered).
     ready: AtomicU64,
+    /// --roam: bots in a car, on foot and moving, metres travelled, claims
+    /// the server refused.
+    driving: AtomicU64,
+    walking: AtomicU64,
+    travelled_m: AtomicU64,
+    claims_refused: AtomicU64,
     /// PHASE_*: the main thread moves every worker through the run together.
     phase: AtomicU8,
     transfers: AtomicU64,
@@ -435,6 +540,7 @@ struct Bot {
     next: Option<NextHop>,
     v9: bool,
     crowd: Option<CrowdBot>,
+    roam: Option<RoamBot>,
     mark: Mark,
     /// Received in the window on shards this bot has left.
     carried: Mark,
@@ -524,6 +630,18 @@ struct LoadReport {
     rss_kb: u64,
     /// True when every soak gate passed.
     passed: bool,
+    /// --roam: the stress movement (see `roam.rs`).
+    roam: bool,
+    drivers_planned: u64,
+    /// Drivers in their car when the run ended.
+    driving: u64,
+    claims_sent: u64,
+    claims_refused: u64,
+    drivers_on_foot: u64,
+    claim_refusals: Vec<String>,
+    travelled_km: f64,
+    roam_legs: u64,
+    vehicle_inputs: u64,
     errors: u64,
     threads: usize,
     seconds: u64,
@@ -664,6 +782,19 @@ fn rss_kb() -> u64 {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Some(at) = &cli.taxi {
+        let at: Vec<f32> = at
+            .split(',')
+            .map(|part| part.trim().parse::<f32>())
+            .collect::<std::result::Result<_, _>>()
+            .with_context(|| format!("bad --taxi {at}"))?;
+        let [x, y] = at[..] else {
+            bail!("--taxi needs X,Y");
+        };
+        let model = u64::from_str_radix(cli.car_model.trim_start_matches("0x"), 16).context("bad --car-model")?;
+        let server = cli.server.split(',').next().unwrap_or("").trim().parse().context("bad --server")?;
+        return taxi::run(server, &cli.public_key, [x, y], cli.height, model, cli.seconds);
+    }
     let protocol = Protocol::parse(&cli.protocol)?;
     let (preset_loss, preset_jitter) = profile_preset(&cli.profile)?;
     let loss_pct = cli.loss_pct.unwrap_or(preset_loss);
@@ -686,19 +817,117 @@ fn main() -> Result<()> {
         bail!("--v9-clients needs --protocol game");
     }
     let v9_clients = cli.v9_clients.min(cli.clients);
-    let pk = pnet_core::crypto::load_public(&cli.public_key)?;
-    let server: SocketAddr = cli
-        .server
-        .parse()
-        .with_context(|| format!("bad --server {}", cli.server))?;
     let plane_xy = match cli.plane.as_str() {
         "xz" => false,
         "xy" => true,
         other => bail!("unknown --plane '{other}' (xz|xy)"),
     };
-    if !(cli.spacing.is_finite() && cli.spacing > 0.0) || !(cli.wander.is_finite() && cli.wander >= 0.0) {
+    let center = {
+        let parts: Vec<f32> = cli
+            .center
+            .split(',')
+            .map(|part| part.trim().parse::<f32>())
+            .collect::<std::result::Result<_, _>>()
+            .with_context(|| format!("bad --center {}", cli.center))?;
+        if parts.len() != 2 || !parts.iter().all(|v| v.is_finite()) {
+            bail!("--center needs X,Y, got {}", cli.center);
+        }
+        [parts[0], parts[1]]
+    };
+    if !plane_xy && (center != [0.0, 0.0] || cli.height != 0.0) {
+        bail!("--center and --height need --plane xy");
+    }
+    let spacing = cli.spacing;
+    if !(spacing.is_finite() && spacing > 0.0) || !(cli.wander.is_finite() && cli.wander >= 0.0) {
         bail!("--spacing must be > 0 and --wander >= 0");
     }
+    if cli.roam && (protocol != Protocol::Game || crowd) {
+        bail!("--roam needs --protocol game and --scene grid");
+    }
+    if !(0.0..=1.0).contains(&cli.drivers) || (cli.drivers > 0.0 && !cli.roam) {
+        bail!("--drivers is a share 0..1 and needs --roam");
+    }
+    if cli.roam && !plane_xy {
+        bail!("--roam needs --plane xy");
+    }
+    let dip = match &cli.dip {
+        None => None,
+        Some(text) => {
+            let parts: Vec<f32> = text
+                .split(',')
+                .map(|part| part.trim().parse::<f32>())
+                .collect::<std::result::Result<_, _>>()
+                .with_context(|| format!("bad --dip {text}"))?;
+            if parts.len() != 2 || !parts.iter().all(|v| v.is_finite()) {
+                bail!("--dip needs X,Y, got {text}");
+            }
+            Some([parts[0], parts[1]])
+        }
+    };
+    if dip.is_some() && !cli.roam {
+        bail!("--dip needs --roam");
+    }
+    if !(cli.dip_radius.is_finite() && cli.dip_radius >= 10.0) {
+        bail!("--dip-radius must be >= 10, got {}", cli.dip_radius);
+    }
+    let car_model = u64::from_str_radix(
+        cli.car_model.trim_start_matches("0x").trim_start_matches("0X"),
+        16,
+    )
+    .with_context(|| format!("bad --car-model {}", cli.car_model))?;
+    let pk = pnet_core::crypto::load_public(&cli.public_key)?;
+    let servers: Vec<SocketAddr> = cli
+        .server
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(|part| part.parse().with_context(|| format!("bad --server {part}")))
+        .collect::<Result<_>>()?;
+    if servers.is_empty() {
+        bail!("--server lists no address");
+    }
+    let area = match &cli.area {
+        None => None,
+        Some(text) => {
+            let parts: Vec<f32> = text
+                .split(',')
+                .map(|part| part.trim().parse::<f32>())
+                .collect::<std::result::Result<_, _>>()
+                .with_context(|| format!("bad --area {text}"))?;
+            if parts.len() != 4
+                || !parts.iter().all(|v| v.is_finite())
+                || parts[2] <= parts[0]
+                || parts[3] <= parts[1]
+            {
+                bail!("--area needs MINX,MINY,MAXX,MAXY, got {text}");
+            }
+            if !plane_xy {
+                bail!("--area needs --plane xy");
+            }
+            Some([parts[0], parts[1], parts[2], parts[3]])
+        }
+    };
+    let crowd_bots = if area.is_some() {
+        cli.crowd.min(cli.clients)
+    } else {
+        cli.clients
+    };
+    let models: Vec<u64> = match &cli.model {
+        None => Vec::new(),
+        Some(text) => text
+            .split(',')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .map(|part| {
+                u64::from_str_radix(part.trim_start_matches("0x").trim_start_matches("0X"), 16)
+                    .with_context(|| format!("bad --model {part}"))
+            })
+            .collect::<Result<_>>()?,
+    };
+    let bind_ips = match &cli.bind_ips {
+        None => Vec::new(),
+        Some(text) => parse_bind_ips(text)?,
+    };
     let motions = Arc::new(plan_motions(&cli)?);
     let directory = match &cli.directory {
         Some(addr) => Some(Arc::new(Directory::fetch(addr, &cli.region)?)),
@@ -712,11 +941,16 @@ fn main() -> Result<()> {
     let mut workers = Vec::new();
     let config = Arc::new(Config {
         pk,
-        server,
+        servers: servers.clone(),
+        area,
+        crowd_bots,
+        models: models.clone(),
+        bind_ips: bind_ips.clone(),
         protocol,
         crowd,
         steady: cli.steady,
         clients: cli.clients,
+        index_offset: cli.index_offset,
         v9_clients,
         rate: cli.rate,
         base,
@@ -730,7 +964,19 @@ fn main() -> Result<()> {
         motions,
         directory,
         plane_xy,
+        center,
+        spacing,
+        wander: cli.wander,
         height: cli.height,
+        roam: cli.roam.then(|| RoamConfig {
+            area,
+            center,
+            height: cli.height,
+            car_model,
+            drivers: cli.drivers,
+            dip,
+            dip_radius: cli.dip_radius,
+        }),
     });
 
     for index in 0..threads {
@@ -752,6 +998,7 @@ fn main() -> Result<()> {
             serde_json::json!({
                 "event": "start",
                 "clients": cli.clients,
+                "index_offset": cli.index_offset,
                 "threads": threads,
                 "protocol": cli.protocol,
                 "server": cli.server,
@@ -763,6 +1010,21 @@ fn main() -> Result<()> {
                 "directory": cli.directory,
                 "hotspots": cli.hotspots,
                 "movers": cli.movers,
+                "plane": cli.plane,
+                "center": center,
+                "spacing": spacing,
+                "wander": cli.wander,
+                "height": cli.height,
+                "servers": servers.len(),
+                "area": area,
+                "crowd": crowd_bots,
+                "models": models.iter().map(|m| format!("{m:016x}")).collect::<Vec<_>>(),
+                "bind_ips": bind_ips.len(),
+                "roam": cli.roam,
+                "drivers": cli.drivers,
+                "car_model": format!("{car_model:016x}"),
+                "dip": dip,
+                "dip_radius": cli.dip_radius,
             })
         );
     }
@@ -803,6 +1065,10 @@ fn main() -> Result<()> {
                     "snapshots": live.snapshots.load(Ordering::Relaxed),
                     "inputs": live.inputs.load(Ordering::Relaxed),
                     "transfers": live.transfers.load(Ordering::Relaxed),
+                    "driving": live.driving.load(Ordering::Relaxed),
+                    "running": live.walking.load(Ordering::Relaxed),
+                    "travelled_km": live.travelled_m.load(Ordering::Relaxed) / 1000,
+                    "claims_refused": live.claims_refused.load(Ordering::Relaxed),
                 })
             );
         }
@@ -876,7 +1142,21 @@ fn main() -> Result<()> {
         report.checked_entities += result.checked.entities;
         report.wrong_entities += result.checked.wrong;
         report.missing_entities += result.checked.missing;
+        report.drivers_planned += result.drivers;
+        report.driving += result.driving;
+        report.claims_sent += result.claims_sent;
+        report.claims_refused += result.claims_refused;
+        report.drivers_on_foot += result.drivers_on_foot;
+        for reason in result.claim_refusals {
+            if report.claim_refusals.len() < 8 && !report.claim_refusals.contains(&reason) {
+                report.claim_refusals.push(reason);
+            }
+        }
+        report.travelled_km += result.travelled_m / 1000.0;
+        report.roam_legs += result.legs;
+        report.vehicle_inputs += result.vehicle_inputs;
     }
+    report.roam = cli.roam;
     let clients = report.clients_created.max(1) as f64;
     let snapshots = total.snapshots.max(1) as f64;
     report.wire_bytes_per_snapshot = total.bytes_in as f64 / snapshots;
@@ -990,11 +1270,17 @@ fn main() -> Result<()> {
 
 struct Config {
     pk: Vec<u8>,
-    server: SocketAddr,
+    servers: Vec<SocketAddr>,
+    /// Bots from `crowd_bots` on spread over this rectangle.
+    area: Option<[f32; 4]>,
+    crowd_bots: usize,
+    models: Vec<u64>,
+    bind_ips: Vec<IpAddr>,
     protocol: Protocol,
     crowd: bool,
     steady: bool,
     clients: usize,
+    index_offset: usize,
     v9_clients: usize,
     rate: u64,
     base: usize,
@@ -1009,7 +1295,12 @@ struct Config {
     directory: Option<Arc<Directory>>,
     /// true: the game's map plane (x, y), height in z.
     plane_xy: bool,
+    /// Centre and distance of the crowd's grid (with `area`).
+    center: [f32; 2],
+    spacing: f32,
+    wander: f32,
     height: f32,
+    roam: Option<RoamConfig>,
 }
 
 #[derive(Default)]
@@ -1038,6 +1329,15 @@ struct ThreadResult {
     window: Mark,
     longest_gaps_ms: Vec<u64>,
     checked: Checked,
+    drivers: u64,
+    driving: u64,
+    claims_sent: u64,
+    claims_refused: u64,
+    drivers_on_foot: u64,
+    claim_refusals: Vec<String>,
+    travelled_m: f64,
+    legs: u64,
+    vehicle_inputs: u64,
 }
 
 fn run_thread(
@@ -1051,7 +1351,7 @@ fn run_thread(
     let first = index * cfg.base + index.min(cfg.rem);
     let mut bots = Vec::with_capacity(count);
     for i in 0..count {
-        let global = first + i;
+        let global = cfg.index_offset + first + i;
         let name = format!("bot-{global}");
         let motion = cfg.motions.get(global).copied().unwrap_or(Motion::Classic {
             center: [0.0, 0.0],
@@ -1063,16 +1363,21 @@ fn run_thread(
                 let (x, z, _) = motion.at(0.0);
                 directory.server_for(x, z)
             }
-            None => cfg.server,
+            None => cfg.servers[global % cfg.servers.len()],
         };
-        match Client::new_with_token(
+        let local = (!cfg.bind_ips.is_empty()).then(|| cfg.bind_ips[global % cfg.bind_ips.len()]);
+        match Client::new_bound(
             &cfg.pk,
             server,
             &name,
             cfg.protocol,
             cfg.join_token.as_deref(),
+            local,
         ) {
             Ok(mut client) => {
+                if !cfg.models.is_empty() {
+                    client.set_look(0, cfg.models[global % cfg.models.len()]);
+                }
                 // The constructor sends the init just before it returns.
                 let handshake_started = Instant::now();
                 client.set_wan(cfg.loss_pct, cfg.jitter_ms);
@@ -1081,11 +1386,46 @@ fn run_thread(
                 let v9 = (global + 1) * cfg.v9_clients / cfg.clients
                     != global * cfg.v9_clients / cfg.clients;
                 client.set_state_v10(cfg.protocol == Protocol::Game && !v9);
+                // A map run's crowd is a square; the classic grid has 100 per row.
+                let per_row = if cfg.area.is_some() {
+                    ((cfg.crowd_bots.max(1) as f64).sqrt().ceil() as usize).max(1)
+                } else {
+                    100
+                };
+                let col = (global % per_row) as f32;
+                let row = (global / per_row) as f32;
+                let center = if let (Some(area), true) = (cfg.area, global >= cfg.crowd_bots) {
+                    area_point(global, area)
+                } else if cfg.area.is_some() {
+                    let rows = cfg.crowd_bots.max(1).div_ceil(per_row) as f32;
+                    [
+                        cfg.center[0] + (col - (per_row as f32 - 1.0) / 2.0) * cfg.spacing,
+                        cfg.center[1] + (row - (rows - 1.0) / 2.0) * cfg.spacing,
+                    ]
+                } else if cfg.plane_xy {
+                    // Centred on --center: 100 per row, as many rows as needed.
+                    let rows = cfg.clients.div_ceil(100) as f32;
+                    [
+                        cfg.center[0] + (col - 49.5) * cfg.spacing,
+                        cfg.center[1] + (row - (rows - 1.0) / 2.0) * cfg.spacing,
+                    ]
+                } else {
+                    [(col - 50.0) * cfg.spacing, (row - 40.0) * cfg.spacing]
+                };
+                // A run over an area places its bots itself; the other scenes come from `plan_motions`.
+                let motion = if cfg.area.is_some() {
+                    Motion::Classic { center, radius: cfg.wander, phase: global as f32 * 0.37 }
+                } else {
+                    motion
+                };
                 bots.push(Bot {
                     client,
                     next: None,
                     v9,
                     crowd: cfg.crowd.then(|| CrowdBot::new(global)),
+                    roam: cfg.roam.as_ref().map(|roam| {
+                        RoamBot::new(global, center, cfg.area.is_none() || global < cfg.crowd_bots, roam)
+                    }),
                     mark: Mark::default(),
                     carried: Mark::default(),
                     last_state_ms: 0,
@@ -1119,6 +1459,7 @@ fn run_thread(
     let mut last_synced = 0u64;
     let mut last_peers = 0u64;
     let mut last_ready = 0u64;
+    let (mut last_driving, mut last_walking, mut last_travelled, mut last_refused) = (0u64, 0u64, 0u64, 0u64);
     let mut phase = PHASE_RAMP;
 
     loop {
@@ -1242,7 +1583,24 @@ fn run_thread(
                         .min(u32::MAX as u128) as u32,
                 );
             }
-            if bot.crowd.is_none() && bot.client.welcomed && now >= bot.next_send_ms {
+            if let (Some(roam), Some(roam_cfg)) = (bot.roam.as_mut(), cfg.roam.as_ref()) {
+                for event in &events {
+                    roam.on_event(event);
+                }
+                if bot.client.welcomed && now >= bot.next_send_ms {
+                    roam.drive(&mut bot.client, now, roam_cfg);
+                    bot.next_send_ms = if now > bot.next_send_ms + period_ms * 4 {
+                        now + period_ms
+                    } else {
+                        bot.next_send_ms + period_ms
+                    };
+                }
+            }
+            if bot.crowd.is_none()
+                && bot.roam.is_none()
+                && bot.client.welcomed
+                && now >= bot.next_send_ms
+            {
                 bot.seq = bot.seq.wrapping_add(1);
                 let t = now as f32 / 1000.0;
                 let (a, b, yaw) = bot.motion.at(t);
@@ -1291,6 +1649,30 @@ fn run_thread(
             let synced = bots.iter().filter(|b| b.ever_synced).count() as u64;
             let peers = bots.iter().filter(|b| b.ever_peer).count() as u64;
             let ready = bots.iter().filter(|b| b.ready()).count() as u64;
+            if cfg.roam.is_some() {
+                let (mut driving, mut walking, mut travelled, mut refused) = (0u64, 0u64, 0f64, 0u64);
+                for roam in bots.iter().filter_map(|b| b.roam.as_ref()) {
+                    match roam.mode {
+                        roam::Mode::Driving => driving += 1,
+                        roam::Mode::Walking if roam.speed() > 0.0 => walking += 1,
+                        _ => {}
+                    }
+                    travelled += roam.travelled_m;
+                    refused += roam.claims_refused as u64;
+                }
+                let swap = |counter: &AtomicU64, last: &mut u64, now: u64| {
+                    if now >= *last {
+                        counter.fetch_add(now - *last, Ordering::Relaxed);
+                    } else {
+                        counter.fetch_sub(*last - now, Ordering::Relaxed);
+                    }
+                    *last = now;
+                };
+                swap(&live.driving, &mut last_driving, driving);
+                swap(&live.walking, &mut last_walking, walking);
+                swap(&live.travelled_m, &mut last_travelled, travelled as u64);
+                swap(&live.claims_refused, &mut last_refused, refused);
+            }
             live.ready
                 .fetch_add(ready.saturating_sub(last_ready), Ordering::Relaxed);
             last_ready = last_ready.max(ready);
@@ -1369,6 +1751,27 @@ fn run_thread(
         result.wan_delayed += bot.client.wan_delayed;
         if bot.client.connected {
             result.rtts.push(bot.client.rtt_ms);
+        }
+        if let Some(roam) = &bot.roam {
+            if roam.driver {
+                result.drivers += 1;
+                if roam.gave_up {
+                    result.drivers_on_foot += 1;
+                }
+            }
+            if roam.mode == roam::Mode::Driving {
+                result.driving += 1;
+            }
+            result.claims_sent += roam.claims_sent as u64;
+            result.claims_refused += roam.claims_refused as u64;
+            if let Some(reason) = &roam.last_refusal {
+                if result.claim_refusals.len() < 5 && !result.claim_refusals.contains(reason) {
+                    result.claim_refusals.push(reason.clone());
+                }
+            }
+            result.travelled_m += roam.travelled_m;
+            result.legs += roam.legs;
+            result.vehicle_inputs += roam.vehicle_inputs;
         }
     }
     if !cfg.quiet {

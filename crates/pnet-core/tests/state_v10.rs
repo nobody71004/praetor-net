@@ -459,6 +459,77 @@ fn own_vehicle_and_co_occupants_survive_distance_and_caps() {
 }
 
 #[test]
+fn kept_neighbours_hold_their_slots_through_newcomers_and_zone_handoffs() {
+    let mut link = Link::new(1);
+    link.limits = StateLimits {
+        player_radius: 100.0,
+        max_players: 3,
+        vehicle_radius: 100.0,
+        max_vehicles: 1,
+    };
+    let ids = |link: &Link| -> Vec<u64> {
+        link.dec
+            .latest()
+            .unwrap()
+            .to_snapshot()
+            .players
+            .iter()
+            .map(|p| p.id)
+            .collect()
+    };
+    // Me and two neighbours fill the view.
+    link.step(raw(
+        1,
+        vec![player(1, 0.0, 0.0), player(2, 20.0, 0.0), player(3, 30.0, 0.0)],
+    ));
+    assert_eq!(ids(&link), vec![1, 2, 3]);
+    // A closer player arriving takes no slot from a kept neighbour.
+    for tick in 2..6 {
+        link.step(raw(
+            tick,
+            vec![
+                player(1, 0.0, 0.0),
+                player(2, 20.0, 0.0),
+                player(3, 30.0, 0.0),
+                player(4, 5.0, 0.0),
+            ],
+        ));
+        assert_eq!(ids(&link), vec![1, 2, 3], "tick {tick}");
+    }
+    // Player 2 is hidden by a zone handoff for three frames: its slot stays
+    // reserved and player 4 still gets no slot.
+    for tick in 6..9 {
+        link.step(raw(
+            tick,
+            vec![player(1, 0.0, 0.0), player(3, 30.0, 0.0), player(4, 5.0, 0.0)],
+        ));
+        assert_eq!(ids(&link), vec![1, 3], "tick {tick}");
+    }
+    // Player 2 comes back: the view is the set it was before the handoff.
+    link.step(raw(
+        9,
+        vec![
+            player(1, 0.0, 0.0),
+            player(2, 20.0, 0.0),
+            player(3, 30.0, 0.0),
+            player(4, 5.0, 0.0),
+        ],
+    ));
+    assert_eq!(ids(&link), vec![1, 2, 3]);
+    // Player 3 leaves the radius: the nearest waiting player takes its slot.
+    link.step(raw(
+        10,
+        vec![
+            player(1, 0.0, 0.0),
+            player(2, 20.0, 0.0),
+            player(3, 130.0, 0.0),
+            player(4, 5.0, 0.0),
+        ],
+    ));
+    assert_eq!(ids(&link), vec![1, 2, 4]);
+}
+
+#[test]
 fn a_new_entity_is_complete_in_every_delta_until_a_confirmed_keyframe() {
     let mut link = Link::new(1);
     link.step(raw(1, vec![player(1, 0.0, 0.0)]));

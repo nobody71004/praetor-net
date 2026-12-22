@@ -33,6 +33,12 @@ use crate::state::Core;
 const INTERVAL: Duration = Duration::from_secs(2);
 /// A server that has been silent for this long no longer holds its players.
 const SILENT_MS: u64 = 10_000;
+/// How often a server's rows are renewed: well inside `SILENT_MS`.
+const RENEW_EVERY: Duration = Duration::from_secs(4);
+/// How often the whole session table is read. The recent rows say what was
+/// issued and ended; this also notices rows that were deleted, by hand or by a
+/// server older than 0.10.9 on the same database.
+const ALL_SESSIONS_EVERY: Duration = Duration::from_secs(20);
 /// Read this much more than the time since the last round.
 const OVERLAP_SECONDS: u64 = 5;
 /// Without the database for this long, nobody is kept out because of it.
@@ -55,6 +61,11 @@ struct Round {
     cluster_group: Option<String>,
     /// When each account came to this server.
     since: HashMap<u64, u64>,
+    /// What this server's rows in the database say, and when they were renewed.
+    announced: HashMap<u64, u64>,
+    renewed: Option<Instant>,
+    /// When every session was last read; in between only the recent ones are.
+    sessions_read: Option<Instant>,
     last_good: Instant,
     failing: bool,
 }
@@ -74,18 +85,25 @@ impl Round {
         for account in here.keys() {
             self.since.entry(*account).or_insert(now);
         }
-        let mine: Vec<(u64, u64)> = self.since.iter().map(|(a, s)| (*a, *s)).collect();
-        self.database.announce_online(&self.shard, &mine, now)?;
+        self.announce(now)?;
 
         let others = self
             .database
             .online_elsewhere(&self.shard, now.saturating_sub(SILENT_MS))?;
         let read_ms = now_ms();
-        let sessions = self.database.load_active_sessions(read_ms)?;
         let behind = self.last_good.elapsed().as_secs() + OVERLAP_SECONDS;
+        let (new, gone) = if self.sessions_read.is_none_or(|at| at.elapsed() >= ALL_SESSIONS_EVERY) {
+            let sessions = self.database.load_active_sessions(read_ms)?;
+            if self.sessions_read.is_none() {
+                self.database.purge_sessions(read_ms)?;
+            }
+            self.sessions_read = Some(Instant::now());
+            self.sessions.lock().sync(sessions, read_ms)
+        } else {
+            let sessions = self.database.load_recent_sessions(behind)?;
+            self.sessions.lock().update(sessions, read_ms)
+        };
         let rows = self.database.load_recent_characters(behind)?;
-
-        let (new, gone) = self.sessions.lock().sync(sessions, read_ms);
         let elsewhere: HashSet<u64> = others.iter().map(|(account, ..)| *account).collect();
         let mut core = self.core.lock();
         let changed = core.merge_characters(elsewhere, rows);
@@ -123,6 +141,36 @@ impl Round {
         Ok(())
     }
 
+    /// Writes who came and who left since the last round, and renews the rest
+    /// every few seconds in one statement.
+    fn announce(&mut self, now: u64) -> Result<()> {
+        if self.renewed.is_none() {
+            self.database.clear_online(&self.shard, now)?;
+            self.announced.clear();
+        }
+        let came: Vec<(u64, u64)> = self
+            .since
+            .iter()
+            .filter(|(account, since)| self.announced.get(account) != Some(since))
+            .map(|(account, since)| (*account, *since))
+            .collect();
+        let left: Vec<u64> = self
+            .announced
+            .keys()
+            .filter(|account| !self.since.contains_key(account))
+            .copied()
+            .collect();
+        self.database.announce_changes(&self.shard, &came, &left, now)?;
+        self.announced = self.since.clone();
+        if self.renewed.is_none_or(|at| at.elapsed() >= RENEW_EVERY) {
+            let rows = self.database.renew_online(&self.shard, now)?;
+            // Someone emptied the table (a restored backup): write it all again
+            // in the next round.
+            self.renewed = (rows as usize >= self.announced.len()).then(Instant::now);
+        }
+        Ok(())
+    }
+
     fn run_once(&mut self) {
         match self.sync() {
             Ok(()) if self.failing => {
@@ -143,6 +191,45 @@ impl Round {
             }
         }
     }
+}
+
+/// Reads what other servers did to sessions, every two seconds, for as long as
+/// the process runs. For a gateway: it has accounts and no characters.
+pub fn follow_sessions(database: Database, sessions: Arc<Mutex<SessionCache>>) -> Result<()> {
+    thread::Builder::new().name("session-sync".into()).spawn(move || {
+        let mut all_read = Instant::now();
+        let mut last_good = Instant::now();
+        let mut failing = false;
+        loop {
+            thread::sleep(INTERVAL);
+            let read_ms = now_ms();
+            let whole = all_read.elapsed() >= ALL_SESSIONS_EVERY;
+            let rows = if whole {
+                database.load_active_sessions(read_ms)
+            } else {
+                database.load_recent_sessions(last_good.elapsed().as_secs() + OVERLAP_SECONDS)
+            };
+            match rows {
+                Ok(rows) if whole => {
+                    sessions.lock().sync(rows, read_ms);
+                    all_read = Instant::now();
+                    last_good = all_read;
+                    failing = false;
+                }
+                Ok(rows) => {
+                    sessions.lock().update(rows, read_ms);
+                    last_good = Instant::now();
+                    failing = false;
+                }
+                Err(error) => {
+                    if !std::mem::replace(&mut failing, true) {
+                        warn!("sessions could not be read: {error:#}");
+                    }
+                }
+            }
+        }
+    })?;
+    Ok(())
 }
 
 impl ShardSync {
@@ -174,6 +261,9 @@ impl ShardSync {
             shard,
             cluster_group,
             since: HashMap::new(),
+            announced: HashMap::new(),
+            renewed: None,
+            sessions_read: None,
             last_good: Instant::now(),
             failing: false,
         };
@@ -205,9 +295,125 @@ impl ShardSync {
         };
         thread.thread().unpark();
         if let Ok(round) = thread.join() {
-            if let Err(error) = round.database.announce_online(&round.shard, &[], now_ms()) {
+            if let Err(error) = round.database.clear_online(&round.shard, now_ms()) {
                 warn!("could not sign the players off: {error:#}");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::charstore::CharacterStore;
+    use crate::database::CharacterSave;
+    use crate::protocol::Vec3;
+
+    /// How the database copes with a full cluster. Not part of the normal run:
+    /// `PRAETOR_TEST_DATABASE_URL=... PNET_DB_PLAYERS=60000 cargo test --release
+    /// -p pnet-server --bin pnet-server -- --ignored database_with_a_full_cluster --nocapture`
+    #[test]
+    #[ignore]
+    fn database_with_a_full_cluster() {
+        let Ok(url) = std::env::var("PRAETOR_TEST_DATABASE_URL") else {
+            return;
+        };
+        let players: u64 = std::env::var("PNET_DB_PLAYERS")
+            .ok()
+            .and_then(|text| text.parse().ok())
+            .unwrap_or(60_000);
+        let zones: u64 = 16;
+        let database = Database::connect(&url).expect("connect");
+        let first = 3_000_000_000_u64;
+        let row = |n: u64, saved_ms| CharacterSave {
+            account_id: first + n,
+            name: format!("Bench{n}"),
+            xp: n as u32,
+            level: 1,
+            balance: saved_ms as i64,
+            character_hash: 1,
+            model: 2,
+            position: Vec3::new(n as f32, 2.0, 3.0),
+            health: 100.0,
+            armor: 0.0,
+            saved_ms,
+        };
+        let drain = |store: &CharacterStore| {
+            while !store.unsaved().is_empty() {
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let store = CharacterStore::start(database.clone());
+        for round in 0..3 {
+            let started = Instant::now();
+            for n in 0..players {
+                store.save(row(n, now_ms()));
+            }
+            let queued = started.elapsed();
+            drain(&store);
+            println!(
+                "round {round}: {players} characters queued in {:.0} ms, saved in {:.2} s ({:.0}/s)",
+                queued.as_secs_f64() * 1e3,
+                started.elapsed().as_secs_f64(),
+                players as f64 / started.elapsed().as_secs_f64()
+            );
+        }
+        let some = players.min(5_000);
+        let started = Instant::now();
+        for n in 0..some {
+            database.save(&row(n, now_ms())).expect("save");
+        }
+        let each = started.elapsed().as_secs_f64() / some as f64;
+        println!(
+            "0.10.8, one commit per character: {:.2} ms each, {players} take {:.0} s",
+            each * 1e3,
+            each * players as f64
+        );
+
+        // Every zone announces its players and reads the others', as in play.
+        let mut slowest = [Duration::ZERO; 3];
+        for zone in 0..zones {
+            let shard = format!("bench/zone{zone}");
+            let mine: Vec<(u64, u64)> = (0..players)
+                .filter(|n| n % zones == zone)
+                .map(|n| (first + n, 1))
+                .collect();
+            let started = Instant::now();
+            database.clear_online(&shard, now_ms()).expect("clear");
+            database.announce_changes(&shard, &mine, &[], now_ms()).expect("announce");
+            slowest[0] = slowest[0].max(started.elapsed());
+        }
+        for zone in 0..zones {
+            let shard = format!("bench/zone{zone}");
+            let started = Instant::now();
+            let come = [(first + players + zone, 1)];
+            database.announce_changes(&shard, &come, &[first + zone], now_ms()).expect("announce");
+            database.renew_online(&shard, now_ms()).expect("renew");
+            slowest[1] = slowest[1].max(started.elapsed());
+            let started = Instant::now();
+            let others = database.online_elsewhere(&shard, now_ms() - SILENT_MS).expect("others");
+            let online = started.elapsed();
+            let rows = database.load_recent_characters(7).expect("recent characters");
+            database.load_recent_sessions(7).expect("recent sessions");
+            slowest[2] = slowest[2].max(started.elapsed());
+            if zone == 0 {
+                println!(
+                    "one round reads {} accounts elsewhere in {:.0} ms and {} recent characters in {:.0} ms",
+                    others.len(),
+                    online.as_secs_f64() * 1e3,
+                    rows.len(),
+                    (started.elapsed() - online).as_secs_f64() * 1e3
+                );
+            }
+        }
+        println!(
+            "{zones} zones: first announcement {:.0} ms, later ones {:.0} ms, reading {:.0} ms (slowest zone)",
+            slowest[0].as_secs_f64() * 1e3,
+            slowest[1].as_secs_f64() * 1e3,
+            slowest[2].as_secs_f64() * 1e3
+        );
+        for zone in 0..zones {
+            database.clear_online(&format!("bench/zone{zone}"), now_ms()).expect("clear");
         }
     }
 }

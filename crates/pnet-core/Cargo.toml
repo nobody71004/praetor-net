@@ -28,3 +28,7 @@ praetor.workspace = true
 aegis.workspace = true
 tracing = "0.1"
 ureq.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# sendmmsg/recvmmsg for the snapshot pass and the receive thread.
+libc = "0.2"

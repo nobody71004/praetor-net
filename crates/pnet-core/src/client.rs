@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -73,7 +73,7 @@ pub enum ClientEvent {
 
 /// A join without an answer after this long has failed. The server forgets an
 /// unfinished handshake after 10 s.
-pub const JOIN_TIMEOUT_MS: u64 = 12_000;
+pub const JOIN_TIMEOUT_MS: u64 = 25_000;
 
 pub struct Client {
     pub socket: UdpSocket,
@@ -155,6 +155,9 @@ pub struct Client {
     frags: HashMap<u32, FragSet>,
     wan_rng: u32,
     wan_delay: VecDeque<(u64, Vec<u8>)>,
+    /// Character hash and model sent with every protocol 8 player input, so a
+    /// game client draws this client's body (0, 0 sends no identity).
+    look: (u32, u64),
 }
 
 /// Apply a delta to the exact snapshot it names. The client may have newer
@@ -200,10 +203,24 @@ impl Client {
         protocol: Protocol,
         join_token: Option<&str>,
     ) -> Result<Self> {
-        let bind = if server.is_ipv4() {
-            "0.0.0.0:0"
-        } else {
-            "[::]:0"
+        Self::new_bound(server_pk, server, name, protocol, join_token, None)
+    }
+
+    /// `new_with_token` from a chosen local address. A swarm of more clients
+    /// than one address has ephemeral ports (about 28,000 on Linux) spreads
+    /// them over several loopback addresses (127.0.0.2, 127.0.0.3, ...).
+    pub fn new_bound(
+        server_pk: &[u8],
+        server: SocketAddr,
+        name: &str,
+        protocol: Protocol,
+        join_token: Option<&str>,
+        local: Option<IpAddr>,
+    ) -> Result<Self> {
+        let bind = match local {
+            Some(ip) => SocketAddr::new(ip, 0),
+            None if server.is_ipv4() => SocketAddr::from(([0, 0, 0, 0], 0)),
+            None => SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, 0)),
         };
         let socket = UdpSocket::bind(bind)?;
         socket.set_nonblocking(true)?;
@@ -278,6 +295,7 @@ impl Client {
             frags: HashMap::new(),
             wan_rng: 0,
             wan_delay: VecDeque::new(),
+            look: (0, 0),
         };
         client.send_init()?;
         Ok(client)
@@ -298,6 +316,11 @@ impl Client {
         self.claim_pending = true;
         self.claim_status = None;
         self.send_reliable(proto::KIND_CLAIM, &body, self.last_tick_ms);
+    }
+
+    /// The character hash and model this client's protocol 8 inputs carry.
+    pub fn set_look(&mut self, character_hash: u32, model: u64) {
+        self.look = (character_hash, model);
     }
 
     /// Ask for the protocol 10 state wire. Call it before the first `tick`:
@@ -1055,7 +1078,7 @@ impl Client {
         let plain = match self.protocol {
             Protocol::Compact => input.encode(),
             Protocol::Game => {
-                let mut framed = proto8::player_input(&input);
+                let mut framed = proto8::player_input_look(&input, self.look.0, self.look.1);
                 framed.insert(0, proto::KIND_PLAYER8);
                 framed
             }
@@ -1066,6 +1089,33 @@ impl Client {
         if let Ok(n) = self.send_plain(TYPE_DATA, &plain) {
             if n > 0 {
                 self.last_sent_input = Some([input.x, input.y, input.z]);
+                self.inputs_sent += 1;
+            }
+        }
+    }
+
+    /// Send a full game-protocol `PlayerInput` (velocity, vehicle seat and
+    /// all) the way `send_input` sends the short one: with the snapshot
+    /// capability bits, and `position` (game z-up) kept as the echo target.
+    pub fn send_game_player(&mut self, input: &crate::game_protocol::PlayerInput) {
+        if !self.welcomed || self.protocol != Protocol::Game {
+            return;
+        }
+        let mut input = input.clone();
+        input.flags |= proto::FLAG_DELTA_CAPABLE | proto::FLAG_COMPRESS_CAPABLE;
+        if input.character_hash == 0 && input.model == 0 {
+            input.character_hash = self.look.0;
+            input.model = self.look.1;
+        }
+        let Ok(body) = crate::game_protocol::encode(&crate::game_protocol::ClientMessage::Player(input.clone())) else {
+            return;
+        };
+        let mut framed = Vec::with_capacity(body.len() + 1);
+        framed.push(proto::KIND_PLAYER8);
+        framed.extend_from_slice(&body);
+        if let Ok(n) = self.send_plain(TYPE_DATA, &framed) {
+            if n > 0 {
+                self.last_sent_input = Some(proto8::from_game_position(input.position));
                 self.inputs_sent += 1;
             }
         }

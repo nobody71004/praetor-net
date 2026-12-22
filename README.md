@@ -6,11 +6,11 @@
 
 <p align="center">
   <strong>The game networking stack of the future.</strong><br>
-  Raw UDP. Hybrid post-quantum security. Thousands of synced clients per shard.
+  Raw UDP. Hybrid post-quantum security. A zone cluster in one command.
 </p>
 
 <p align="center">
-  <em>Public preview · version 0.1.0 · Rust 2021 · AGPL-3.0-or-later</em>
+  <em>Public preview · version 0.2.0 · Rust 2021 · AGPL-3.0-or-later</em>
 </p>
 
 > **pnet — Praetor Net — is the game networking stack of the future. It supports and syncs thousands of game clients effortlessly over raw UDP.**
@@ -82,6 +82,28 @@ operational model settle. PRAETOR NET/1 is a working stack, not a finished
 product. The wire format is at version 3; the build state and the external 1.0
 gates are in [release status](docs/RELEASE.md).
 
+**Since 22 December 2026 `pnet-server serve` runs a zone cluster by default**: one
+gateway with the player sessions and several zones, each with a part of the map.
+The borders follow the crowd, players, cars, hits, chat, voice and NPCs work
+across them, and a zone that dies is started again while the others play on. The
+single process stays as `serve --legacy`. How it works, the options and all
+numbers: [docs/ZONE_SERVERS.md](docs/ZONE_SERVERS.md).
+
+[![The cluster, one process and GNS under load](docs/benchmarks/cluster-0.10.9-2026-12-22.png)](docs/ZONE_SERVERS.md#load-test-results-22-december-2026-0109)
+
+| Moving players, 15% of them in cars, one shared VPS | Cluster | One process (before) | GNS |
+| ---: | ---: | ---: | ---: |
+| 500 | | | 20.0 Hz |
+| 2,000 | **20.0 Hz** | 19.9 Hz | 0.4 Hz, 416 lost |
+| 4,000 | **20.0 Hz** | 17.6 Hz | |
+| 8,000 | **19.9 Hz** | 8.5 Hz, 2,013 not in sync | |
+| 16,000 | **16.0 Hz** | | |
+| 30,000 | **5.7 Hz**, all in sync | | |
+
+Half of the machine's 56 threads were busy with other people's servers, and the
+bots ran on it as well. From 16,000 players on it was full. 30,000 moving players
+at 15 Hz or more need a machine of their own; that is not proven here.
+
 What is proven today:
 
 - 8,192 encrypted UDP clients on one shard, all welcomed and synced.
@@ -124,7 +146,9 @@ What is **not** proven today:
 - Real WAN behaviour at the claimed rates, NAT, Wi-Fi, mobile networks or a
   multi-hour soak. The 2,000-client real-WAN test failed the 15 Hz bar; its
   loss and jitter are still simulated inside the load client.
-- Human gameplay at 8,192 players.
+- Human gameplay at 8,192 players, or in a cluster with more than a few people.
+- 30,000 moving players at 15 Hz (30,000 that stand in one crowd reached 18.7 Hz on
+  the quiet machine).
 - 8,000 clients on protocol 9 or older. Their full snapshots cost several times
   more than state wire 10; the 24-entity, 8-thread protocol-8 profile synced only
   3,082/8,000 at 6.71 Hz. See [Capacity](docs/CAPACITY.md#protocol-8-mixed-8k-profile--supported-limit).
@@ -565,7 +589,11 @@ Terminal 2:
 A passing load reports all clients created, welcomed and synced, a snapshot
 rate of at least 15 Hz, and zero errors.
 
-### Run a game-protocol shard
+### Run a game server
+
+With the game protocol, `serve` starts a cluster: a gateway and a few zones on one
+port. Add `--legacy` for one process. The keys of the links between them are made
+at the first start.
 
 ```bash
 ./target/release/pnet-server serve \
@@ -605,21 +633,23 @@ pnet-server join-keygen [--out keys]
 pnet-server token [--join-key keys/join.key] [--name NAME] [--ttl-seconds 3600]
 pnet-server rendezvous [--bind 127.0.0.1] [--port 39080]
 pnet-server serve [options]
-pnet-server cluster-keygen [--out keys]      # zone cluster prototype, docs/ZONE_SERVERS.md
+pnet-server cluster-keygen [--out keys]      # RPC keys for zones on several machines
 pnet-server zone --id N --port PORT --map ... --peer ... --gateway-key ... --peer-key ...
 pnet-server gateway --zone ... --map ... --gateway-key ... [serve's client options]
 ```
 
-`zone` and `gateway` are the multi-zone prototype: one gateway keeps every
-client session and several zone processes each run a part of the map. It is
-off unless you run those subcommands; `serve` is unchanged. See
-[docs/ZONE_SERVERS.md](docs/ZONE_SERVERS.md), which also covers how LeonidaMP
-runs it on a test shard and the 8,000-bot load test.
+`serve` runs a cluster since 0.10.9: this process is the gateway and starts the
+zones itself. `serve --legacy` is the single process of 0.10.8 and before.
+`gateway` and `zone` start the parts by hand, for zones on several machines.
+See [docs/ZONE_SERVERS.md](docs/ZONE_SERVERS.md).
 
 ### `serve` options
 
 | Option | Default | Meaning |
 | --- | ---: | --- |
+| `--legacy` | off | One process with one world instead of a cluster |
+| `--zones` | half the CPU cores, 2-16 | Zone processes of the cluster |
+| `--fronts` | `1` | UDP fronts of the cluster, `--sessions` players each; on Linux all on `--port` |
 | `--bind` | `127.0.0.1` | Address to bind |
 | `--port` | `39400` | UDP port |
 | `--key` | `keys/server.key` | Server secret key |
@@ -640,7 +670,8 @@ runs it on a test shard and the 8,000-bot load test.
 | `--no-state-v10` | off | Refuse protocol 10 clients. By default a game shard serves protocols 9 and 10 side by side |
 | `--snap-threads` | `8` | Parallel snapshot build/seal/send threads |
 | `--handshake-workers` | `8` | Handshake worker threads |
-| `--hs-per-ip` | `100000` | Handshake attempts per IP per second; loopback addresses are not counted |
+| `--hs-per-ip` | `32` | Handshakes per IP address and second; loopback addresses are not counted |
+| `--moderation` | `moderation.json` | Bans, blocked names and the allowlist |
 | `--seconds` | `0` | Stop after N seconds; 0 runs forever |
 | `--name` | `Praetor Official` | Server name in Welcome |
 | `--report` | — | Write a JSON report on exit |
@@ -652,10 +683,8 @@ runs it on a test shard and the 8,000-bot load test.
 | `--registry-name` | `--name` | Registry display name |
 | `--master-interval` | `30` | Registry heartbeat interval, seconds |
 
-For a public shard, lower `--hs-per-ip` to 16–64. The default is high because
-the loopback load generator opens thousands of sockets from one address; since
-0.10.7 loopback is never charged to the budget, so a load test on the server's
-own box works with a public shard's setting too. A
+The handshake limit never counts loopback, so a load test on the server's own
+box works with a public server's setting. A
 non-loopback bind now refuses to start without `--join-public-key`; use
 `--allow-open` only for a deliberate open test shard. Without this, the
 handshake is open to anyone with `server.pub`.
@@ -811,9 +840,19 @@ integration notes.
 
 ## Scaling model
 
+### The cluster (default)
+
+`pnet-server serve` runs a gateway and several zones as one server. Players in
+different zones see, hear, hit and drive each other, the borders move to where
+the crowd is, and a zone that dies is started again while the others go on.
+`--fronts 8` takes 65,536 sessions on one UDP port (Linux). What the machine
+carries is another question: the [load tests](docs/ZONE_SERVERS.md) say how
+many real clients kept how many snapshots a second.
+
 ### One shard
 
-A shard is one process with a fixed 8,192-session table. The design is sized
+With `serve --legacy`, or as one UDP front of the cluster: a shard is one packet
+loop with a fixed 8,192-session table. The design is sized
 for one packet thread plus N snapshot threads. On the reference machine:
 
 - 8 snapshot threads reached 17.44 Hz at 8,192 sessions on the current build;
@@ -1116,7 +1155,7 @@ sudo systemctl enable --now pnet
 Operating notes:
 
 - Open only the UDP game port; keep the key directory private.
-- Set `--hs-per-ip` to 16–64 on a public address.
+- Keep `--hs-per-ip` low on a public address (the default is 32).
 - Use a firewall and a DDoS scrubbing layer before exposing a shard.
 - Do not run the server as root.
 - For many players raise the socket buffers: `sysctl -w
@@ -1204,7 +1243,7 @@ only.
 - **Cross-shard transport is a control plane.** The signed entity and commit
   cross a TCP link between shard processes. A game adapter still owns mapping
   the committed entity into its world.
-- **One shard = 8,192 slots.**
+- **One shard or one UDP front = 8,192 slots.** A cluster has up to 16 fronts.
 - **8,192 slots are a limit, not a promise.** A game shard starts with 2,048
   (`--sessions`). What it can carry depends on the machine, the view limits and
   how many clients still use protocol 9; see [`docs/CAPACITY.md`](docs/CAPACITY.md).

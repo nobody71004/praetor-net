@@ -25,9 +25,11 @@ mysql = "26"
 argon2 = "0.5"
 sha2 = "0.10"
 hmac.workspace = true
+chacha20poly1305.workspace = true
 subtle.workspace = true
 getrandom = "0.3"
 rand_core = { version = "0.6", features = ["getrandom"] }
 tracing = "0.1"
+crossbeam-channel.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ctrlc = { version = "3.4", features = ["termination"] }

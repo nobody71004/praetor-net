@@ -21,7 +21,9 @@ pub const PROTOCOL_VERSION: u16 = 9;
 /// Most players on one shard: every session slot of the transport.
 /// `--sessions` sets the limit of a running server (2,048 by default).
 pub const MAX_PLAYERS: usize = pnet_core::world::SLOT_COUNT;
-pub const MAX_VEHICLES: usize = 1_000;
+/// Vehicles one core keeps (a server, or one zone of a cluster). 1,000 was
+/// too few for a 30,000-player cluster with a car for every seventh player.
+pub const MAX_VEHICLES: usize = 8_192;
 /// Network seat 0 is the driver/pilot; 1.. are passengers in the title's
 /// own seat order (title seat index + 1).
 pub const MAX_VEHICLE_SEATS: usize = 16;

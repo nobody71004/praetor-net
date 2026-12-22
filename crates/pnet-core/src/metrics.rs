@@ -229,6 +229,93 @@ impl Metrics {
         }
         out
     }
+
+    /// One set of gauges for several packet loops of one process (the UDP
+    /// fronts of a cluster gateway): counters and session gauges add up, the
+    /// worst pass, lag and tick are kept, and the flow averages are averaged.
+    pub fn combine(all: &[std::sync::Arc<Metrics>]) -> Metrics {
+        let out = Metrics::default();
+        let n = all.len().max(1) as u64;
+        macro_rules! sum {
+            ($($field:ident),* $(,)?) => {
+                $(
+                    out.$field.store(
+                        all.iter().map(|m| m.$field.load(Ordering::Relaxed)).sum(),
+                        Ordering::Relaxed,
+                    );
+                )*
+            };
+        }
+        macro_rules! max {
+            ($($field:ident),* $(,)?) => {
+                $(
+                    out.$field.store(
+                        all.iter().map(|m| m.$field.load(Ordering::Relaxed)).max().unwrap_or(0),
+                        Ordering::Relaxed,
+                    );
+                )*
+            };
+        }
+        macro_rules! avg {
+            ($($field:ident),* $(,)?) => {
+                $(
+                    out.$field.store(
+                        all.iter().map(|m| m.$field.load(Ordering::Relaxed)).sum::<u64>() / n,
+                        Ordering::Relaxed,
+                    );
+                )*
+            };
+        }
+        sum!(
+            sessions,
+            sessions_peak,
+            handshakes,
+            handshake_failures,
+            handshake_rate_limited,
+            join_rejected,
+            join_verify_queue_full,
+            cookies_challenged,
+            cookie_failures,
+            migrations,
+            key_rekeys,
+            packets_in,
+            packets_out,
+            bytes_in,
+            bytes_out,
+            snapshots_sent,
+            delta_snapshots,
+            compressed_snapshots,
+            inputs,
+            violations,
+            send_errors,
+            recv_errors,
+            recv_dropped,
+            reliable_sent,
+            reliable_retransmits,
+            state10_sessions,
+            state10_keyframes,
+            state10_deltas,
+            state10_key_resends,
+            state10_nacks,
+            state10_bytes,
+            flow_paced,
+        );
+        max!(
+            world_players,
+            tick,
+            snapshot_pass_last_ms,
+            snapshot_pass_max_ms,
+            snapshot_pass_p95_us,
+            loop_lag_max_ms,
+        );
+        avg!(
+            flow_loss_pct_x100,
+            flow_rate_hz_x100,
+            flow_cwnd_bytes,
+            flow_rtt_ms_x100,
+        );
+        out
+    }
 }
 
 #[cfg(test)]
@@ -248,5 +335,21 @@ mod tests {
         for line in text.lines().filter(|line| !line.starts_with('#')) {
             assert!(line.contains(' '), "bad line: {line}");
         }
+    }
+
+    #[test]
+    fn combine_adds_counters_and_keeps_the_worst_pass() {
+        let a = std::sync::Arc::new(Metrics::default());
+        let b = std::sync::Arc::new(Metrics::default());
+        a.sessions.store(7_000, Ordering::Relaxed);
+        b.sessions.store(6_500, Ordering::Relaxed);
+        a.snapshot_pass_max_ms.store(12, Ordering::Relaxed);
+        b.snapshot_pass_max_ms.store(31, Ordering::Relaxed);
+        a.flow_rate_hz_x100.store(2000, Ordering::Relaxed);
+        b.flow_rate_hz_x100.store(1800, Ordering::Relaxed);
+        let all = Metrics::combine(&[a, b]);
+        assert_eq!(all.sessions.load(Ordering::Relaxed), 13_500);
+        assert_eq!(all.snapshot_pass_max_ms.load(Ordering::Relaxed), 31);
+        assert_eq!(all.flow_rate_hz_x100.load(Ordering::Relaxed), 1900);
     }
 }

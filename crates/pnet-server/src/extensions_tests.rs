@@ -9,6 +9,16 @@ struct FakeWorld {
     damaged: Vec<(u64, u64, u32, f32)>,
     /// How often somebody asked for a copy of everybody.
     copies: std::cell::Cell<usize>,
+    // ---- Admin menu state the fake core keeps.
+    balances: HashMap<u64, i64>,
+    banned: Vec<u64>,
+    allowed: Vec<String>,
+    blocked: Vec<String>,
+    allowlist: bool,
+    world: WorldSnapshot,
+    vehicles: Vec<VehicleSnapshot>,
+    grants: Vec<(u64, i64)>,
+    next_vehicle: u64,
 }
 
 impl FakeWorld {
@@ -20,6 +30,7 @@ impl FakeWorld {
                     id: *id,
                     name: name.to_string(),
                     admin: *admin,
+                    rights: if *admin { rights::IN_GAME } else { 0 },
                     position: Vec3::new(*x, 0.0, 0.0),
                     health: 200.0,
                     flags: FLAG_ON_FOOT,
@@ -75,6 +86,115 @@ impl World for FakeWorld {
     fn vehicle_damage(&mut self, player: u64, vehicle: u64, flags: u32, health: f32) -> Result<(), &'static str> {
         self.damaged.push((player, vehicle, flags, health));
         Ok(())
+    }
+    fn admin_server_name(&self) -> String {
+        "Fake Server".into()
+    }
+    fn admin_players(&self) -> Vec<AdminPlayer> {
+        self.players
+            .iter()
+            .map(|p| AdminPlayer {
+                id: p.id,
+                name: p.name.clone(),
+                admin: p.admin,
+                health: p.health,
+                armor: 25.0,
+                vehicle: 0,
+                seat: 0,
+                balance: *self.balances.get(&p.id).unwrap_or(&0),
+            })
+            .collect()
+    }
+    fn admin_ban(&mut self, player: u64) -> bool {
+        if self.players.iter().any(|p| p.id == player) {
+            self.banned.push(player);
+            true
+        } else {
+            false
+        }
+    }
+    fn admin_allow(&mut self, name: &str) -> bool {
+        self.allowed.push(name.to_string());
+        true
+    }
+    fn admin_block(&mut self, name: &str) -> bool {
+        self.blocked.push(name.to_string());
+        true
+    }
+    fn admin_allowlist(&self) -> bool {
+        self.allowlist
+    }
+    fn admin_set_allowlist(&mut self, on: bool) {
+        self.allowlist = on;
+    }
+    fn admin_world(&self) -> WorldSnapshot {
+        self.world
+    }
+    fn admin_set_time(&mut self, hour: u32, minute: u32) -> bool {
+        if hour > 23 || minute > 59 {
+            return false;
+        }
+        self.world.clock_seconds = hour * 3600 + minute * 60;
+        true
+    }
+    fn admin_set_weather(&mut self, weather: u8) -> bool {
+        if weather > 8 {
+            return false;
+        }
+        self.world.weather = weather;
+        self.world.revision = self.world.revision.wrapping_add(1);
+        true
+    }
+    fn admin_vehicles(&self) -> Vec<VehicleSnapshot> {
+        self.vehicles.clone()
+    }
+    fn admin_spawn_vehicle(&mut self, model: u64, at: Vec3) -> Option<VehicleSnapshot> {
+        if model == 0 || self.vehicles.len() >= 512 {
+            return None;
+        }
+        self.next_vehicle += 1;
+        let vehicle = fake_vehicle(self.next_vehicle, model, at, 0, Vec::new());
+        self.vehicles.push(vehicle.clone());
+        Some(vehicle)
+    }
+    fn admin_remove_vehicle(&mut self, vehicle: u64) -> bool {
+        let before = self.vehicles.len();
+        self.vehicles.retain(|v| v.id != vehicle);
+        self.vehicles.len() != before
+    }
+    fn admin_grant(&mut self, player: u64, amount: i64) -> bool {
+        if !self.players.iter().any(|p| p.id == player) {
+            return false;
+        }
+        *self.balances.entry(player).or_insert(0) += amount;
+        self.grants.push((player, amount));
+        true
+    }
+    fn admin_tick(&self) -> u64 {
+        4242
+    }
+    fn admin_npcs(&self) -> usize {
+        7
+    }
+}
+
+fn fake_vehicle(id: u64, model: u64, at: Vec3, driver: u64, occupants: Vec<crate::protocol::SeatOccupant>) -> VehicleSnapshot {
+    VehicleSnapshot {
+        id,
+        model,
+        position: at,
+        rotation: crate::protocol::Quat::IDENTITY,
+        velocity: Vec3::new(0.0, 0.0, 0.0),
+        health: 1000.0,
+        doors: 0,
+        honk: false,
+        engine: false,
+        flags: 0,
+        driver,
+        owner: 0,
+        occupants,
+        seq: 0,
+        age_ms: 0,
     }
 }
 
@@ -212,6 +332,7 @@ fn pvp_off_refuses_every_hit() {
     let mut world = FakeWorld::with(&[(1, "Alpha", false, 0.0), (2, "Beta", false, 4.0)]);
     let mut ext = Extensions::new(ExtConfig {
         pvp: false,
+        looks_by_interest: false,
         ..Default::default()
     });
     assert_eq!(accepted(&ext.on_message(&mut world, 1, &hit(2, 30.0, false, 0.0, 4.0)).1), Some(false));
@@ -345,7 +466,7 @@ fn resources_run_commands_filter_chat_talk_to_clients_and_ship_client_scripts() 
 
     // Admins can restart a resource; players cannot.
     let (_, out) = ext.on_message(&mut world, 2, &ClientMessage::Event(ClientEvent::Chat { text: "/restart demo".into() }));
-    assert_eq!(chat_texts(&out), vec![(Some(2), "/restart is for server admins".into())]);
+    assert_eq!(chat_texts(&out), vec![(Some(2), "/restart is for server admins with the right to run resources".into())]);
     let (_, out) = ext.on_message(&mut world, 1, &ClientMessage::Event(ClientEvent::Chat { text: "/restart demo".into() }));
     assert!(out.iter().any(|o| matches!(o, Out::All(ServerMessage::ResourceStop { name }) if name == "demo")));
     assert!(out.iter().any(|o| matches!(o, Out::All(ServerMessage::ResourceStart { name, .. }) if name == "demo")));
@@ -504,4 +625,47 @@ fn commands_see_the_world_as_it_is_and_earlier_answers_come_first() {
     world.players[0].position.x = 6.5;
     world.players[0].admin = true;
     assert_eq!(ask(&mut ext, &mut world), vec![(Some(1), "at 6.5 true".into())]);
+}
+
+/// What an admin may do is asked for every operation, in the menu and in the chat.
+#[test]
+fn an_admin_only_does_what_he_has_the_right_to() {
+    let mut world = FakeWorld::with(&[(1, "Mod", true, 0.0), (2, "Beta", false, 1.0)]);
+    world.players[0].rights = rights::PLAYERS;
+    let audit = std::env::temp_dir().join(format!("ext-audit-{}.jsonl", std::process::id()));
+    let _ = std::fs::remove_file(&audit);
+    let mut ext = Extensions::new(ExtConfig { audit_log: Some(audit.clone()), ..Default::default() });
+    let told = |outs: &[Out]| {
+        outs.iter().find_map(|out| match out {
+            Out::To(1, ServerMessage::ScriptEvent { name, payload }) if name == ADMIN_RIGHTS_EVENT => Some(payload.clone()),
+            _ => None,
+        })
+    };
+    let joined = ext.on_join(&mut world, 1, "Mod");
+    assert!(told(&joined).unwrap().contains(&format!("\"rights\":{}", rights::PLAYERS)));
+    assert!(told(&ext.on_join(&mut world, 2, "Beta")).is_none());
+    let mut ask = |world: &mut FakeWorld, player: u64, request: &str| {
+        let (_, outs) = ext.on_message(world, player, &ClientMessage::ScriptEvent { name: ADMIN_EVENT.into(), payload: request.into() });
+        outs.iter()
+            .find_map(|out| match out {
+                Out::To(_, ServerMessage::ScriptEvent { name, payload }) if name == ADMIN_REPLY_EVENT => Some(payload.clone()),
+                _ => None,
+            })
+            .unwrap()
+    };
+    assert!(ask(&mut world, 1, r#"[1,"status"]"#).contains("\"ok\":true"));
+    assert!(ask(&mut world, 1, r#"[2,"grant",2,100]"#).contains("without the right"));
+    assert!(ask(&mut world, 1, r#"[3,"restart"]"#).contains("without the right"));
+    assert!(ask(&mut world, 1, r#"[4,"kick",2]"#).contains("\"ok\":true"));
+    assert!(ask(&mut world, 2, r#"[5,"kick",1]"#).contains("not mark you as an admin"));
+    // The server's own operation is not for anybody in the game.
+    assert!(ask(&mut world, 1, r#"[6,"_rights",2]"#).contains("\"ok\":false"));
+    assert_eq!(world.kicked.len(), 1);
+    let written = std::fs::read_to_string(&audit).unwrap();
+    assert_eq!(written.lines().count(), 1, "{written}");
+    assert!(written.contains("\"action\":\"kick\"") && written.contains("[in the game: Mod]"), "{written}");
+    let (_, outs) = ext.on_message(&mut world, 1, &ClientMessage::Event(ClientEvent::Chat { text: "/stop demo".into() }));
+    let text = format!("{outs:?}");
+    assert!(text.contains("right to run resources"), "{text}");
+    let _ = std::fs::remove_file(audit);
 }

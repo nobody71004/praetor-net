@@ -7,7 +7,7 @@
 use std::io::Write;
 use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -34,6 +34,7 @@ mod auth;
 mod backend;
 #[path = "legacy/charstore.rs"]
 mod charstore;
+mod borders;
 mod cluster;
 #[path = "legacy/companion.rs"]
 mod companion;
@@ -43,13 +44,20 @@ mod shard_sync;
 /// Protocol 9: appearance, player damage and Lua/JavaScript resources. The
 /// same file the GNS server uses.
 mod extensions;
+mod lifecycle;
+mod lines;
 mod metrics_http;
+mod supervise;
 #[path = "legacy/mods.rs"]
 mod mods;
 #[path = "legacy/npc.rs"]
 mod npc;
+#[path = "legacy/progress.rs"]
+mod progress;
 #[path = "legacy/protocol.rs"]
 mod protocol;
+#[path = "legacy/roster.rs"]
+mod roster;
 #[path = "legacy/state.rs"]
 mod state;
 
@@ -107,6 +115,8 @@ enum Command {
         #[arg(long, default_value_t = 3600)]
         ttl_seconds: u64,
     },
+    /// Run a game server: a gateway with its zones, one process each. With
+    /// --legacy, one process with one world.
     Serve(ServeArgs),
     /// Run one authoritative simulation zone for the multi-zone gateway.
     Zone(cluster::ZoneArgs),
@@ -175,6 +185,17 @@ impl CellArgs {
 
 #[derive(clap::Args, Clone)]
 struct ServeArgs {
+    /// Run the single process of 0.10.8 and before instead of a cluster.
+    #[arg(long)]
+    legacy: bool,
+    /// Zone processes of the cluster. Default: one for two CPU cores, at most one
+    /// for 500 places, 2 to 16.
+    #[arg(long)]
+    zones: Option<u16>,
+    /// UDP fronts of the cluster; each holds --sessions players. On Linux they
+    /// all share --port, elsewhere they take --port, --port + 1, ...
+    #[arg(long, default_value_t = 1)]
+    fronts: usize,
     #[arg(long, default_value = "127.0.0.1")]
     bind: String,
     #[arg(long, default_value_t = pnet_core::server::DEFAULT_PORT)]
@@ -216,9 +237,8 @@ struct ServeArgs {
     snap_threads: usize,
     #[arg(long, default_value_t = 8)]
     handshake_workers: usize,
-    /// Per-IP handshake attempts per second. The loopback load test needs a
-    /// high value; a public server should use 16–64.
-    #[arg(long, default_value_t = 100_000)]
+    /// Handshakes per IP address and second. Loopback is not counted.
+    #[arg(long, default_value_t = 32)]
     hs_per_ip: u32,
     /// Stop after this many seconds and write the report. 0 runs forever.
     #[arg(long, default_value_t = 0)]
@@ -284,12 +304,21 @@ struct ServeArgs {
     /// Every character's appearance (protocol 9).
     #[arg(long, default_value = "appearances.json")]
     appearance_store: PathBuf,
+    /// Bans, blocked names and the allowlist.
+    #[arg(long, default_value = "moderation.json")]
+    moderation: PathBuf,
     /// Turn player versus player damage off.
     #[arg(long)]
     no_pvp: bool,
     /// Comma-separated names that get admin menus. Never taken from a client.
     #[arg(long, default_value = "")]
     admins: String,
+    /// Comma-separated account usernames that may manage this server from
+    /// the website owner panel. Display names and player names are never
+    /// matched; an in-game admin (--admins) who needs the owner panel must
+    /// have their account username here too.
+    #[arg(long, default_value = "")]
+    owners: String,
     #[arg(long, default_value_t = 0)]
     starting_balance: i64,
     /// Anti-cheat violations inside the window that kick a player. 0 logs only.
@@ -378,13 +407,22 @@ struct ServeArgs {
 }
 
 fn main() -> Result<()> {
+    // Standard output keeps the log and the status lines, written by a thread of their own.
+    let lines = lines::start();
     tracing_subscriber::fmt()
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
+        .with_writer(lines)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
-    let cli = Cli::parse();
+    let result = command(Cli::parse());
+    lines::finish();
+    result
+}
+
+fn command(cli: Cli) -> Result<()> {
     match cli.command {
         Command::Keygen { out } => {
             let (public, secret) = crypto::keygen(&out)?;
@@ -435,7 +473,13 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Rendezvous { bind, port, cells } => run_rendezvous(&bind, port, &cells),
-        Command::Serve(args) => run(args),
+        Command::Serve(args) => match supervise::legacy_reason(&args) {
+            Some(reason) => {
+                tracing::info!("legacy mode, one process with one world: {reason}");
+                run(args)
+            }
+            None => supervise::run(args),
+        },
         Command::ClusterKeygen { out } => cluster::run_cluster_keygen(&out),
         Command::Zone(args) => cluster::run_zone(args),
         Command::Gateway(args) => cluster::run_gateway(args),
@@ -644,6 +688,16 @@ fn build_shard(args: &ServeArgs) -> Result<Option<pnet_core::shard::ShardConfig>
     Ok(Some(shard))
 }
 
+/// The bearer token of the admin API.
+pub(crate) fn admin_token() -> Option<String> {
+    env_token(&[
+        "PRAETOR_SERVER_TOKEN",
+        "PRAETOR_ADMIN_TOKEN",
+        "EAGLE_EYE_SERVER_TOKEN",
+        "EAGLE_EYE_ADMIN_TOKEN",
+    ])
+}
+
 pub(crate) fn env_token(names: &[&str]) -> Option<String> {
     names.iter().find_map(|name| {
         std::env::var(name)
@@ -671,13 +725,7 @@ fn database_url(args: &ServeArgs) -> Option<String> {
     database_url_from(args.database_url.clone())
 }
 
-/// Connect the shared account database, preload characters and sessions, and
-/// start the off-loop character writer. Used by serve and by every zone.
-pub(crate) fn connect_account_store(
-    url: &str,
-    core: &mut state::Core,
-    scope: &str,
-) -> Result<(database::Database, Arc<Mutex<auth::SessionCache>>)> {
+fn connect_database(url: &str, scope: &str) -> Result<database::Database> {
     let mut connected = None;
     for attempt in 1..=5 {
         match database::Database::connect(url) {
@@ -694,9 +742,17 @@ pub(crate) fn connect_account_store(
             }
         }
     }
-    let Some(database) = connected else {
-        bail!("character database is configured but unavailable; refusing name-based joins");
-    };
+    connected.context("character database is configured but unavailable; refusing name-based joins")
+}
+
+/// Connect the shared account database, preload characters and sessions, and
+/// start the off-loop character writer. Used by serve and by every zone.
+pub(crate) fn connect_account_store(
+    url: &str,
+    core: &mut state::Core,
+    scope: &str,
+) -> Result<(database::Database, Arc<Mutex<auth::SessionCache>>)> {
+    let database = connect_database(url, scope)?;
     let characters = database
         .load_all_characters()
         .context("load character rows")?;
@@ -751,6 +807,40 @@ pub(crate) fn view_limits_from(
     Ok(limits)
 }
 
+/// `--owners`: comma-separated account usernames, each once.
+pub(crate) fn owner_list(text: &str) -> Vec<String> {
+    let mut owners: Vec<String> = Vec::new();
+    for name in text.split(',').map(str::trim).filter(|name| !name.is_empty()) {
+        if !owners.iter().any(|owner| owner.eq_ignore_ascii_case(name)) {
+            owners.push(name.to_string());
+        }
+    }
+    owners
+}
+
+/// Accounts for a gateway: sign-ins go to the database, and the sessions stay
+/// in memory and up to date. The characters are the zones' business.
+pub(crate) fn connect_sessions(url: &str) -> Result<(database::Database, Arc<Mutex<auth::SessionCache>>)> {
+    let database = connect_database(url, "gateway account database")?;
+    let sessions = database.load_active_sessions(now_ms()).context("load active sessions")?;
+    let cache = Arc::new(Mutex::new(auth::SessionCache::from_stored(sessions)));
+    shard_sync::follow_sessions(database.clone(), cache.clone())?;
+    Ok((database, cache))
+}
+
+/// Loads the characters of the account database into a fresh core and starts
+/// the off-loop writer. Called for every shard run, including a restart.
+fn apply_account_store(database: &database::Database, core: &mut state::Core) -> Result<()> {
+    let characters = database
+        .load_all_characters()
+        .context("load character rows")?;
+    core.set_character_store(
+        characters,
+        charstore::CharacterStore::start(database.clone()),
+    );
+    Ok(())
+}
+
 fn run(args: ServeArgs) -> Result<()> {
     let protocol = Protocol::parse(&args.protocol)?;
     if args.sessions == 0 || args.sessions > pnet_core::world::SLOT_COUNT {
@@ -760,78 +850,51 @@ fn run(args: ServeArgs) -> Result<()> {
         );
     }
     let state_limits = view_limits(&args)?;
-    let secret = crypto::load_secret(&args.key)?;
-    let join_public_key = match &args.join_public_key {
-        Some(path) => Some(crypto::load_join_public(path)?),
-        None => None,
-    };
     let loopback_bind = args
         .bind
         .parse::<IpAddr>()
         .map(|address| address.is_loopback())
         .unwrap_or(false);
-    if !loopback_bind && join_public_key.is_none() && !args.allow_open {
+    if !loopback_bind && args.join_public_key.is_none() && !args.allow_open {
         bail!(
             "a non-loopback bind needs --join-public-key PATH; use --allow-open only for a deliberate open test shard"
         );
     }
-    let heartbeat = build_heartbeat(&args)?;
+    let join_public_key = match &args.join_public_key {
+        Some(path) => Some(crypto::load_join_public(path)?),
+        None => None,
+    };
 
-    let shutdown = Arc::new(AtomicBool::new(false));
-    {
-        let flag = shutdown.clone();
-        ctrlc::set_handler(move || flag.store(true, Ordering::SeqCst))
-            .context("install shutdown handler")?;
-    }
+    // Ctrl+C stops the shard, saves the world and ends the supervisor loop.
+    ctrlc::set_handler(lifecycle::request_exit).context("install shutdown handler")?;
 
-    let mut initial_core = state::Core::new(args.name.clone(), args.starting_balance);
-    initial_core.set_admins(&args.admins);
-    initial_core.set_snapshot_hz(args.snapshot_hz.clamp(1, 60) as u16);
-    initial_core.set_view(state_limits);
-    initial_core.set_vehicle_orphan_ms(args.vehicle_orphan_seconds.saturating_mul(1_000));
-    initial_core.set_ac(
-        args.ac_strikes,
-        args.ac_window_seconds.saturating_mul(1_000),
-    );
-    initial_core
-        .load_progression(&args.progression)
-        .map_err(|error| anyhow::anyhow!("could not load progression: {error}"))?;
-
+    // One account store for the whole process: the admin API keeps answering
+    // account and owner sign-ins while the shard itself is stopped.
     let mut auth_db: Option<database::Database> = None;
     let mut auth_cache: Option<Arc<Mutex<auth::SessionCache>>> = None;
     if let Some(url) = database_url(&args) {
+        let mut bootstrap = state::Core::new(args.name.clone(), args.starting_balance);
         let (database, cache) =
-            connect_account_store(&url, &mut initial_core, "character database")?;
+            connect_account_store(&url, &mut bootstrap, "character database")?;
         auth_db = Some(database);
         auth_cache = Some(cache);
     } else {
         tracing::info!("character database: not configured, using progression.json");
     }
 
-    let core = Arc::new(Mutex::new(initial_core));
-    let shard_sync = match (&auth_db, &auth_cache) {
-        (Some(database), Some(sessions)) => Some(shard_sync::ShardSync::start(
-            database.clone(),
-            core.clone(),
-            sessions.clone(),
-            args.public_address
-                .clone()
-                .unwrap_or_else(|| format!("{}:{}", args.name, args.port)),
-        )?),
-        _ => None,
-    };
-    let manifests = mods::load(&args.mods_dir);
-    apply_mod_vehicles(&core, &manifests);
-
-    let admin_token = env_token(&[
-        "PRAETOR_SERVER_TOKEN",
-        "PRAETOR_ADMIN_TOKEN",
-        "EAGLE_EYE_SERVER_TOKEN",
-        "EAGLE_EYE_ADMIN_TOKEN",
-    ]);
+    let admin_token = admin_token();
     if auth_db.is_some() && admin_token.is_none() {
         bail!("accounts need the admin API for logins; set PRAETOR_SERVER_TOKEN");
     }
+
+    // The core handle stays the same for the whole process; each shard run
+    // replaces its contents. The admin API runs the in-game admin operations
+    // against the backend of the current run.
+    let core = Arc::new(Mutex::new(state::Core::new(
+        args.name.clone(),
+        args.starting_balance,
+    )));
+    let backend_slot: Arc<Mutex<Option<Arc<PraetorBackend>>>> = Arc::new(Mutex::new(None));
     let metrics = Arc::new(Metrics::default());
     if args.metrics {
         let token = admin_token
@@ -849,14 +912,26 @@ fn run(args: ServeArgs) -> Result<()> {
         if !args.admin_bind.parse::<IpAddr>()?.is_loopback() {
             bail!("admin API must bind to a loopback address");
         }
+        // Server owners on the website: --owners (account usernames only).
+        // --admins holds player names, which anyone can choose at join, so it
+        // never grants the owner panel.
+        let owners = owner_list(&args.owners);
         let config = admin::AdminConfig {
             bind: args.admin_bind.clone(),
             port: args.admin_port,
             token,
             audit_path: args.audit_log.clone(),
+            server_name: args.name.clone(),
+            owners,
         };
-        admin::start(core.clone(), config, auth_db, auth_cache.clone())
-            .context("start admin API")?;
+        admin::start(
+            core.clone(),
+            config,
+            auth_db.clone(),
+            auth_cache.clone(),
+            backend_slot.clone(),
+        )
+        .context("start admin API")?;
     } else {
         tracing::warn!("PRAETOR_SERVER_TOKEN is not set; admin HTTP API disabled");
     }
@@ -875,85 +950,133 @@ fn run(args: ServeArgs) -> Result<()> {
     interest
         .validate()
         .map_err(|error| anyhow::anyhow!("interest settings: {error}"))?;
+    let manifests = mods::load(&args.mods_dir);
 
-    let backend = if protocol == Protocol::Game {
-        let backend = PraetorBackend::new(core.clone(), auth_cache, &manifests, args.voice_range)
-            .with_extensions(extensions::ExtConfig {
-                appearance_store: Some(args.appearance_store.clone()),
-                resources_dir: Some(args.resources.clone()),
-                resource_data_dir: Some(args.resource_data.clone()),
-                pvp: !args.no_pvp,
-            });
-        backend.start_resources();
-        Some(Arc::new(backend))
-    } else {
-        None
-    };
-    let backend_dyn: Option<Arc<dyn GameBackend>> = backend
-        .as_ref()
-        .map(|backend| backend.clone() as Arc<dyn GameBackend>);
-
-    if protocol == Protocol::Game {
-        tracing::info!(
-            sessions = args.sessions,
-            "game protocols {}; each player sees up to {} players within {} m and {} vehicles within {} m",
-            if args.no_state_v10 { "9" } else { "9 and 10" },
-            state_limits.max_players,
-            state_limits.player_radius,
-            state_limits.max_vehicles,
-            state_limits.vehicle_radius
+    // Supervisor loop: build the shard, run it, and either rebuild it at once
+    // (restart) or wait, with the admin API still up, for a start.
+    loop {
+        let mut initial_core = state::Core::new(args.name.clone(), args.starting_balance);
+        initial_core.set_admins(&args.admins);
+        initial_core.set_snapshot_hz(args.snapshot_hz.clamp(1, 60) as u16);
+        initial_core.set_view(state_limits);
+        initial_core.set_vehicle_orphan_ms(args.vehicle_orphan_seconds.saturating_mul(1_000));
+        initial_core.set_ac(
+            args.ac_strikes,
+            args.ac_window_seconds.saturating_mul(1_000),
         );
-    }
-    let cfg = ServerConfig {
-        bind: args.bind,
-        port: args.port,
-        max_sessions: args.sessions,
-        tick_hz: args.tick_hz,
-        snapshot_hz: args.snapshot_hz,
-        compress_snapshots: args.compress_snapshots,
-        rekey_records: pnet_core::packet::DEFAULT_REKEY_RECORDS,
-        protocol,
-        radius_m: args.radius.unwrap_or(80.0),
-        max_entities: args
-            .entities
-            .unwrap_or(24)
-            .min(pnet_core::proto::MAX_ENTITIES),
-        vehicle_radius_m: args.vehicle_radius.unwrap_or(450.0),
-        max_vehicles: args
-            .vehicles
-            .unwrap_or(48)
-            .min(pnet_core::game_protocol::MAX_VEHICLES),
-        state_v10: !args.no_state_v10,
-        state_limits,
-        snapshot_threads: args.snap_threads,
-        handshake_workers: args.handshake_workers,
-        handshakes_per_ip: args.hs_per_ip,
-        seconds: args.seconds,
-        server_name: args.name,
-        report: args.report,
-        quiet: args.quiet,
-        heartbeat,
-        join_public_key,
-        backend: backend_dyn,
-        shutdown: Some(shutdown),
-        metrics: Some(metrics),
-        priority_snapshots: args.priority_snapshots,
-        interest,
-        reliable: pnet_core::session::RelPolicy::default(),
-        shard,
-    };
+        initial_core
+            .load_progression(&args.progression)
+            .map_err(|error| anyhow::anyhow!("could not load progression: {error}"))?;
+        if let Some(database) = &auth_db {
+            apply_account_store(database, &mut initial_core)?;
+        }
+        *core.lock() = initial_core;
+        let shard_sync = match (&auth_db, &auth_cache) {
+            (Some(database), Some(sessions)) => Some(shard_sync::ShardSync::start(
+                database.clone(),
+                core.clone(),
+                sessions.clone(),
+                args.public_address
+                    .clone()
+                    .unwrap_or_else(|| format!("{}:{}", args.name, args.port)),
+            )?),
+            _ => None,
+        };
+        apply_mod_vehicles(&core, &manifests);
 
-    let server = Server::new(cfg, secret)?;
-    let result = server.run();
-    if let Some(backend) = &backend {
-        backend.shutdown();
-    }
-    if let Some(sync) = shard_sync {
-        sync.stop();
-    }
-    let report = result?;
-    if args.quiet {
-        println!("{}", serde_json::to_string(&report)?);
+        let backend = if protocol == Protocol::Game {
+            let backend =
+                PraetorBackend::new(core.clone(), auth_cache.clone(), &manifests, args.voice_range)
+                    .with_extensions(extensions::ExtConfig {
+                        appearance_store: Some(args.appearance_store.clone()),
+                        resources_dir: Some(args.resources.clone()),
+                        resource_data_dir: Some(args.resource_data.clone()),
+                        pvp: !args.no_pvp,
+                        looks_by_interest: false,
+                        audit_log: Some(args.audit_log.clone()),
+                    })
+                    .with_moderation(&args.moderation)
+                    .map_err(|error| anyhow::anyhow!(error))?;
+            backend.start_resources();
+            Some(Arc::new(backend))
+        } else {
+            None
+        };
+        *backend_slot.lock() = backend.clone();
+        let backend_dyn: Option<Arc<dyn GameBackend>> = backend
+            .as_ref()
+            .map(|backend| backend.clone() as Arc<dyn GameBackend>);
+
+        if protocol == Protocol::Game {
+            tracing::info!(
+                sessions = args.sessions,
+                "game protocols {}; each player sees up to {} players within {} m and {} vehicles within {} m",
+                if args.no_state_v10 { "9" } else { "9 and 10" },
+                state_limits.max_players,
+                state_limits.player_radius,
+                state_limits.max_vehicles,
+                state_limits.vehicle_radius
+            );
+        }
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let cfg = ServerConfig {
+            bind: args.bind.clone(),
+            port: args.port,
+            shared_port: false,
+            max_sessions: args.sessions,
+            tick_hz: args.tick_hz,
+            snapshot_hz: args.snapshot_hz,
+            compress_snapshots: args.compress_snapshots,
+            rekey_records: pnet_core::packet::DEFAULT_REKEY_RECORDS,
+            protocol,
+            radius_m: args.radius.unwrap_or(80.0),
+            max_entities: args
+                .entities
+                .unwrap_or(24)
+                .min(pnet_core::proto::MAX_ENTITIES),
+            vehicle_radius_m: args.vehicle_radius.unwrap_or(450.0),
+            max_vehicles: args
+                .vehicles
+                .unwrap_or(48)
+                .min(pnet_core::game_protocol::MAX_VEHICLES),
+            state_v10: !args.no_state_v10,
+            state_limits,
+            snapshot_threads: args.snap_threads,
+            handshake_workers: args.handshake_workers,
+            handshakes_per_ip: args.hs_per_ip,
+            seconds: args.seconds,
+            server_name: args.name.clone(),
+            report: args.report.clone(),
+            quiet: args.quiet,
+            heartbeat: build_heartbeat(&args)?,
+            join_public_key,
+            backend: backend_dyn,
+            shutdown: Some(shutdown.clone()),
+            metrics: Some(metrics.clone()),
+            priority_snapshots: args.priority_snapshots,
+            interest: interest.clone(),
+            reliable: pnet_core::session::RelPolicy::default(),
+            shard: shard.clone(),
+        };
+        let secret = crypto::load_secret(&args.key)?;
+        let server = Server::new(cfg, secret)?;
+        lifecycle::begin_run(shutdown);
+        let result = server.run();
+        *backend_slot.lock() = None;
+        if let Some(backend) = &backend {
+            backend.shutdown();
+        }
+        if let Some(sync) = shard_sync {
+            sync.stop();
+        }
+        let report = result?;
+        if args.quiet {
+            println!("{}", serde_json::to_string(&report)?);
+        }
+        if !lifecycle::finish_run() {
+            break;
+        }
+        tracing::info!("restarting the shard");
     }
     Ok(())
 }

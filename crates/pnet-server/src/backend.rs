@@ -5,22 +5,28 @@
 //! legacy GNS listener. Praetor only moves the encoded messages.
 
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
-use pnet_core::game_backend::{AppFrame, GameBackend, JoinTicket};
+use pnet_core::game_backend::{AppFrame, GameBackend, JoinTicket, Near};
 use pnet_core::proto10::StateFrame;
 use tracing::{info, warn};
 
 use crate::auth::{AuthError, Identity, SessionCache};
-use crate::extensions::{ExtConfig, Extensions, Out, World, WorldPlayer};
+use crate::extensions::{AdminPlayer, ExtConfig, Extensions, Out, World, WorldPlayer};
 use crate::mods::ModManifest;
 use crate::protocol::{
-    ClientEvent, ClientMessage, ServerMessage, WorldEvent, DEFAULT_VOICE_RANGE_METRES,
+    ClientEvent, ClientMessage, ServerMessage, Vec3, VehicleSnapshot, WorldEvent, WorldSnapshot,
+    DEFAULT_VOICE_RANGE_METRES,
 };
-use crate::state::{now_ms, Core, JoinError};
+use crate::state::{now_ms, Core, EventScope, Guest, JoinError, NamePolicy};
 
 const MAX_WELCOME_BODY: usize = 880;
+/// With a character database, the progression file is written with every fourth
+/// round of saves: each two minutes.
+const BACKUP_EVERY: u32 = 4;
 
 /// The full game core, shared with the admin and account HTTP API.
 pub struct PraetorBackend {
@@ -29,6 +35,11 @@ pub struct PraetorBackend {
     mod_welcome: Vec<String>,
     voice_range: f32,
     last_save_ms: Mutex<u64>,
+    save_round: Mutex<u32>,
+    /// The moderation file and what it holds.
+    moderation: Mutex<Option<(PathBuf, NamePolicy)>>,
+    /// The progression file is being written.
+    saving: Arc<AtomicBool>,
     /// The `leonida:population` event last sent: (when, a signature of who is on).
     population: Mutex<(u64, u64)>,
     /// Player names shared between state frames. Locked before the core.
@@ -36,6 +47,9 @@ pub struct PraetorBackend {
     /// Protocol 9: appearance, player damage, Lua/JavaScript resources. Locked
     /// after the core, never before it.
     ext: Mutex<Extensions>,
+    /// Frames made outside the tick (an admin action from the loopback API,
+    /// such as a resource start): sent with the next tick.
+    pending: Mutex<Vec<AppFrame>>,
 }
 
 /// The core as the extensions see it.
@@ -50,6 +64,7 @@ impl World for CoreWorld<'_> {
                 id: p.id,
                 name: p.name,
                 admin: p.admin,
+                rights: p.rights,
                 position: p.position,
                 health: p.health,
                 flags: p.flags,
@@ -58,14 +73,31 @@ impl World for CoreWorld<'_> {
     }
 
     fn player(&self, id: u64) -> Option<WorldPlayer> {
-        self.0.snapshot_source().players.get(&id).map(|p| WorldPlayer {
-            id,
-            name: p.profile.name.clone(),
-            admin: p.profile.admin,
-            position: p.position,
-            health: p.health,
-            flags: p.flags,
-        })
+        self.0
+            .snapshot_source()
+            .players
+            .get(&id)
+            .map(|p| WorldPlayer {
+                id,
+                name: p.profile.name.clone(),
+                admin: self.0.player_rights(id) & crate::extensions::rights::IN_GAME != 0,
+                rights: self.0.player_rights(id),
+                position: p.position,
+                health: p.health,
+                flags: p.flags,
+            })
+            .or_else(|| {
+                // A player of another zone who hit one of ours.
+                self.0.guest().filter(|guest| guest.id == id).map(|guest| WorldPlayer {
+                    id,
+                    name: String::new(),
+                    admin: false,
+                    rights: 0,
+                    position: guest.position,
+                    health: guest.health,
+                    flags: guest.flags,
+                })
+            })
     }
 
     fn discard_vehicle(&mut self, player: u64, vehicle: u64) -> Result<(), &'static str> {
@@ -82,6 +114,109 @@ impl World for CoreWorld<'_> {
 
     fn kick(&mut self, player: u64, reason: &str) {
         self.0.kick_with_reason(player, reason);
+    }
+
+    // ---- Admin menu (`leonida:admin`).
+
+    fn admin_server_name(&self) -> String {
+        self.0.server_name.clone()
+    }
+
+    fn admin_players(&self) -> Vec<AdminPlayer> {
+        self.0
+            .players_view()
+            .into_iter()
+            .map(|p| AdminPlayer {
+                id: p.id,
+                name: p.name,
+                admin: p.admin,
+                health: p.health,
+                armor: p.armor,
+                vehicle: p.vehicle_id,
+                seat: p.seat,
+                balance: p.balance,
+            })
+            .collect()
+    }
+
+    fn admin_ban(&mut self, player: u64) -> bool {
+        self.0.admin_ban(player)
+    }
+
+    fn admin_allow(&mut self, name: &str) -> bool {
+        self.0.admin_allow(name)
+    }
+
+    fn admin_block(&mut self, name: &str) -> bool {
+        self.0.admin_block(name)
+    }
+
+    fn admin_allowlist(&self) -> bool {
+        self.0.allowlist_only()
+    }
+
+    fn admin_set_allowlist(&mut self, on: bool) {
+        self.0.set_allowlist_only(on);
+    }
+
+    fn admin_world(&self) -> WorldSnapshot {
+        self.0.world_snapshot()
+    }
+
+    fn admin_set_time(&mut self, hour: u32, minute: u32) -> bool {
+        self.0.set_world_time(hour, minute)
+    }
+
+    fn admin_set_weather(&mut self, weather: u8) -> bool {
+        self.0.set_world_weather(weather)
+    }
+
+    fn admin_vehicles(&self) -> Vec<VehicleSnapshot> {
+        self.0.vehicle_snapshots()
+    }
+
+    fn admin_spawn_vehicle(&mut self, model: u64, at: Vec3) -> Option<VehicleSnapshot> {
+        self.0.spawn_vehicle(model, at)
+    }
+
+    fn admin_remove_vehicle(&mut self, vehicle: u64) -> bool {
+        self.0.admin_remove_vehicle(vehicle, now_ms())
+    }
+
+    fn admin_grant(&mut self, player: u64, amount: i64) -> bool {
+        self.0.economy_grant(player, amount)
+    }
+
+    fn admin_tick(&self) -> u64 {
+        self.0.current_tick()
+    }
+
+    fn admin_npcs(&self) -> usize {
+        self.0.npc_count()
+    }
+
+    fn admin_restart(&mut self) -> bool {
+        // The menu's reply leaves with the next tick: ask for the restart a
+        // moment later so the reply is on its way before the shard rebuilds.
+        if crate::lifecycle::state() != crate::lifecycle::State::Running {
+            return false;
+        }
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            crate::lifecycle::request_restart();
+        });
+        true
+    }
+
+    fn admin_stop(&mut self) -> bool {
+        if crate::lifecycle::state() != crate::lifecycle::State::Running {
+            return false;
+        }
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            crate::lifecycle::request_stop();
+        });
+        true
     }
 }
 
@@ -113,6 +248,10 @@ fn out_frames(core: &Core, outs: Vec<Out>) -> Vec<AppFrame> {
     }
     frames
 }
+
+/// Joins done before the world is free for others again, so a batch does not
+/// hold up the snapshots of the zone.
+const JOINS_PER_LOCK: usize = 64;
 
 impl PraetorBackend {
     /// `NpcSnapshot` messages for every player, or only for `only` (the
@@ -161,9 +300,13 @@ impl PraetorBackend {
                 DEFAULT_VOICE_RANGE_METRES
             },
             last_save_ms: Mutex::new(now_ms()),
+            save_round: Mutex::new(0),
+            moderation: Mutex::new(None),
+            saving: Arc::new(AtomicBool::new(false)),
             population: Mutex::new((0, 0)),
             names: Mutex::new(HashMap::new()),
             ext: Mutex::new(Extensions::new(ExtConfig::default())),
+            pending: Mutex::new(Vec::new()),
         }
     }
 
@@ -171,6 +314,38 @@ impl PraetorBackend {
     pub fn with_extensions(self, config: ExtConfig) -> Self {
         *self.ext.lock() = Extensions::new(config);
         self
+    }
+
+    /// Bans, blocks and the allowlist come from this file and go back to it.
+    pub fn with_moderation(self, path: &Path) -> Result<Self, String> {
+        let policy = NamePolicy::load(path)?;
+        if !policy.banned.is_empty() || !policy.blocked.is_empty() {
+            info!("moderation: {} banned and {} blocked name(s)", policy.banned.len(), policy.blocked.len());
+        }
+        self.core.lock().set_policy(policy.clone());
+        *self.moderation.lock() = Some((path.to_path_buf(), policy));
+        Ok(self)
+    }
+
+    /// Admins from the website: in force and in the file at once.
+    pub fn change_admins(&self, change: &mut dyn FnMut(&mut std::collections::BTreeMap<String, crate::state::AdminEntry>)) {
+        let mut core = self.core.lock();
+        core.change_admins(|admins| change(admins));
+        self.save_moderation(&core);
+    }
+
+    fn save_moderation(&self, core: &Core) {
+        let mut moderation = self.moderation.lock();
+        let Some((path, saved)) = moderation.as_mut() else {
+            return;
+        };
+        if saved == core.policy() {
+            return;
+        }
+        match core.policy().save(path) {
+            Ok(()) => *saved = core.policy().clone(),
+            Err(error) => warn!("moderation save failed: {error}"),
+        }
     }
 
     /// Starts every resource in the resources folder. Nobody is in the world
@@ -182,6 +357,44 @@ impl PraetorBackend {
         info!("resources running: {}", ext.resource_names().join(", "));
     }
 
+    /// Runs one admin operation from outside the game loop: the same checks
+    /// and answers as the in-game admin menu. The caller (the loopback admin
+    /// API) is already authenticated. Frames the operation makes (resource
+    /// scripts to players) go out with the next tick.
+    pub fn admin_op(&self, op: &str, args: &[serde_json::Value]) -> Result<serde_json::Value, String> {
+        let mut core = self.core.lock();
+        let mut ext = self.ext.lock();
+        let mut outs = Vec::new();
+        let result = ext.admin_execute(&mut CoreWorld(&mut core), 0, op, args, &mut outs);
+        let frames = out_frames(&core, outs);
+        if !frames.is_empty() {
+            self.pending.lock().extend(frames);
+        }
+        result
+    }
+
+    /// A message from a player who is in another zone about a player of this
+    /// one. Only a hit can cross a border like that; everything else belongs to
+    /// the sender's own zone.
+    pub fn guest_message(&self, guest: Guest, data: &[u8]) -> Vec<AppFrame> {
+        let Ok(message @ ClientMessage::Damage(_)) = bincode::deserialize::<ClientMessage>(data) else {
+            return Vec::new();
+        };
+        let mut core = self.core.lock();
+        core.set_guest(Some(guest));
+        let (_, outs) = self
+            .ext
+            .lock()
+            .on_message(&mut CoreWorld(&mut core), guest.id, &message);
+        core.set_guest(None);
+        out_frames(&core, outs)
+    }
+
+    /// Running resources and the resources on disk that can be started.
+    pub fn resource_lists(&self) -> (Vec<String>, Vec<String>) {
+        self.ext.lock().resource_lists()
+    }
+
     /// Save online characters and progression before the process exits.
     pub fn shutdown(&self) {
         let mut core = self.core.lock();
@@ -189,9 +402,36 @@ impl PraetorBackend {
             warn!("progression save failed at shutdown: {error}");
         }
         core.save_characters();
+        self.save_moderation(&core);
         core.shutdown_character_store();
         info!("character store drained for shutdown");
         self.ext.lock().shutdown(&mut CoreWorld(&mut core));
+    }
+
+    /// Saves the progression file on its own thread. Skipped while the last
+    /// save is still running.
+    fn save_progression_later(&self, core: &mut Core) {
+        if self.saving.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let Some(save) = core.progression_changes() else {
+            self.saving.store(false, Ordering::Release);
+            return;
+        };
+        let (core, saving) = (self.core.clone(), self.saving.clone());
+        let started = std::thread::Builder::new()
+            .name("progression".into())
+            .spawn(move || {
+                match save.write() {
+                    Ok(newer) => core.lock().adopt_progress(newer),
+                    Err(error) => warn!("progression save failed: {error}"),
+                }
+                saving.store(false, Ordering::Release);
+            });
+        if let Err(error) = started {
+            self.saving.store(false, Ordering::Release);
+            warn!("progression save failed: {error}");
+        }
     }
 
     fn account(&self, token: &str) -> Result<Option<Identity>, String> {
@@ -206,6 +446,53 @@ impl PraetorBackend {
             .verify(token)
             .map(Some)
             .map_err(|error| error.message())
+    }
+
+    /// Several joins with the world locked once (a zone's `JoinBatch`): with
+    /// one lock per join each of them waited behind the messages of everybody
+    /// who is already in, 0.6 ms a join when thousands arrive at once.
+    pub fn join_many(&self, items: &[(String, String)]) -> Vec<Result<JoinTicket, String>> {
+        let accounts: Vec<_> = items.iter().map(|(_, token)| self.account(token)).collect();
+        let mut out = Vec::with_capacity(items.len());
+        let mut left = items.iter().zip(accounts).peekable();
+        while left.peek().is_some() {
+            let mut core = self.core.lock();
+            for ((name, _), account) in left.by_ref().take(JOINS_PER_LOCK) {
+                out.push(account.and_then(|account| self.join_with(&mut core, account, name)));
+            }
+        }
+        out
+    }
+
+    fn join_with(&self, core: &mut Core, account: Option<Identity>, name: &str) -> Result<JoinTicket, String> {
+        let (player_id, profile) = core
+            .join_account(name, account.as_ref())
+            .map_err(|error| error.to_string())?;
+        let welcome = core
+            .welcome(player_id)
+            .and_then(fit_welcome)
+            .ok_or_else(|| "could not build Welcome".to_string())?;
+        let mut frames = Vec::new();
+        for text in &self.mod_welcome {
+            if let Some(data) = encode(ServerMessage::Event(WorldEvent::Announcement {
+                text: text.clone(),
+            })) {
+                frames.push(AppFrame::to(player_id, data, true));
+            }
+        }
+        frames.extend(drain_events(core));
+        let outs = self
+            .ext
+            .lock()
+            .on_join(&mut CoreWorld(core), player_id, &profile.name);
+        frames.extend(out_frames(core, outs));
+        info!(player = player_id, "player joined as {}", profile.name);
+        Ok(JoinTicket {
+            player_id,
+            name: profile.name,
+            welcome,
+            frames,
+        })
     }
 }
 
@@ -224,35 +511,7 @@ impl GameBackend for PraetorBackend {
 
     fn join(&self, _slot: u32, name: &str, token: &str) -> Result<JoinTicket, String> {
         let account = self.account(token)?;
-        let mut core = self.core.lock();
-        let (player_id, profile) = core
-            .join_account(name, account.as_ref())
-            .map_err(|error| error.to_string())?;
-        let welcome = core
-            .welcome(player_id)
-            .and_then(fit_welcome)
-            .ok_or_else(|| "could not build Welcome".to_string())?;
-        let mut frames = Vec::new();
-        for text in &self.mod_welcome {
-            if let Some(data) = encode(ServerMessage::Event(WorldEvent::Announcement {
-                text: text.clone(),
-            })) {
-                frames.push(AppFrame::to(player_id, data, true));
-            }
-        }
-        frames.extend(drain_events(&mut core));
-        let outs = self
-            .ext
-            .lock()
-            .on_join(&mut CoreWorld(&mut core), player_id, &profile.name);
-        frames.extend(out_frames(&core, outs));
-        info!(player = player_id, "player joined as {}", profile.name);
-        Ok(JoinTicket {
-            player_id,
-            name: profile.name,
-            welcome,
-            frames,
-        })
+        self.join_with(&mut self.core.lock(), account, name)
     }
 
     fn leave(&self, player_id: u64) -> Vec<AppFrame> {
@@ -305,9 +564,7 @@ impl GameBackend for PraetorBackend {
                         }
                     }
                     for event in outcome.broadcast {
-                        if let Some(data) = encode(ServerMessage::Event(event)) {
-                            frames.push(AppFrame::broadcast(data, true));
-                        }
+                        event_frames(&core, event, &mut frames);
                     }
                 }
             }
@@ -374,9 +631,11 @@ impl GameBackend for PraetorBackend {
     }
 
     fn tick(&self) -> Vec<AppFrame> {
+        let mut frames = std::mem::take(&mut *self.pending.lock());
         let mut core = self.core.lock();
         core.tick();
-        let mut frames = drain_events(&mut core);
+        let mut events = drain_events(&mut core);
+        frames.append(&mut events);
         let outs = self.ext.lock().tick(&mut CoreWorld(&mut core));
         frames.extend(out_frames(&core, outs));
         for (player_id, reason) in core.take_kicks() {
@@ -394,10 +653,15 @@ impl GameBackend for PraetorBackend {
         let mut last = self.last_save_ms.lock();
         if now.saturating_sub(*last) >= 30_000 {
             *last = now;
-            if let Err(error) = core.save_progression() {
-                warn!("progression save failed: {error}");
-            }
             core.save_characters();
+            self.save_moderation(&core);
+            // With a character database the file is a backup.
+            let mut round = self.save_round.lock();
+            *round += 1;
+            let every = if core.accounts_enabled() { BACKUP_EVERY } else { 1 };
+            if *round % every == 0 {
+                self.save_progression_later(&mut core);
+            }
         }
         frames
     }
@@ -626,6 +890,8 @@ mod tests {
             resources_dir: Some(dir.join("resources")),
             resource_data_dir: Some(dir.join("data")),
             pvp: true,
+            looks_by_interest: false,
+            audit_log: None,
         });
         backend.start_resources();
         let alpha = backend.join(0, "Alpha", "").expect("alpha");
@@ -1195,11 +1461,84 @@ mod tests {
 }
 
 fn drain_events(core: &mut Core) -> Vec<AppFrame> {
-    core.take_events()
-        .into_iter()
-        .filter_map(|event| encode(ServerMessage::Event(event)))
-        .map(|data| AppFrame::broadcast(data, true))
-        .collect()
+    let events = core.take_events();
+    let mut frames = Vec::new();
+    for event in events {
+        event_frames(core, event, &mut frames);
+    }
+    frames
+}
+
+/// World events sent to every player, to one player, and to the players near
+/// a vehicle (with the reliable frames that took), since start. The zone
+/// stats line and `event_stats` report them.
+static EVENTS_ALL: AtomicU64 = AtomicU64::new(0);
+static EVENTS_ONE: AtomicU64 = AtomicU64::new(0);
+static EVENTS_NEAR: AtomicU64 = AtomicU64::new(0);
+static EVENTS_NEAR_FRAMES: AtomicU64 = AtomicU64::new(0);
+
+/// `(to everyone, to one player, near a vehicle, frames for those)` since
+/// start.
+pub fn event_stats() -> (u64, u64, u64, u64) {
+    (
+        EVENTS_ALL.load(Ordering::Relaxed),
+        EVENTS_ONE.load(Ordering::Relaxed),
+        EVENTS_NEAR.load(Ordering::Relaxed),
+        EVENTS_NEAR_FRAMES.load(Ordering::Relaxed),
+    )
+}
+
+/// One world event as reliable frames for the players it concerns
+/// (`Core::event_scope`): vehicle events go to the players who can see the
+/// vehicle, a claim's answer to its claimer, the rest to everyone.
+fn event_frames(core: &Core, event: WorldEvent, frames: &mut Vec<AppFrame>) {
+    let scope = core.event_scope(&event);
+    let Some(data) = encode(ServerMessage::Event(event)) else {
+        return;
+    };
+    match scope {
+        // A zone sees only its own players: the gateway finds everyone near
+        // the place, on both sides of a border.
+        EventScope::Near {
+            position,
+            radius,
+            also,
+        } if core.zone_id().0 != 0 => {
+            EVENTS_NEAR.fetch_add(1, Ordering::Relaxed);
+            frames.push(AppFrame::near(
+                Near {
+                    x: position.x,
+                    y: position.y,
+                    radius,
+                    also,
+                },
+                data,
+            ));
+        }
+        EventScope::All => {
+            EVENTS_ALL.fetch_add(1, Ordering::Relaxed);
+            frames.push(AppFrame::broadcast(data, true));
+        }
+        EventScope::Player(player_id) => {
+            EVENTS_ONE.fetch_add(1, Ordering::Relaxed);
+            frames.push(AppFrame::to(player_id, data, true));
+        }
+        EventScope::Near {
+            position,
+            radius,
+            also,
+        } => {
+            let mut players = core.players_near(position, radius);
+            if also != 0 && !players.contains(&also) {
+                players.push(also);
+            }
+            EVENTS_NEAR.fetch_add(1, Ordering::Relaxed);
+            EVENTS_NEAR_FRAMES.fetch_add(players.len() as u64, Ordering::Relaxed);
+            for player_id in players {
+                frames.push(AppFrame::to(player_id, data.clone(), true));
+            }
+        }
+    }
 }
 
 /// Load data-only manifests and spawn their fixed vehicles.

@@ -848,7 +848,7 @@ pub struct Reliable {
     pub body: Vec<u8>,
 }
 
-pub const REL_HDR: usize = 1 + 4 + 4 + 1;
+pub const REL_HDR: usize = 1 + 4 + 4;
 
 impl Reliable {
     pub fn encode(&self) -> Vec<u8> {
@@ -891,6 +891,21 @@ mod tests {
         };
         assert_eq!(Input::decode(&input.encode()).unwrap().seq, 9);
         assert_eq!(input.encode().len(), 29);
+    }
+
+    /// The end of a session without a Kick is a message without a body
+    /// (`AppFrame::rejoin`). Clients before 0.10.9 dropped it as too short.
+    #[test]
+    fn a_reliable_message_may_be_empty() {
+        let frame = Reliable {
+            kind: KIND_APP8,
+            msg_id: 3,
+            ack: 0,
+            body: Vec::new(),
+        };
+        let back = Reliable::decode(&frame.encode()).unwrap();
+        assert_eq!((back.kind, back.msg_id, back.body.len()), (KIND_APP8, 3, 0));
+        assert!(Reliable::decode(&[KIND_APP8, 0, 0]).is_err());
     }
 
     #[test]

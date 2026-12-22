@@ -98,6 +98,22 @@ impl SessionCache {
         (new, gone)
     }
 
+    /// Take over what other servers did to sessions lately, read at `read_ms`:
+    /// new ones come in, ended or expired ones go. Returns how many of each.
+    pub fn update(&mut self, rows: Vec<StoredSession>, read_ms: u64) -> (usize, usize) {
+        let (ended, active): (Vec<_>, Vec<_>) =
+            rows.into_iter().partition(|row| row.expires_at_ms <= read_ms);
+        let gone = ended
+            .iter()
+            .filter(|row| self.entries.remove(&row.token_hash).is_some())
+            .count();
+        let before = self.entries.len();
+        for (hash, session) in Self::from_stored(active).entries {
+            self.entries.insert(hash, session);
+        }
+        (self.entries.len() - before, gone)
+    }
+
     pub fn insert(&mut self, session: &SessionInfo) {
         self.entries.insert(
             token_hash(&session.token),
@@ -526,6 +542,25 @@ fn unavailable(action: &str, error: anyhow::Error) -> AuthError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_ended_session_goes_with_the_next_recent_rows() {
+        let token = |n: u8| format!("{n:02x}").repeat(TOKEN_BYTES);
+        let row = |n: u8, expires_at_ms| StoredSession {
+            token_hash: token_hash(&token(n)),
+            account_id: n as u64,
+            username: format!("u{n}"),
+            display_name: format!("U{n}"),
+            expires_at_ms,
+        };
+        let later = now_ms() + 60_000;
+        let mut cache = SessionCache::from_stored(vec![row(1, later), row(2, later)]);
+        assert_eq!(cache.update(vec![row(1, 0), row(3, later)], now_ms()), (1, 1));
+        assert!(cache.verify(&token(1)).is_err(), "ended on another server");
+        assert_eq!(cache.verify(&token(2)).unwrap().account_id, 2, "not in the recent rows: stays");
+        assert_eq!(cache.verify(&token(3)).unwrap().account_id, 3);
+        assert_eq!(cache.update(vec![row(1, 0)], now_ms()), (0, 0));
+    }
 
     #[test]
     fn sync_takes_over_other_servers_sessions_and_keeps_fresh_ones() {

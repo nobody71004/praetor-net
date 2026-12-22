@@ -162,6 +162,13 @@ impl Session {
 }
 
 impl Session {
+    /// The server itself was late by `ms`: it could not read what this player
+    /// sent meanwhile, so the time does not count as their silence.
+    pub fn forgive(&mut self, ms: u64, now_ms: u64) {
+        self.last_seen_ms = (self.last_seen_ms + ms).min(now_ms);
+        self.rel_tx.forgive(ms, now_ms);
+    }
+
     pub fn send_plain(
         &mut self,
         socket: &UdpSocket,
@@ -190,6 +197,30 @@ impl Session {
             .seal(ty, self.conn, ack, bits, plain)
             .map_err(|error| io::Error::new(io::ErrorKind::Other, error.to_string()))?;
         let n = socket.send_to(packet, addr)?;
+        self.bytes_out += n as u64;
+        self.flow.on_sent(seq, n, now_ms);
+        Ok(n)
+    }
+
+    /// Seal like `send_plain` but queue the datagram in `batch`, which sends
+    /// many per system call (`SendBatch`). Returns the datagram's length; a
+    /// datagram the kernel later refuses shows in the batch's `failed`.
+    pub fn queue_plain(
+        &mut self,
+        batch: &mut crate::sendbatch::SendBatch,
+        socket: &UdpSocket,
+        ty: u8,
+        plain: &[u8],
+        now_ms: u64,
+    ) -> io::Result<usize> {
+        let seq = self.tx.next_seq();
+        let (ack, bits) = self.rx.ack();
+        let packet = self
+            .tx
+            .seal(ty, self.conn, ack, bits, plain)
+            .map_err(|error| io::Error::new(io::ErrorKind::Other, error.to_string()))?;
+        let n = packet.len();
+        batch.push(socket, self.addr, packet);
         self.bytes_out += n as u64;
         self.flow.on_sent(seq, n, now_ms);
         Ok(n)
@@ -609,6 +640,13 @@ impl ReliableTx {
             .values()
             .next()
             .is_some_and(|p| now_ms.saturating_sub(p.first_ms) > RELIABLE_DEAD_MS)
+    }
+
+    /// The server itself was late by `ms`: the other side gets that time back.
+    pub fn forgive(&mut self, ms: u64, now_ms: u64) {
+        for pending in self.pending.values_mut() {
+            pending.first_ms = (pending.first_ms + ms).min(now_ms);
+        }
     }
 
     pub fn frame(&self, id: u32) -> Option<&[u8]> {

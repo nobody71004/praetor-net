@@ -2,6 +2,7 @@
 //! the state machine can be tested at 2048-player scale without sockets.
 
 use crate::auth::Identity;
+use crate::cluster::packed::{Row, Rows};
 use crate::charstore::CharacterStore;
 use crate::database::{CharacterRow, CharacterSave};
 use crate::extensions::rights;
@@ -10,6 +11,7 @@ use crate::progress::{ProgressRecord, ProgressStore};
 use crate::protocol::*;
 use pnet_core::game_protocol as core_protocol;
 use pnet_core::proto10::{PlayerState, RawState, StateLimits};
+use pnet_core::proto11::IdHasher;
 use pnet_core::zone::{self, ZoneId};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -18,6 +20,10 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 use tracing::{debug, info, warn};
+
+/// Players and vehicles by id. The ids are the server's own, so nobody can
+/// choose them to collide.
+type IdMap<V> = HashMap<u64, V, std::hash::BuildHasherDefault<IdHasher>>;
 
 pub const PLAYER_INTEREST_RADIUS: f32 = 350.0;
 pub const VEHICLE_INTEREST_RADIUS: f32 = 450.0;
@@ -244,6 +250,9 @@ pub struct Player {
     pub profile: PlayerProfile,
     /// `normalized_name` of the profile's name, which never changes online.
     name_key: String,
+    /// The name as state frames share it: one string, however often it is shown.
+    #[serde(skip)]
+    shown_name: std::sync::OnceLock<std::sync::Arc<str>>,
     /// Account owner when accounts are enabled. Carried across zone handoffs
     /// so the target zone can save the character without waiting for a sync.
     #[serde(default)]
@@ -771,13 +780,13 @@ impl std::error::Error for JoinError {}
 pub struct Core {
     pub server_name: String,
     pub starting_balance: i64,
-    players: HashMap<u64, Player>,
+    players: IdMap<Player>,
     /// How many of `players` have this name key (one, or two for a moment
     /// while a player changes zones). Asking every player instead made a
     /// ramp of thousands of joins quadratic.
     online_names: HashMap<String, u32>,
     guest: Option<Guest>,
-    vehicles: HashMap<u64, Vehicle>,
+    vehicles: IdMap<Vehicle>,
     policy: NamePolicy,
     /// Names the server marks as admins. The client never sets this.
     admin_names: HashSet<String>,
@@ -850,10 +859,10 @@ impl Core {
         Self {
             server_name: server_name.into(),
             starting_balance,
-            players: HashMap::new(),
+            players: IdMap::default(),
             online_names: HashMap::new(),
             guest: None,
-            vehicles: HashMap::new(),
+            vehicles: IdMap::default(),
             policy: NamePolicy::default(),
             admin_names: HashSet::new(),
             pending_disconnects: Vec::new(),
@@ -1092,6 +1101,10 @@ impl Core {
 
     pub fn player_count(&self) -> usize {
         self.players.len()
+    }
+
+    pub fn has_player(&self, player_id: u64) -> bool {
+        self.players.contains_key(&player_id)
     }
 
     /// Names only. The companion must never receive positions, health or
@@ -1784,6 +1797,7 @@ impl Core {
             Player {
                 profile: profile.clone(),
                 name_key: key,
+                shown_name: std::sync::OnceLock::new(),
                 account_id: owner_account,
                 position,
                 velocity: Vec3::new(0.0, 0.0, 0.0),
@@ -2734,9 +2748,8 @@ impl Core {
     /// Everything protocol 10 sends, copied in one pass. `names` shares one
     /// `Arc` per player between passes, so this does not allocate a string for
     /// every player at 20 Hz.
-    pub fn raw_state(&self, names: &mut HashMap<u64, std::sync::Arc<str>>) -> RawState {
+    pub fn raw_state(&self) -> RawState {
         let now = now_ms();
-        names.retain(|id, _| self.players.contains_key(id));
         RawState {
             tick: self.tick,
             server_time_ms: now,
@@ -2745,15 +2758,15 @@ impl Core {
                 .players
                 .values()
                 .map(|p| {
-                    let name = names
-                        .entry(p.profile.id)
-                        .or_insert_with(|| p.profile.name.as_str().into());
-                    if **name != *p.profile.name {
-                        *name = p.profile.name.as_str().into();
-                    }
+                    let shown = p.shown_name.get_or_init(|| p.profile.name.as_str().into());
+                    let name = if **shown == *p.profile.name {
+                        shown.clone()
+                    } else {
+                        p.profile.name.as_str().into()
+                    };
                     PlayerState {
                         id: p.profile.id,
-                        name: name.clone(),
+                        name,
                         position: to_core_vec(p.position),
                         velocity: to_core_vec(p.velocity),
                         yaw: p.yaw,
@@ -2784,6 +2797,45 @@ impl Core {
                 .map(to_core_npc)
                 .collect(),
         }
+    }
+
+    /// The same for a zone's gateway, as flat rows: the shortest hold of the
+    /// lock there is.
+    pub fn raw_rows(&self) -> Rows {
+        let now = now_ms();
+        let mut rows = Rows::with_capacity(self.players.len());
+        rows.tick = self.tick;
+        rows.server_time_ms = now;
+        rows.world = to_core_world(self.world_snapshot());
+        for p in self.players.values() {
+            rows.push(&Row {
+                id: p.profile.id,
+                position: [p.position.x, p.position.y, p.position.z],
+                velocity: [p.velocity.x, p.velocity.y, p.velocity.z],
+                yaw: p.yaw,
+                pitch: p.pitch,
+                health: p.health,
+                armor: p.armor,
+                weapon: p.weapon,
+                flags: p.flags,
+                vehicle_id: p.vehicle_id,
+                seat: p.seat,
+                seq: p.seq,
+                age_ms: age_ms(p.last_update_ms, now),
+                character_hash: p.character_hash,
+                model: p.model,
+                level: p.level,
+                xp: p.xp,
+            });
+        }
+        rows.vehicles = self.vehicles.values().map(|v| to_core_vehicle(v.snapshot_at(now))).collect();
+        rows.npcs = self.npcs.all_snapshots(now).map(to_core_npc).collect();
+        rows
+    }
+
+    /// The names of these players, for `raw_rows`.
+    pub fn names_of(&self, ids: &[u64]) -> Vec<Option<String>> {
+        ids.iter().map(|id| self.players.get(id).map(|p| p.profile.name.clone())).collect()
     }
 
     /// Every player id and the position used for zone ownership. A seated
@@ -3477,8 +3529,8 @@ pub fn level_for_xp(xp: u32) -> u16 {
 /// one or more worker threads. It stays `Sync`, so the network loop can build
 /// every player's snapshot in parallel while holding the same read guard.
 pub struct SnapshotSource<'a> {
-    pub players: &'a HashMap<u64, Player>,
-    pub vehicles: &'a HashMap<u64, Vehicle>,
+    pub players: &'a IdMap<Player>,
+    pub vehicles: &'a IdMap<Vehicle>,
     pub tick: u64,
     pub world: WorldSnapshot,
     pub view: StateLimits,
@@ -5121,8 +5173,7 @@ mod tests {
         let mut partial = transfer.clone();
         partial.players[0].profile.id = (1u64 << 32) | 99;
         assert!(zone_two.import_zone_transfer(partial).is_err());
-        let mut names = HashMap::new();
-        let raw = zone_two.raw_state(&mut names);
+        let raw = zone_two.raw_state();
         assert_eq!(raw.players.len(), 3);
         assert!(raw
             .players

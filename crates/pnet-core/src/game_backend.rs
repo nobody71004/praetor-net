@@ -13,6 +13,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::proto10::StateFrame;
+use crate::proto11::CellFrame;
 
 /// One reliable or unreliable application message.
 #[derive(Clone, Debug)]
@@ -129,6 +130,10 @@ pub trait GameBackend: Send + Sync {
     ///
     /// `None` keeps protocol 10 sessions on `snapshot()` and `periodic()`.
     fn snapshot_frame(&self) -> Option<Arc<StateFrame>> {
+        None
+    }
+    /// The same for protocol 11 sessions: the world encoded once for everybody.
+    fn cell_frame(&self) -> Option<Arc<CellFrame>> {
         None
     }
     /// Called once per server tick. Returns events and kicks.

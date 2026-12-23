@@ -10,8 +10,13 @@ name = "pnet-load"
 path = "src/main.rs"
 
 [dependencies]
+mimalloc.workspace = true
 pnet-core = { path = "../pnet-core" }
 anyhow.workspace = true
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# epoll: only bots whose socket has data are asked for it.
+libc = "0.2"

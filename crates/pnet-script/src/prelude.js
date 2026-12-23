@@ -93,6 +93,142 @@
     g[name] = (...args) => call(name, args);
   }
 
+  // ui: panels a script describes as objects (docs/SCRIPT_UI.md). The definition goes to the game as data; functions in it
+  // (onClick, onChange, onSubmit, onSelect, onClose) stay here and run when the player does it.
+  if (g.__ui) {
+    const raw = g.__ui;
+    delete g.__ui;
+    const server = side === "server";
+    const EVENTS = { onClick: "click", onChange: "change", onSubmit: "submit", onSelect: "select", onClose: "close" };
+    // Who has it open and the panel's id -> { nodes: node id -> { event: fn }, count }; the node "" is the panel itself.
+    // On the server every player has their own, so what one player's click runs is what was opened for that player; -1 is
+    // everybody's.
+    const panels = new Map();
+    const at = (target, id) => (server ? target : "") + "\n" + id;
+    const forget = (target, id) => {
+      for (const key of [...panels.keys()]) {
+        const cut = key.indexOf("\n");
+        if ((!server || target === -1 || key.slice(0, cut) === String(target)) && (id === undefined || key.slice(cut + 1) === id)) panels.delete(key);
+      }
+    };
+
+    // A copy of a widget without its functions, which go into `kept`.
+    const plain = (def, kept, count, panel, depth) => {
+      if (def === null || typeof def !== "object" || Array.isArray(def)) return def;
+      if (depth > 14) throw new Error("ui: rows and columns more than 12 deep");
+      const copy = {};
+      let mine = null;
+      for (const key of Object.keys(def)) {
+        const value = def[key];
+        if (value === undefined) continue;
+        if (typeof value === "function") {
+          if (!EVENTS[key]) throw new TypeError(`ui: ${key} is a function; only onClick, onChange, onSubmit, onSelect and onClose can be`);
+          (mine = mine || {})[EVENTS[key]] = value;
+        } else if (key === "children" && Array.isArray(value)) {
+          copy.children = value.filter((c) => c !== null && c !== undefined && c !== false).map((c) => plain(c, kept, count, false, depth + 1));
+        } else copy[key] = value;
+      }
+      if (mine) {
+        if (!panel && copy.id === undefined) copy.id = "#" + ++count.n;
+        kept.set(panel ? "" : String(copy.id), mine);
+      }
+      return copy;
+    };
+    const send = (target, ...rest) => (server ? raw(target, ...rest) : raw(...rest));
+
+    class Panel {
+      constructor(id, target) { this.id = id; this.target = target; }
+      // panel.set("price", { text: "$20" }) changes a widget, panel.set({ title: "..." }) the panel itself.
+      set(node, props) {
+        if (node !== null && typeof node === "object") { props = node; node = ""; }
+        if (props === null || typeof props !== "object") throw new TypeError("panel.set expects (id, object) or (object)");
+        const list = panels.get(at(this.target, this.id));
+        const kept = new Map();
+        const copy = plain(props, kept, list ? list.count : { n: 0 }, node === "", 1);
+        if (list) {
+          for (const [id, events] of kept) {
+            // Functions given to `set` belong to the widget that is changed.
+            const to = id === String(copy.id) && node !== "" ? node : id;
+            list.nodes.set(to, Object.assign(list.nodes.get(to) || {}, events));
+          }
+        }
+        if (node !== "") delete copy.id;
+        send(this.target, "set", this.id, String(node), copy);
+        return this;
+      }
+      on(node, event, fn) {
+        if (fn === undefined) { fn = event; event = node; node = ""; }
+        if (typeof fn !== "function") throw new TypeError("panel.on expects (id, event, function)");
+        const list = panels.get(at(this.target, this.id));
+        if (list) list.nodes.set(node, Object.assign(list.nodes.get(node) || {}, { [EVENTS[event] || event]: fn }));
+        return this;
+      }
+      close() { if (server) g.ui.close(this.target, this.id); else g.ui.close(this.id); }
+    }
+
+    g.ui = {
+      open(target, def) {
+        if (!server) { def = target; target = undefined; }
+        if (def === null || typeof def !== "object" || (server && typeof target !== "number")) {
+          throw new TypeError(server ? "ui.open expects (player, object)" : "ui.open expects an object");
+        }
+        if (typeof def.id !== "string" || !def.id) throw new TypeError("ui.open: a panel needs an id");
+        const kept = new Map();
+        const count = { n: 0 };
+        const copy = plain(def, kept, count, true, 1);
+        if (copy.children === undefined) copy.children = [];
+        if (target === -1) forget(-1, def.id);
+        panels.set(at(target, def.id), { nodes: kept, count });
+        send(target, "open", def.id, "", copy);
+        return new Panel(def.id, target);
+      },
+      close(target, id) {
+        if (!server) { id = id === undefined ? target : id; target = undefined; }
+        send(target, "close", id === undefined ? "" : String(id), "", {});
+        forget(target, id === undefined ? undefined : String(id));
+      },
+      closeAll(target) {
+        send(target, "close", "", "", {});
+        forget(target);
+      },
+    };
+
+    const me = call("getResourceName", []);
+    const heard = (source, resource, panel, node, kind, value) => {
+      if (resource !== me) return;
+      const list = panels.get(at(source, panel)) || (server ? panels.get(at(-1, panel)) : undefined);
+      const events = list && list.nodes.get(node);
+      const fn = events && events[kind];
+      if (kind === "close") panels.delete(at(source, panel));
+      if (fn) { if (server) fn(source, value); else fn(value); }
+    };
+    if (server) {
+      g.onNet("leonida:ui", heard);
+      g.on("playerDropped", (id) => { if (typeof id === "number" && id !== -1) forget(id); });
+    } else g.on("leonida:ui", (...args) => heard(undefined, ...args));
+  }
+
+  // onKey("E", fn): when a key goes down in the game (not while the player types).
+  if (g.isKeyDown) {
+    const codes = { SPACE: 0x20, ENTER: 0x0d, TAB: 0x09, ESCAPE: 0x1b, BACKSPACE: 0x08, SHIFT: 0x10, CTRL: 0x11, ALT: 0x12, PAGEUP: 0x21,
+      PAGEDOWN: 0x22, END: 0x23, HOME: 0x24, LEFT: 0x25, UP: 0x26, RIGHT: 0x27, DOWN: 0x28, INSERT: 0x2d, DELETE: 0x2e };
+    g.onKey = (key, fn) => {
+      let code = key;
+      if (typeof key === "string") {
+        const name = key.toUpperCase();
+        const f = /^F(\d+)$/.exec(name);
+        code = codes[name] || (f && f[1] >= 1 && f[1] <= 24 ? 0x6f + Number(f[1]) : /^[A-Z0-9]$/.test(name) ? name.charCodeAt(0) : undefined);
+      }
+      if (typeof code !== "number" || typeof fn !== "function") throw new TypeError("onKey expects (key, function)");
+      let down = true; // a key that is held when the script starts does not count
+      g.onTick(() => {
+        const is = g.isKeyDown(code);
+        if (is && !down) fn();
+        down = is;
+      });
+    };
+  }
+
   const run = (where, fn, args) => {
     try {
       return fn(...args);

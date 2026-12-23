@@ -18,12 +18,13 @@ use serde::{Deserialize, Serialize};
 /// added 64-bit vehicle model keys, 16 seats, vehicle claims for any game
 /// vehicle, enter rejections and vehicle removal events.
 pub const PROTOCOL_VERSION: u16 = 9;
-/// Most players on one shard: every session slot of the transport.
-/// `--sessions` sets the limit of a running server (2,048 by default).
-pub const MAX_PLAYERS: usize = pnet_core::world::SLOT_COUNT;
-/// Vehicles one core keeps (a server, or one zone of a cluster). 1,000 was
-/// too few for a 30,000-player cluster with a car for every seventh player.
-pub const MAX_VEHICLES: usize = 8_192;
+/// Most players in one game world: a server, or one zone of a cluster. Every
+/// zone can hold everybody. It was 8,192 until 0.2.0, the session slots of one
+/// UDP front, so a cluster of four zones refused joins at 32,768 players.
+/// `--sessions` and `--fronts` set the limit of a running server.
+pub const MAX_PLAYERS: usize = 65_536;
+/// Vehicles one world keeps.
+pub const MAX_VEHICLES: usize = 65_536;
 /// Network seat 0 is the driver/pilot; 1.. are passengers in the title's
 /// own seat order (title seat index + 1).
 pub const MAX_VEHICLE_SEATS: usize = 16;

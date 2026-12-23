@@ -11,6 +11,7 @@
 // The status line is one json! object with more than 64 fields.
 #![recursion_limit = "256"]
 
+pub mod aead;
 pub mod cells;
 pub mod client;
 pub mod crypto;
@@ -29,12 +30,14 @@ pub mod packet;
 mod pool;
 pub mod proto;
 pub mod proto10;
+pub mod proto11;
 pub mod proto8;
 pub mod rendezvous;
 pub mod sendbatch;
 pub mod server;
 pub mod session;
 pub mod shard;
+pub mod throttle;
 pub mod vehicles;
 pub mod view;
 pub mod world;

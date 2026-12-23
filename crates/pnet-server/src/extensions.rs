@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -767,8 +768,15 @@ fn script_thread(rx: mpsc::Receiver<ToScripts>, link: WorldLink, data_dir: Optio
                 Request::Start(name, files) => reply.started = Some(runtime.start(&mut host, &name, &files)),
                 Request::Stop(name) => {
                     runtime.stop(&mut host, &name);
+                    host.close_ui(&name);
                 }
-                Request::StopAll => runtime.stop_all(&mut host),
+                Request::StopAll => {
+                    let names = runtime.resource_names();
+                    runtime.stop_all(&mut host);
+                    for name in names {
+                        host.close_ui(&name);
+                    }
+                }
                 Request::Emit(event, args) => reply.keep = runtime.emit(&mut host, &event, &args),
                 Request::Net(event, source, args) => runtime.net(&mut host, &event, source, args),
                 Request::Command(source, name, raw) => reply.ran = runtime.run_command(&mut host, source, &name, &raw),
@@ -802,9 +810,61 @@ pub const SERVER_FUNCTIONS: &[&str] = &[
     "kvpGet",
     "kvpSet",
     "kvpDelete",
+    "__ui",
 ];
 
+/// The script event that carries a panel to a game, and what the player did in
+/// it back.
+pub const UI_EVENT: &str = "leonida:ui";
+
+/// A panel's definition as script events. One event carries 760 bytes, a panel
+/// is often a few kilobytes: `[resource, id, part, parts, "text"]`, whose texts
+/// in a row are the JSON of the call.
+fn ui_messages(resource: &str, id: u64, text: &str) -> Vec<String> {
+    let resource = Value::String(resource.to_string()).to_string();
+    let room = MAX_SCRIPT_PAYLOAD - resource.len() - 40;
+    let mut parts: Vec<String> = vec![String::new()];
+    let mut used = 0;
+    for c in text.chars() {
+        // As it is written inside a JSON string. The text is JSON itself, so
+        // it has no control characters.
+        let bytes = if c == '"' || c == '\\' { 2 } else { c.len_utf8() };
+        if used + bytes > room {
+            parts.push(String::new());
+            used = 0;
+        }
+        parts.last_mut().expect("one part at least").push(c);
+        used += bytes;
+    }
+    let count = parts.len();
+    parts
+        .into_iter()
+        .enumerate()
+        .map(|(i, part)| format!("[{resource},{id},{i},{count},{}]", Value::String(part)))
+        .collect()
+}
+
 impl ServerHost<'_> {
+    fn send_ui(&mut self, resource: &str, target: i64, call: &Value) {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        // Kept in the range a double holds exactly: the game reads it as one.
+        let id = NEXT.fetch_add(1, Ordering::Relaxed) & 0xFFFF_FFFF;
+        for payload in ui_messages(resource, id, &call.to_string()) {
+            debug_assert!(payload.len() <= MAX_SCRIPT_PAYLOAD);
+            let message = ServerMessage::ScriptEvent { name: UI_EVENT.to_string(), payload };
+            if target < 0 {
+                self.out.push(Out::All(message));
+            } else {
+                self.out.push(Out::To(target as u64, message));
+            }
+        }
+    }
+
+    /// A resource that stopped leaves no panels behind.
+    fn close_ui(&mut self, resource: &str) {
+        self.send_ui(resource, -1, &serde_json::json!({"op": "close", "panel": ""}));
+    }
+
     /// The roster's entry: the name and who is here, not where they are now.
     fn known(&mut self, id: u64) -> Option<WorldPlayer> {
         match self.roster.get(&id) {
@@ -947,6 +1007,19 @@ impl Host for ServerHost<'_> {
                     return Err("kvpSet expects (key, value); keys are 1-128 characters".into());
                 }
                 self.kvp.set(resource, &key, args.get(1).cloned().unwrap_or(Value::Null));
+                Ok(Value::Null)
+            }
+            // `ui.open`, `panel:set` and `ui.close` for a player's game
+            // (docs/SCRIPT_UI.md): player, op, panel, widget, definition.
+            "__ui" => {
+                let target = arg_i64(args, 0).ok_or("ui: the first argument is the player's id, or -1 for everybody")?;
+                let call = serde_json::json!({
+                    "op": arg_text(args, 1),
+                    "panel": arg_text(args, 2),
+                    "node": arg_text(args, 3),
+                    "def": args.get(4).cloned().unwrap_or(Value::Null),
+                });
+                self.send_ui(resource, target, &call);
                 Ok(Value::Null)
             }
             "kvpDelete" => {

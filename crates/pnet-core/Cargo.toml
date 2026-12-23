@@ -13,7 +13,7 @@ serde.workspace = true
 serde_json.workspace = true
 socket2.workspace = true
 crossbeam-channel.workspace = true
-chacha20poly1305.workspace = true
+ring.workspace = true
 ed25519-dalek.workspace = true
 base64.workspace = true
 hkdf.workspace = true
@@ -32,3 +32,7 @@ ureq.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 # sendmmsg/recvmmsg for the snapshot pass and the receive thread.
 libc = "0.2"
+
+[dev-dependencies]
+# The older implementation of the same cipher: what it makes must be opened, and the other way round.
+chacha20poly1305.workspace = true

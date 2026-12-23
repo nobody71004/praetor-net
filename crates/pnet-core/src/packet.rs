@@ -24,10 +24,10 @@
 //! one snapshot inside a 1,200-byte datagram.
 
 use anyhow::{bail, Result};
-use chacha20poly1305::aead::{AeadInPlace, KeyInit};
-use chacha20poly1305::{ChaCha20Poly1305, Nonce, Tag};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
+
+use crate::aead::Cipher;
 
 pub const HDR: usize = 21;
 pub const TAG: usize = 16;
@@ -105,7 +105,7 @@ fn rekey_hmac(key: &[u8; 32], epoch: u32) -> [u8; 32] {
 /// Sending half. Keeps its own reusable buffer so a 20 Hz snapshot send does
 /// not allocate for every player.
 pub struct TxKey {
-    cipher: ChaCha20Poly1305,
+    cipher: Cipher,
     key: [u8; 32],
     epoch: u32,
     seq: u32,
@@ -134,7 +134,7 @@ impl TxKey {
     /// Test and tuning hook: rotate after `records` records in one epoch.
     pub fn with_rekey_after(key: &[u8; 32], dir: u32, records: u32) -> Self {
         Self {
-            cipher: ChaCha20Poly1305::new_from_slice(key).expect("32-byte key"),
+            cipher: Cipher::new(key),
             key: *key,
             epoch: 0,
             seq: 0,
@@ -166,7 +166,7 @@ impl TxKey {
         }
         let next = self.epoch + 1;
         self.key = rekey_hmac(&self.key, next);
-        self.cipher = ChaCha20Poly1305::new_from_slice(&self.key).expect("32-byte key");
+        self.cipher = Cipher::new(&self.key);
         self.epoch = next;
         self.seq = 0;
         Ok(())
@@ -203,12 +203,8 @@ impl TxKey {
         self.buf.extend_from_slice(plain);
         let tag = self
             .cipher
-            .encrypt_in_place_detached(
-                Nonce::from_slice(&nonce(self.dir, self.epoch, self.seq)),
-                &header,
-                &mut self.buf[HDR..],
-            )
-            .map_err(|_| anyhow::anyhow!("AEAD seal failed"))?;
+            .seal(nonce(self.dir, self.epoch, self.seq), &header, &mut self.buf[HDR..])
+            .ok_or_else(|| anyhow::anyhow!("AEAD seal failed"))?;
         self.buf.extend_from_slice(&tag);
         self.seq = self.seq.wrapping_add(1);
         Ok(&self.buf)
@@ -244,7 +240,7 @@ impl TxKey {
 pub struct Reserved {
     header: [u8; HDR],
     nonce: [u8; 12],
-    cipher: ChaCha20Poly1305,
+    cipher: Cipher,
 }
 
 impl Reserved {
@@ -259,12 +255,8 @@ impl Reserved {
         out.extend_from_slice(plain);
         let tag = self
             .cipher
-            .encrypt_in_place_detached(
-                Nonce::from_slice(&self.nonce),
-                &self.header,
-                &mut out[HDR..],
-            )
-            .map_err(|_| anyhow::anyhow!("AEAD seal failed"))?;
+            .seal(self.nonce, &self.header, &mut out[HDR..])
+            .ok_or_else(|| anyhow::anyhow!("AEAD seal failed"))?;
         out.extend_from_slice(&tag);
         Ok(())
     }
@@ -328,14 +320,14 @@ impl Window {
 
 struct PreviousKey {
     epoch: u32,
-    cipher: ChaCha20Poly1305,
+    cipher: Cipher,
     window: Window,
 }
 
 /// Receiving half. Rejects replays and records encrypted under an epoch that
 /// is too old to matter. A future epoch is derived forward from the chain.
 pub struct RxKey {
-    cipher: ChaCha20Poly1305,
+    cipher: Cipher,
     key: [u8; 32],
     dir: u32,
     epoch: u32,
@@ -346,7 +338,7 @@ pub struct RxKey {
 impl RxKey {
     pub fn new(key: &[u8; 32], dir: u32) -> Self {
         Self {
-            cipher: ChaCha20Poly1305::new_from_slice(key).expect("32-byte key"),
+            cipher: Cipher::new(key),
             key: *key,
             dir,
             epoch: 0,
@@ -373,7 +365,7 @@ impl RxKey {
         while self.epoch < epoch {
             let next = self.epoch + 1;
             let key = rekey_hmac(&self.key, next);
-            let cipher = ChaCha20Poly1305::new_from_slice(&key).expect("32-byte key");
+            let cipher = Cipher::new(&key);
             let old_cipher = std::mem::replace(&mut self.cipher, cipher);
             let old_window = std::mem::take(&mut self.window);
             self.previous.push_back(PreviousKey {
@@ -421,21 +413,15 @@ impl RxKey {
     }
 }
 
-fn decrypt(cipher: &ChaCha20Poly1305, dir: u32, header: &Header, buf: &mut [u8]) -> Option<usize> {
+fn decrypt(cipher: &Cipher, dir: u32, header: &Header, buf: &mut [u8]) -> Option<usize> {
     let mut aad = [0u8; HDR];
     aad.copy_from_slice(&buf[..HDR]);
     let plain_len = buf.len() - OVERHEAD;
     let mut tag_bytes = [0u8; TAG];
     tag_bytes.copy_from_slice(&buf[buf.len() - TAG..]);
     cipher
-        .decrypt_in_place_detached(
-            Nonce::from_slice(&nonce(dir, header.epoch, header.seq)),
-            &aad,
-            &mut buf[HDR..HDR + plain_len],
-            Tag::from_slice(&tag_bytes),
-        )
-        .ok()?;
-    Some(plain_len)
+        .open(nonce(dir, header.epoch, header.seq), &aad, &mut buf[HDR..HDR + plain_len], tag_bytes)
+        .then_some(plain_len)
 }
 
 fn nonce(dir: u32, epoch: u32, seq: u32) -> [u8; 12] {

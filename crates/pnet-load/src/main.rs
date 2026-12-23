@@ -7,6 +7,10 @@
 //! wait from the init send to the first Welcome the load loop reads, so the
 //! wait for the next tick is part of the number.
 
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
@@ -16,15 +20,17 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
-use pnet_core::client::{Client, ClientEvent, Protocol};
+use pnet_core::client::{CellMode, Client, ClientEvent, Protocol};
 use pnet_core::proto::Input;
 use pnet_core::view::{Hist, ViewStats};
 use serde::Serialize;
 
 mod crowd;
+mod ready;
 mod roam;
 
 use crowd::{Checked, CrowdBot};
+use ready::Ready;
 use roam::{RoamBot, RoamConfig};
 
 mod fighter;
@@ -65,6 +71,14 @@ struct Cli {
     /// Give the --clients number for a protocol 9 run, or less for a mixed one.
     #[arg(long, default_value_t = 0)]
     v9_clients: usize,
+    /// State wire of the other clients: 11 (cells) or 10 (deltas).
+    #[arg(long, default_value_t = 11)]
+    wire: u16,
+    /// One bot in this many reads everything the server sends; the others
+    /// open every datagram and read their own part of it. For runs with more
+    /// bots than the machine can decode the world for.
+    #[arg(long, default_value_t = 1)]
+    decode_every: usize,
     /// Measure rates and bytes only after every client is in sync; --seconds
     /// then counts from that moment. Without it the join ramp is included.
     #[arg(long)]
@@ -512,7 +526,7 @@ impl Mark {
             deltas: decoder.deltas,
             stale: decoder.stale,
             missing_key: decoder.missing_key,
-            malformed: decoder.malformed,
+            malformed: decoder.malformed + client.cells().map_or(0, |cells| cells.stats.malformed),
         }
     }
 
@@ -566,9 +580,58 @@ struct Bot {
     ever_peer: bool,
     handshake_started: Instant,
     handshake_ms: Option<u32>,
+    global: usize,
+    /// When it last heard from the server, or connected.
+    alive_ms: u64,
+    /// The connection is gone; it joins again at this time.
+    rejoin_ms: Option<u64>,
+    rejoins: u64,
+    lost: Vec<String>,
 }
 
 impl Bot {
+    /// A lost connection is made again, as the game does it. True when the
+    /// socket is a new one.
+    fn keep_connected(&mut self, cfg: &Config, now: u64) -> bool {
+        if self.crowd.is_some() || cfg.protocol != Protocol::Game {
+            return false;
+        }
+        if self.rejoin_ms.is_none() {
+            let patience = if self.client.welcomed { SILENT_MS } else { JOINING_MS };
+            let silent = now.saturating_sub(self.alive_ms) > patience;
+            if !silent && !self.client.failed {
+                return false;
+            }
+            self.rejoins += 1;
+            self.lost.push(match &self.client.fail_reason {
+                Some(reason) => reason.clone(),
+                None if self.client.welcomed => "nothing from the server for 12 s".into(),
+                None => "no answer to the join for 30 s".into(),
+            });
+            self.client.close();
+            self.rejoin_ms = Some(now + REJOIN_AFTER_MS * self.rejoins.min(16));
+        }
+        if self.rejoin_ms.is_some_and(|at| now < at) {
+            return false;
+        }
+        match open_client(cfg, self.global) {
+            Ok(mut fresh) => {
+                fresh.carry_on(&self.client);
+                self.client = fresh;
+                self.rejoin_ms = None;
+                self.alive_ms = now;
+                if let Some(roam) = self.roam.as_mut() {
+                    roam.start_again();
+                }
+                true
+            }
+            Err(_) => {
+                self.rejoin_ms = Some(now + REJOIN_AFTER_MS);
+                false
+            }
+        }
+    }
+
     fn ready(&self) -> bool {
         self.ever_synced && self.crowd.as_ref().map_or(true, CrowdBot::ready)
     }
@@ -649,6 +712,9 @@ struct LoadReport {
     roam_legs: u64,
     vehicle_inputs: u64,
     errors: u64,
+    /// Connections that were lost and made again, and why.
+    rejoins: u64,
+    lost: BTreeMap<String, u64>,
     threads: usize,
     seconds: u64,
     rate_hz: u64,
@@ -684,6 +750,16 @@ struct LoadReport {
     stale_frames: u64,
     missing_key_frames: u64,
     malformed_frames: u64,
+    /// Protocol 11: from sending a position to seeing it in the server's answer
+    /// (server work, both ways, and up to 20 ms until the bot looks).
+    echo_ms_p50: u32,
+    echo_ms_p95: u32,
+    echo_ms_p99: u32,
+    /// Other players each bot had in view at the end.
+    in_view_avg: f64,
+    in_view_p05: u32,
+    in_view_max: u32,
+    nameless_in_view: u64,
     /// Longest time a client went without a new state: median and worst client.
     longest_gap_ms_p50: u64,
     longest_gap_ms_max: u64,
@@ -963,6 +1039,8 @@ fn main() -> Result<()> {
         clients: cli.clients,
         index_offset: cli.index_offset,
         v9_clients,
+        wire: cli.wire,
+        decode_every: cli.decode_every.max(1),
         rate: cli.rate,
         base,
         rem,
@@ -1095,7 +1173,7 @@ fn main() -> Result<()> {
             Protocol::Game if v9_clients == cli.clients => {
                 pnet_core::game_protocol::PROTOCOL_VERSION
             }
-            Protocol::Game => pnet_core::proto10::STATE10_VERSION,
+            Protocol::Game => cli.wire,
         },
         v9_clients,
         steady: cli.steady && synced_in_time,
@@ -1118,6 +1196,8 @@ fn main() -> Result<()> {
     let mut rtts = Vec::new();
     let mut handshakes = Vec::new();
     let mut v9_snapshots = Vec::new();
+    let mut echo_ms = vec![0u64; 101];
+    let mut in_view: Vec<u32> = Vec::new();
     let mut v10_snapshots = Vec::new();
     let mut total = Mark::default();
     let mut gaps = Vec::new();
@@ -1134,6 +1214,10 @@ fn main() -> Result<()> {
         report.total_snapshots += result.snapshots;
         report.total_inputs += result.inputs;
         report.errors += result.errors;
+        report.rejoins += result.rejoins;
+        for (reason, count) in &result.lost {
+            *report.lost.entry(reason.clone()).or_default() += count;
+        }
         report.wan_dropped += result.wan_dropped;
         report.wan_delayed += result.wan_delayed;
         rtts.extend(result.rtts);
@@ -1145,6 +1229,11 @@ fn main() -> Result<()> {
         for (shard, count) in result.bots_per_shard {
             *report.bots_per_shard.entry(shard).or_default() += count;
         }
+        for (sum, one) in echo_ms.iter_mut().zip(&result.echo_ms) {
+            *sum += one;
+        }
+        in_view.extend(result.in_view);
+        report.nameless_in_view += result.nameless;
         v9_snapshots.extend(result.v9_snapshots);
         v10_snapshots.extend(result.v10_snapshots);
         total = total.fold(result.window, |a, b| a + b);
@@ -1177,6 +1266,24 @@ fn main() -> Result<()> {
     report.up_kbps_per_client = total.bytes_out as f64 * 8.0 / 1000.0 / window_seconds / clients;
     report.npc_batch_bytes = total.npc_batch_bytes;
     report.keyframes = total.keyframes;
+    let echo = |share: f64| {
+        let all: u64 = echo_ms.iter().sum();
+        let mut seen = 0;
+        echo_ms
+            .iter()
+            .position(|count| {
+                seen += count;
+                all > 0 && seen as f64 >= all as f64 * share
+            })
+            .map_or(0, |bucket| bucket as u32 * 10 + 5)
+    };
+    (report.echo_ms_p50, report.echo_ms_p95, report.echo_ms_p99) = (echo(0.5), echo(0.95), echo(0.99));
+    in_view.sort_unstable();
+    if let Some(max) = in_view.last() {
+        report.in_view_max = *max;
+        report.in_view_p05 = in_view[in_view.len() / 20];
+        report.in_view_avg = in_view.iter().map(|n| *n as f64).sum::<f64>() / in_view.len() as f64;
+    }
     report.deltas = total.deltas;
     report.nacks = total.nacks;
     report.stale_frames = total.stale;
@@ -1293,6 +1400,8 @@ struct Config {
     clients: usize,
     index_offset: usize,
     v9_clients: usize,
+    wire: u16,
+    decode_every: usize,
     rate: u64,
     base: usize,
     rem: usize,
@@ -1329,11 +1438,20 @@ struct ThreadResult {
     snapshots: u64,
     inputs: u64,
     errors: u64,
+    rejoins: u64,
+    lost: BTreeMap<String, u64>,
     wan_dropped: u64,
     wan_delayed: u64,
     rtts: Vec<u32>,
     handshakes: Vec<u32>,
     /// Counters over the measured window.
+    /// Bots looked at so far, when the results are added up.
+    at: usize,
+    /// Protocol 11: `Client::echo_ms` of every bot; players in view of the bots
+    /// that read everything, and those whose name had not come.
+    echo_ms: Vec<u64>,
+    in_view: Vec<u32>,
+    nameless: u64,
     v9_snapshots: Vec<u64>,
     /// Protocol 10 clients, and every client of a compact run.
     v10_snapshots: Vec<u64>,
@@ -1351,6 +1469,62 @@ struct ThreadResult {
     vehicle_inputs: u64,
 }
 
+impl Config {
+    /// Spread evenly, so both sides see the same mix of the scene.
+    fn is_v9(&self, global: usize) -> bool {
+        (global + 1) * self.v9_clients / self.clients != global * self.v9_clients / self.clients
+    }
+
+    fn motion(&self, global: usize) -> Motion {
+        self.motions.get(global).copied().unwrap_or(Motion::Classic {
+            center: [0.0, 0.0],
+            radius: 6.0,
+            phase: global as f32,
+        })
+    }
+}
+
+/// Connects bot `global`, the first time or again.
+fn open_client(cfg: &Config, global: usize) -> Result<Client> {
+    let server = match &cfg.directory {
+        Some(directory) => {
+            let (x, z, _) = cfg.motion(global).at(0.0);
+            directory.server_for(x, z)
+        }
+        None => cfg.servers[global % cfg.servers.len()],
+    };
+    let local = (!cfg.bind_ips.is_empty()).then(|| cfg.bind_ips[global % cfg.bind_ips.len()]);
+    let mut client = Client::new_bound(
+        &cfg.pk,
+        server,
+        &format!("bot-{global}"),
+        cfg.protocol,
+        cfg.join_token.as_deref(),
+        local,
+    )?;
+    if !cfg.models.is_empty() {
+        client.set_look(0, cfg.models[global % cfg.models.len()]);
+    }
+    client.set_wan(cfg.loss_pct, cfg.jitter_ms);
+    client.set_priority(cfg.priority);
+    let game = cfg.protocol == Protocol::Game && !cfg.is_v9(global);
+    client.set_state_v10(game && cfg.wire == 10);
+    client.set_state_v11((game && cfg.wire == 11).then_some(if cfg.crowd {
+        CellMode::State
+    } else if global % cfg.decode_every == 0 {
+        CellMode::Count
+    } else {
+        CellMode::Lite
+    }));
+    Ok(client)
+}
+
+/// A player's bridge joins again when it hears nothing for this long
+/// (server/src/pnetbridge.rs). Before the Welcome it waits longer.
+const SILENT_MS: u64 = 12_000;
+const JOINING_MS: u64 = 30_000;
+const REJOIN_AFTER_MS: u64 = 1_000;
+
 fn run_thread(
     cfg: Arc<Config>,
     barrier: Arc<Barrier>,
@@ -1363,40 +1537,12 @@ fn run_thread(
     let mut bots = Vec::with_capacity(count);
     for i in 0..count {
         let global = cfg.index_offset + first + i;
-        let name = format!("bot-{global}");
-        let motion = cfg.motions.get(global).copied().unwrap_or(Motion::Classic {
-            center: [0.0, 0.0],
-            radius: 6.0,
-            phase: global as f32,
-        });
-        let server = match &cfg.directory {
-            Some(directory) => {
-                let (x, z, _) = motion.at(0.0);
-                directory.server_for(x, z)
-            }
-            None => cfg.servers[global % cfg.servers.len()],
-        };
-        let local = (!cfg.bind_ips.is_empty()).then(|| cfg.bind_ips[global % cfg.bind_ips.len()]);
-        match Client::new_bound(
-            &cfg.pk,
-            server,
-            &name,
-            cfg.protocol,
-            cfg.join_token.as_deref(),
-            local,
-        ) {
-            Ok(mut client) => {
-                if !cfg.models.is_empty() {
-                    client.set_look(0, cfg.models[global % cfg.models.len()]);
-                }
+        let motion = cfg.motion(global);
+        match open_client(&cfg, global) {
+            Ok(client) => {
                 // The constructor sends the init just before it returns.
                 let handshake_started = Instant::now();
-                client.set_wan(cfg.loss_pct, cfg.jitter_ms);
-                client.set_priority(cfg.priority);
-                // Spread evenly, so both sides see the same mix of the scene.
-                let v9 = (global + 1) * cfg.v9_clients / cfg.clients
-                    != global * cfg.v9_clients / cfg.clients;
-                client.set_state_v10(cfg.protocol == Protocol::Game && !v9);
+                let v9 = cfg.is_v9(global);
                 // A map run's crowd is a square; the classic grid has 100 per row.
                 let per_row = if cfg.area.is_some() {
                     ((cfg.crowd_bots.max(1) as f64).sqrt().ceil() as usize).max(1)
@@ -1453,12 +1599,20 @@ fn run_thread(
                     ever_peer: false,
                     handshake_started,
                     handshake_ms: None,
+                    global,
+                    alive_ms: 0,
+                    rejoin_ms: None,
+                    rejoins: 0,
+                    lost: Vec::new(),
                 });
                 result.created += 1;
             }
             Err(_) => result.errors += 1,
         }
     }
+    let mut ready = Ready::new(&bots.iter().map(|bot| &bot.client.socket).collect::<Vec<_>>());
+    let mut round = 0usize;
+    let mut fresh: Vec<usize> = Vec::new();
     barrier.wait();
     let start = Instant::now();
     let period_ms = (1000 / cfg.rate.max(1)).max(1);
@@ -1491,8 +1645,19 @@ fn run_thread(
         if current == PHASE_DONE {
             break;
         }
-        for bot in &mut bots {
-            let events = bot.client.tick(now);
+        for at in fresh.drain(..) {
+            let bot: &Bot = &bots[at];
+            ready.add(at, &bot.client.socket);
+        }
+        let has_data = ready.look();
+        round = round.wrapping_add(1);
+        for (at, bot) in bots.iter_mut().enumerate() {
+            // Its timers (pings, retries) are looked at every tenth of a second.
+            let events = if has_data[at] || !bot.client.welcomed || (at + round) % 5 == 0 {
+                bot.client.tick(now)
+            } else {
+                Vec::new()
+            };
             let count = bot.client.snapshots + bot.client.snapshots8;
             if count != bot.last_count {
                 bot.last_count = count;
@@ -1500,6 +1665,11 @@ fn run_thread(
                     .longest_gap_ms
                     .max(now.saturating_sub(bot.last_state_ms));
                 bot.last_state_ms = now;
+                bot.alive_ms = now;
+            }
+            if bot.keep_connected(&cfg, now) {
+                fresh.push(at);
+                continue;
             }
             if let Some(crowd) = bot.crowd.as_mut() {
                 let t = now as f32 / 1000.0;
@@ -1600,6 +1770,8 @@ fn run_thread(
                 }
                 if bot.client.welcomed && now >= bot.next_send_ms {
                     roam.drive(&mut bot.client, now, roam_cfg);
+                    // As the game client does (server/src/pnetbridge.rs).
+                    let period_ms = period_ms.max(bot.client.input_spacing_ms() as u64);
                     bot.next_send_ms = if now > bot.next_send_ms + period_ms * 4 {
                         now + period_ms
                     } else {
@@ -1714,7 +1886,9 @@ fn run_thread(
             last_snapshots = snapshots;
             last_inputs = inputs;
         }
-        thread::sleep(Duration::from_millis(20));
+        // 50 rounds a second, less what this one took.
+        let took = start.elapsed().as_millis() as u64 - now;
+        thread::sleep(Duration::from_millis(20u64.saturating_sub(took).max(1)));
     }
 
     let end = start.elapsed().as_millis() as u64;
@@ -1735,6 +1909,18 @@ fn run_thread(
             bot.longest_gap_ms
                 .max(end.saturating_sub(bot.last_state_ms)),
         );
+        if let Some(cells) = bot.client.cells() {
+            let echo = &bot.client.echo_ms;
+            result.echo_ms.resize(101, 0);
+            for (sum, one) in result.echo_ms.iter_mut().zip(echo) {
+                *sum += *one as u64;
+            }
+            if !cfg.crowd && (cfg.index_offset + first + result.at) % cfg.decode_every == 0 {
+                result.in_view.push(cells.players_seen().saturating_sub(1) as u32);
+                result.nameless += cells.nameless() as u64;
+            }
+        }
+        result.at += 1;
         if bot.v9 {
             result.v9_snapshots.push(used.snapshots);
         } else {
@@ -1758,6 +1944,10 @@ fn run_thread(
             result.handshakes.push(ms);
         }
         result.errors += bot.client.errors;
+        result.rejoins += bot.rejoins;
+        for reason in &bot.lost {
+            *result.lost.entry(reason.clone()).or_default() += 1;
+        }
         result.wan_dropped += bot.client.wan_dropped;
         result.wan_delayed += bot.client.wan_delayed;
         if bot.client.connected {

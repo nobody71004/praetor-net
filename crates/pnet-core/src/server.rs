@@ -30,6 +30,7 @@ use crate::packet::{
 };
 use crate::proto::{self, Input, Welcome};
 use crate::proto10::{self, Scratch, StateEncoder, StateFrame, StateLimits};
+use crate::proto11::{self, CellFrame, CellView};
 use crate::proto8;
 use crate::session::{
     decode_rel_ack, decode_rel_sack, encode_rel_ack, encode_rel_sack, PathCandidate, RelPolicy,
@@ -111,6 +112,14 @@ pub const SESSION_IDLE_MS: u64 = 20_000;
 const STALL_MS: u64 = 250;
 /// Packets one round reads at least before it leaves any out.
 const MIN_ROUND_PACKETS: usize = 1_024;
+/// A server that had to leave packets out is strained for this long.
+const STRAINED_MS: u64 = 2_000;
+/// Strained for longer than this, silence counts again: somebody who is gone
+/// must not hold his place for hours.
+const STRAINED_MOST_MS: u64 = 120_000;
+/// Joins a strained front works on at once. The others ask again on their own
+/// (`client::init_pause_ms`), and what it has time for goes to those inside.
+const STRAINED_JOINS: usize = 512;
 /// Closed sessions with a log line of their own in one housekeeping round.
 const CLOSE_LINES: usize = 20;
 /// How long a join may wait (`GameBackend::join_retry_ms`). A client gives up after
@@ -176,6 +185,12 @@ pub struct ServerConfig {
     /// Accept game clients that ask for the protocol 10 state wire (Hello
     /// version 10). Protocol 9 clients keep the full bincode snapshots.
     pub state_v10: bool,
+    /// The same for the protocol 11 state wire (Hello version 11).
+    pub state_v11: bool,
+    /// How much each player gets, lowered as the server fills up.
+    pub throttle: Arc<crate::throttle::Throttle>,
+    /// Which of the servers that share this throttle it is.
+    pub front: usize,
     /// Protocol 10 interest limits.
     pub state_limits: StateLimits,
     /// Full authoritative game core. When set, protocol-8 messages go to it
@@ -231,6 +246,9 @@ impl Default for ServerConfig {
             #[cfg(test)]
             verify_queue_seen: None,
             state_v10: true,
+            state_v11: true,
+            throttle: Arc::default(),
+            front: 0,
             state_limits: StateLimits::default(),
             backend: None,
             shared_port: false,
@@ -333,6 +351,8 @@ pub struct ServerReport {
     /// Packets left out unread because the packet loop was behind: only the
     /// newest ones of each player were read.
     pub packets_shed: u64,
+    /// Handshakes a strained server left for later.
+    pub joins_put_off: u64,
     pub reliable_sent: u64,
     pub reliable_retransmits: u64,
     pub world_players: usize,
@@ -353,6 +373,8 @@ pub struct ServerReport {
     pub cpu_pct_avg: f64,
     /// Protocol 10 state wire.
     pub state10: State10Report,
+    /// Protocol 11 state wire.
+    pub state11: State11Report,
     pub flow_loss_pct_avg: f64,
     pub flow_rate_hz_avg: f64,
     pub flow_cwnd_bytes_avg: f64,
@@ -409,6 +431,40 @@ pub struct State10Report {
     /// Time on the packet loop to copy and index the shared frame.
     pub build_us_avg: f64,
     pub build_us_max: u64,
+}
+
+/// Totals of the protocol 11 state wire since the server started.
+#[derive(Clone, Copy, Debug, Default, Serialize)]
+pub struct State11Report {
+    pub sessions: u64,
+    pub frames: u64,
+    pub datagrams: u64,
+    pub bytes: u64,
+    /// Of `bytes`: every receiver's own part, and names and models.
+    pub own_bytes: u64,
+    pub name_bytes: u64,
+    /// Players in range of the receivers, added up over the frames.
+    pub in_range: u64,
+    pub in_range_max: u64,
+    /// Requests for names and models.
+    pub wants: u64,
+}
+
+impl State11Report {
+    fn add(&mut self, other: &State11Report) {
+        self.frames += other.frames;
+        self.datagrams += other.datagrams;
+        self.bytes += other.bytes;
+        self.own_bytes += other.own_bytes;
+        self.name_bytes += other.name_bytes;
+        self.in_range += other.in_range;
+        self.in_range_max = self.in_range_max.max(other.in_range_max);
+    }
+
+    /// Players a receiver has in range, on average.
+    pub fn in_range_avg(&self) -> f64 {
+        self.in_range as f64 / self.frames.max(1) as f64
+    }
 }
 
 impl State10Report {
@@ -574,6 +630,7 @@ struct PassStats {
     compressed: u64,
     prioritized: u64,
     state10: State10Report,
+    state11: State11Report,
     /// `sendmmsg` calls and the datagrams they carried (`SendBatch`).
     send_calls: u64,
     batched: u64,
@@ -590,6 +647,7 @@ impl PassStats {
         self.compressed += other.compressed;
         self.prioritized += other.prioritized;
         self.state10.add(&other.state10);
+        self.state11.add(&other.state11);
     }
 }
 
@@ -665,6 +723,7 @@ struct Counters {
     recv_queue_peak: usize,
     /// Packets left out unread because the loop was behind (`shed`).
     packets_shed: u64,
+    joins_put_off: u64,
     sessions_peak: usize,
     priority_snapshots: u64,
     reliable_overflow_closed: u64,
@@ -681,6 +740,7 @@ struct Counters {
     reliable_queue_overflow_closed: u64,
     reliable_stall_closed: u64,
     state10: State10Report,
+    state11: State11Report,
     state10_build_us: u64,
     state10_builds: u64,
 }
@@ -736,12 +796,21 @@ pub struct Server {
     shard: Option<crate::shard::ShardLink>,
     loop_time: LoopTime,
     status_loop_time: LoopTime,
+    /// Packets were left out until shortly before this moment...
+    strained_until_ms: u64,
+    /// ...and since when that has been going on.
+    strained_since_ms: u64,
+    last_house_ms: u64,
+    /// The loop's work outside the snapshot passes when the last one ran.
+    work_at_pass: Duration,
     pass_times: PassHistogram,
     /// Snapshot passes so far. Numbers protocol 10 frames, so it must move on
     /// every pass even when the world tick does not.
     pass_number: u32,
     /// The last pass served protocol 10 sessions from a shared frame.
     state10_live: bool,
+    /// Whether the last pass had a protocol 11 frame.
+    state11_live: bool,
     start_cpu_secs: Option<f64>,
     /// Sessions in `slots`, so a join does not count all 8,192.
     live_sessions: usize,
@@ -822,7 +891,7 @@ impl Server {
         tracing::info!(recv_buffer, send_buffer, "socket buffers in bytes");
         tracing::info!(
             nanoseconds = crate::packet::seal_cost_ns(),
-            "encrypting one packet (about 600 is normal, 2,000 means a build without the poly1305_force_soft flag, see README.md)"
+            "encrypting one packet (under 1,000 is normal)"
         );
         if cfg.max_sessions > 256 && send_buffer < SOCKET_BUFFER / 4 {
             tracing::warn!(
@@ -1002,9 +1071,14 @@ impl Server {
             shard,
             loop_time: LoopTime::default(),
             status_loop_time: LoopTime::default(),
+            work_at_pass: Duration::ZERO,
+            strained_until_ms: 0,
+            strained_since_ms: 0,
+            last_house_ms: 0,
             pass_times: PassHistogram::new(),
             pass_number: 0,
             state10_live: false,
+            state11_live: false,
             start_cpu_secs: process_cpu_seconds(),
             live_sessions: 0,
             next_drop_log_ms: 0,
@@ -1049,6 +1123,9 @@ impl Server {
             self.counters.recv_queue_peak = inbox.peak();
             (self.counters.recv_calls, self.counters.recv_datagrams) = inbox.batches();
             let dropped = inbox.dropped();
+            if dropped > self.counters.recv_dropped {
+                self.strained(now);
+            }
             if dropped > self.counters.recv_dropped && now >= self.next_drop_log_ms {
                 self.next_drop_log_ms = now + 10_000;
                 tracing::warn!(
@@ -1126,7 +1203,10 @@ impl Server {
                 break;
             }
             if received == 0 {
-                thread::sleep(Duration::from_micros(200));
+                // A front nobody is on looks less often: 15 of them that woke
+                // up 5,000 times a second took a third of a core.
+                let empty = self.live_sessions == 0 && self.pending.is_empty();
+                thread::sleep(Duration::from_micros(if empty { 2_000 } else { 200 }));
             }
             clock.lap(&mut self.loop_time.idle);
         }
@@ -1210,6 +1290,14 @@ impl Server {
         }
     }
 
+    /// This server left packets out just now.
+    fn strained(&mut self, now: u64) {
+        if now >= self.strained_until_ms {
+            self.strained_since_ms = now;
+        }
+        self.strained_until_ms = now + STRAINED_MS;
+    }
+
     /// Read what waits in the queue. Returns how many packets that were.
     fn read_packets(&mut self, inbox: &Inbox, now: u64) -> usize {
         let waiting = inbox.waiting();
@@ -1241,6 +1329,9 @@ impl Server {
             let keep = (affordable / self.live_sessions.max(1)).clamp(1, 255) as u8;
             let shed = shed(&mut batch, keep);
             self.counters.packets_shed += shed as u64;
+            if shed > 0 {
+                self.strained(now);
+            }
             if shed > 0 && now >= self.next_shed_log_ms {
                 self.next_shed_log_ms = now + 10_000;
                 tracing::warn!(
@@ -1303,6 +1394,7 @@ impl Server {
             recv_dropped: self.counters.recv_dropped,
             recv_queue_peak: self.counters.recv_queue_peak,
             packets_shed: self.counters.packets_shed,
+            joins_put_off: self.counters.joins_put_off,
             reliable_sent: self
                 .slots
                 .iter()
@@ -1344,6 +1436,7 @@ impl Server {
                 _ => 0.0,
             },
             state10: self.state10_report(),
+            state11: self.state11_report(),
             flow_loss_pct_avg: flow.0,
             flow_rate_hz_avg: flow.1,
             flow_cwnd_bytes_avg: flow.2,
@@ -1395,6 +1488,18 @@ impl Server {
             .flatten()
             .map(|session| session.flow.paced_split())
             .fold((0, 0), |sum, one| (sum.0 + one.0, sum.1 + one.1))
+    }
+
+    fn state11_report(&self) -> State11Report {
+        State11Report {
+            sessions: self
+                .slots
+                .iter()
+                .flatten()
+                .filter(|session| session.joined && session.state11.is_some())
+                .count() as u64,
+            ..self.counters.state11
+        }
     }
 
     fn state10_report(&self) -> State10Report {
@@ -1628,6 +1733,7 @@ impl Server {
             "recv_dropped": self.counters.recv_dropped,
             "recv_queue_peak": self.counters.recv_queue_peak,
             "packets_shed": self.counters.packets_shed,
+            "joins_put_off": self.counters.joins_put_off,
             "mbps_in": (self.counters.bytes_in as f64 * 8.0 / 1e6 / (now as f64 / 1000.0).max(0.001)),
             "mbps_out": (self.counters.bytes_out as f64 * 8.0 / 1e6 / (now as f64 / 1000.0).max(0.001)),
             "inputs": self.counters.inputs,
@@ -1675,6 +1781,7 @@ impl Server {
             "flow_paced_rate": paced.0,
             "flow_paced_window": paced.1,
             "state10": state10,
+            "state11": self.state11_report(),
         });
         crate::line::status(status.to_string());
         self.status_loop_time = self.loop_time;
@@ -1897,6 +2004,15 @@ impl Server {
                                 self.counters.state10.nacks += 1;
                             }
                         }
+                        proto11::KIND_WANT11 => {
+                            if let Some(cells) = session.state11.as_mut() {
+                                self.counters.state11.wants += 1;
+                                if !cells.on_want(&body[1..]) {
+                                    session.violations += 1;
+                                    self.counters.violations += 1;
+                                }
+                            }
+                        }
                         proto::KIND_BYE => {
                             session.leaving = true;
                             // Run the normal leave path on this loop pass.
@@ -1997,7 +2113,8 @@ impl Server {
             return;
         }
         let state10 = self.cfg.state_v10 && version == proto10::STATE10_VERSION;
-        if version != pnet_core_protocol_version() && !state10 {
+        let state11 = self.cfg.state_v11 && version == proto11::STATE11_VERSION;
+        if version != pnet_core_protocol_version() && !state10 && !state11 {
             tracing::info!(
                 slot,
                 client = version,
@@ -2007,15 +2124,17 @@ impl Server {
             );
             // The bridge looks for the words "protocol mismatch".
             let reason = format!(
-                "protocol mismatch: this server speaks {}{}, the game sent {version}",
+                "protocol mismatch: this server speaks {}{}{}, the game sent {version}",
                 pnet_core_protocol_version(),
-                if self.cfg.state_v10 { " and 10" } else { "" }
+                if self.cfg.state_v10 { " and 10" } else { "" },
+                if self.cfg.state_v11 { " and 11" } else { "" }
             );
             self.reject_join(slot, &reason, now);
             return;
         }
         if let Some(session) = self.slots[slot as usize].as_mut() {
             session.state10 = state10.then(Box::<StateEncoder>::default);
+            session.state11 = state11.then(proto11::CellSession::default);
         }
         if let Some(backend) = self.backend.clone() {
             // A retried Hello for a session that already has a Welcome must
@@ -2427,7 +2546,7 @@ impl Server {
             // Protocol 10 sessions get NPCs in their state frame.
             let wants_batch = self.slots[index]
                 .as_ref()
-                .is_some_and(|session| session.joined && session.state10.is_none());
+                .is_some_and(|session| session.joined && session.state10.is_none() && session.state11.is_none());
             if !wants_batch {
                 continue;
             }
@@ -2478,8 +2597,10 @@ impl Server {
     /// state frame, so their `NpcSnapshot` messages are dropped here, and the
     /// call itself is skipped when every player is on protocol 10.
     fn send_periodic(&mut self, backend: &dyn GameBackend, now: u64) {
-        let live10 = self.state10_live;
-        let on10 = |session: &&Session| session.state10.is_some() && live10;
+        let (live10, live11) = (self.state10_live, self.state11_live);
+        let on10 = |session: &&Session| {
+            (session.state10.is_some() && live10) || (session.state11.is_some() && live11)
+        };
         let joined = || self.slots.iter().flatten().filter(|s| s.joined);
         if joined().next().is_some() && joined().all(|s| on10(&s)) {
             return;
@@ -2608,6 +2729,16 @@ impl Server {
     }
 
     fn on_init(&mut self, data: &[u8], addr: SocketAddr, now: u64) {
+        // 60,000 players who come back at once after a restart are let in as
+        // fast as this front can do it, and not all together: that cost those
+        // who were in already their place (22 December 2026: 37,000 of them).
+        if now < self.strained_until_ms
+            && self.pending.len() + self.waiting_joins.len() >= STRAINED_JOINS
+            && !self.pending.contains_key(&addr)
+        {
+            self.counters.joins_put_off += 1;
+            return;
+        }
         let now_unix = (self.unix_start_ms + now) / 1000;
         let Ok(meta) = crypto::init_meta(data) else {
             return;
@@ -3001,8 +3132,25 @@ impl Server {
         }
         self.state10_live = shared.is_some();
 
+        // Protocol 11: the world encoded once, shared by every session on it.
+        let on11 = live.iter().filter(|(_, s)| s.state11.is_some()).count();
+        let mut cells = None;
+        if on11 > 0 {
+            cells = match &self.backend {
+                Some(backend) => backend.cell_frame(),
+                None => Some(Arc::new(CellFrame::from_raw(
+                    self.world.raw_state(now, server_ms, self.world_snapshot),
+                    1,
+                    None,
+                    0,
+                ))),
+            };
+        }
+        self.state11_live = cells.is_some();
+        let stage = self.cfg.throttle.now();
+
         // The built-in world's own frame is only for sessions that still use it.
-        let legacy_world = self.backend.is_none() && (state10 < live.len() || shared.is_none());
+        let legacy_world = self.backend.is_none() && (state10 + on11 < live.len() || (state10 > 0 && shared.is_none()));
         let frame = if legacy_world {
             self.world.rebuild_grid();
             self.world.frame(now)
@@ -3014,6 +3162,13 @@ impl Server {
             cfg: &self.cfg,
             frame: &frame,
             shared: shared.as_ref(),
+            cells: cells.as_deref(),
+            view: CellView {
+                player_radius: self.cfg.state_limits.player_radius,
+                vehicle_radius: self.cfg.state_limits.vehicle_radius,
+                bytes: stage.view_bytes as usize,
+            },
+            every: stage.every,
             number: self.pass_number,
             backend: self.backend.as_deref(),
             now,
@@ -3081,7 +3236,14 @@ impl Server {
         self.counters.delta_snapshots += total.deltas;
         self.counters.compressed_snapshots += total.compressed;
         self.counters.state10.add(&total.state10);
+        self.counters.state11.add(&total.state11);
         let elapsed = pass_start.elapsed();
+        let work = self.loop_time.packets + self.loop_time.tick + self.loop_time.other;
+        let other_us = work.saturating_sub(self.work_at_pass).as_micros() as u64;
+        self.work_at_pass = work;
+        let period_us = 1_000_000 / u64::from(self.cfg.snapshot_hz.max(1));
+        self.cfg.throttle
+            .passed(self.cfg.front, elapsed.as_micros() as u64, other_us, self.snapshot_lag_last_ms * 1000, period_us);
         self.pass_times.record(elapsed);
         self.snapshot_pass_last_ms = elapsed.as_millis() as u64;
         self.snapshot_pass_max_ms = self.snapshot_pass_max_ms.max(self.snapshot_pass_last_ms);
@@ -3105,6 +3267,14 @@ impl Server {
     }
 
     fn housekeeping(&mut self, now: u64) {
+        let since = now.saturating_sub(std::mem::replace(&mut self.last_house_ms, now));
+        if now < self.strained_until_ms && now.saturating_sub(self.strained_since_ms) < STRAINED_MOST_MS {
+            // What somebody sent may be among what was left out: this time does
+            // not count as his silence.
+            for session in self.slots.iter_mut().flatten() {
+                session.forgive(since, now);
+            }
+        }
         let expired: Vec<SocketAddr> = self
             .pending
             .iter()
@@ -3304,6 +3474,11 @@ struct Pass<'a> {
     frame: &'a crate::world::Frame,
     /// The protocol 10 frame. `None` when no session needs it.
     shared: Option<&'a Arc<StateFrame>>,
+    /// The protocol 11 frame, what it shows each player, and every how many
+    /// passes he gets one.
+    cells: Option<&'a CellFrame>,
+    view: CellView,
+    every: u32,
     number: u32,
     backend: Option<&'a dyn GameBackend>,
     now: u64,
@@ -3317,6 +3492,9 @@ fn send_chunk(pass: &Pass, sessions: &mut [(u32, &mut Session)], worker: &mut Wo
         cfg,
         frame,
         shared,
+        cells,
+        view,
+        every,
         number,
         backend,
         now,
@@ -3449,6 +3627,40 @@ fn send_chunk(pass: &Pass, sessions: &mut [(u32, &mut Session)], worker: &mut Wo
                         session.send_plain(sock, TYPE_DATA, plain, now)
                     }
                 }
+            }
+            // Protocol 11: ready bytes, no backend call.
+            Protocol::Game if session.state11.is_some() => {
+                let (Some(frame), Some(mut state)) = (cells, session.state11.take()) else {
+                    continue;
+                };
+                let mut result = Ok(0usize);
+                let mut sent = None;
+                if state.is_turn(frame, number, session.player_id, every) && session.flow.try_snapshot(now) {
+                    let interval = 1000 * every as u64 / cfg.snapshot_hz.max(1) as u64;
+                    let player = session.player_id;
+                    sent = state.encode(frame, number, player, &view, interval, plain, |datagram| {
+                        if let Ok(total) = result {
+                            result = session
+                                .queue_plain(batch, sock, TYPE_DATA, datagram, now)
+                                .map(|n| total + n);
+                        }
+                    });
+                }
+                session.state11 = Some(state);
+                // Not his turn, not in the world yet, or just left it.
+                let Some(sent) = sent else {
+                    continue;
+                };
+                let one = &mut stats.state11;
+                one.frames += 1;
+                one.datagrams += sent.datagrams as u64;
+                one.bytes += sent.bytes;
+                one.own_bytes += sent.own_bytes;
+                one.name_bytes += sent.name_bytes;
+                one.in_range += sent.in_range as u64;
+                one.in_range_max = one.in_range_max.max(sent.in_range as u64);
+                was_delta = true;
+                result
             }
             // Protocol 10: no backend call and no lock in here.
             Protocol::Game if shared.is_some() && session.state10.is_some() => {

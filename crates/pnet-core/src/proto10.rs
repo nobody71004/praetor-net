@@ -82,13 +82,13 @@ pub const MAX_STATE_BYTES: usize =
 /// Decoder bound on entities in one section.
 pub const MAX_SECTION: usize = 4_096;
 const MAX_NAME_BYTES: usize = 255;
-const MAX_OCCUPANTS: usize = 64;
+pub(crate) const MAX_OCCUPANTS: usize = 64;
 
 /// Metres per position unit.
 pub const POS_STEP: f32 = 0.02;
 const PITCH_STEP: f32 = 1.0 / 1024.0;
 /// Both NPC budgets (40 and 24) divide 240, so a density survives exactly.
-const DENSITY_STEPS: f32 = 240.0;
+pub(crate) const DENSITY_STEPS: f32 = 240.0;
 const CELL_M: f32 = 64.0;
 /// A crowded grid shrinks its cells to keep about this many entities per
 /// cell. A 30,000-bot crowd packed in 200 m x 600 m put about 750 players in
@@ -154,23 +154,23 @@ pub struct RawState {
 // Quantised entities
 // ---------------------------------------------------------------------------
 
-fn quant_pos(p: Vec3) -> [i32; 3] {
+pub(crate) fn quant_pos(p: Vec3) -> [i32; 3] {
     let q = |v: f32| (v as f64 / POS_STEP as f64).round() as i32;
     [q(p.x), q(p.y), q(p.z)]
 }
 
-fn unquant_pos(p: [i32; 3]) -> Vec3 {
+pub(crate) fn unquant_pos(p: [i32; 3]) -> Vec3 {
     let u = |v: i32| (v as f64 * POS_STEP as f64) as f32;
     Vec3::new(u(p[0]), u(p[1]), u(p[2]))
 }
 
 /// cm/s, saturating.
-fn quant_vel(v: Vec3) -> [i16; 3] {
+pub(crate) fn quant_vel(v: Vec3) -> [i16; 3] {
     let q = |v: f32| (v * 100.0).round() as i16;
     [q(v.x), q(v.y), q(v.z)]
 }
 
-fn unquant_vel(v: [i16; 3]) -> Vec3 {
+pub(crate) fn unquant_vel(v: [i16; 3]) -> Vec3 {
     Vec3::new(
         v[0] as f32 / 100.0,
         v[1] as f32 / 100.0,
@@ -179,7 +179,7 @@ fn unquant_vel(v: [i16; 3]) -> Vec3 {
 }
 
 /// A radian angle on a `u16` circle.
-fn quant_yaw(yaw: f32) -> u16 {
+pub(crate) fn quant_yaw(yaw: f32) -> u16 {
     if !yaw.is_finite() {
         return 0;
     }
@@ -188,15 +188,15 @@ fn quant_yaw(yaw: f32) -> u16 {
 }
 
 /// Back to (-pi, pi].
-fn unquant_yaw(yaw: u16) -> f32 {
+pub(crate) fn unquant_yaw(yaw: u16) -> f32 {
     (yaw as i16 as f64 / 65_536.0 * std::f64::consts::TAU) as f32
 }
 
-fn quant_pitch(pitch: f32) -> i32 {
+pub(crate) fn quant_pitch(pitch: f32) -> i32 {
     (pitch / PITCH_STEP).round() as i32
 }
 
-fn unquant_pitch(pitch: i32) -> f32 {
+pub(crate) fn unquant_pitch(pitch: i32) -> f32 {
     pitch as f32 * PITCH_STEP
 }
 
@@ -314,7 +314,7 @@ pub fn adapter_rotation(q: Quat) -> Quat {
 
 /// The age a state has after `dt` ms without a new update. `u16::MAX` means
 /// "never updated" and stays that way.
-fn aged(age: u16, dt: u64) -> u16 {
+pub(crate) fn aged(age: u16, dt: u64) -> u16 {
     (age as u64).saturating_add(dt).min(u16::MAX as u64) as u16
 }
 
@@ -378,7 +378,7 @@ pub struct NpcQ {
 }
 
 impl PlayerQ {
-    fn from_state(p: PlayerState) -> Self {
+    pub(crate) fn from_state(p: PlayerState) -> Self {
         Self {
             id: p.id,
             pos: quant_pos(p.position),
@@ -426,7 +426,7 @@ impl PlayerQ {
 }
 
 impl VehicleQ {
-    fn from_snapshot(v: VehicleSnapshot) -> Self {
+    pub(crate) fn from_snapshot(v: VehicleSnapshot) -> Self {
         Self {
             id: v.id,
             pos: quant_pos(v.position),
@@ -518,7 +518,7 @@ impl NpcQ {
 // Byte helpers
 // ---------------------------------------------------------------------------
 
-fn put_var(out: &mut Vec<u8>, mut v: u64) {
+pub(crate) fn put_var(out: &mut Vec<u8>, mut v: u64) {
     while v >= 0x80 {
         out.push(v as u8 | 0x80);
         v >>= 7;
@@ -534,17 +534,17 @@ fn unzigzag(v: u64) -> i64 {
     (v >> 1) as i64 ^ -((v & 1) as i64)
 }
 
-fn put_zig(out: &mut Vec<u8>, v: i64) {
+pub(crate) fn put_zig(out: &mut Vec<u8>, v: i64) {
     put_var(out, zigzag(v));
 }
 
 /// A bounds-checked reader. Every method returns `None` past the end.
-struct Reader<'a> {
-    data: &'a [u8],
+pub(crate) struct Reader<'a> {
+    pub(crate) data: &'a [u8],
 }
 
 impl<'a> Reader<'a> {
-    fn take(&mut self, n: usize) -> Option<&'a [u8]> {
+    pub(crate) fn take(&mut self, n: usize) -> Option<&'a [u8]> {
         if n > self.data.len() {
             return None;
         }
@@ -553,23 +553,23 @@ impl<'a> Reader<'a> {
         Some(head)
     }
 
-    fn u8(&mut self) -> Option<u8> {
+    pub(crate) fn u8(&mut self) -> Option<u8> {
         self.take(1).map(|b| b[0])
     }
 
-    fn u32(&mut self) -> Option<u32> {
+    pub(crate) fn u32(&mut self) -> Option<u32> {
         Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
     }
 
-    fn i32(&mut self) -> Option<i32> {
+    pub(crate) fn i32(&mut self) -> Option<i32> {
         self.u32().map(|v| v as i32)
     }
 
-    fn u64(&mut self) -> Option<u64> {
+    pub(crate) fn u64(&mut self) -> Option<u64> {
         Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
     }
 
-    fn var(&mut self) -> Option<u64> {
+    pub(crate) fn var(&mut self) -> Option<u64> {
         let mut value = 0u64;
         for shift in (0..70).step_by(7) {
             let byte = self.u8()?;
@@ -585,17 +585,17 @@ impl<'a> Reader<'a> {
         None
     }
 
-    fn var32(&mut self) -> Option<u32> {
+    pub(crate) fn var32(&mut self) -> Option<u32> {
         u32::try_from(self.var()?).ok()
     }
 
-    fn zig(&mut self) -> Option<i64> {
+    pub(crate) fn zig(&mut self) -> Option<i64> {
         self.var().map(unzigzag)
     }
 
     /// A section count. Each entry costs at least `min_bytes`, so a forged
     /// count can never reserve more than the datagram could hold.
-    fn count(&mut self, min_bytes: usize) -> Option<usize> {
+    pub(crate) fn count(&mut self, min_bytes: usize) -> Option<usize> {
         let n = usize::try_from(self.var()?).ok()?;
         (n <= MAX_SECTION && n.saturating_mul(min_bytes) <= self.data.len()).then_some(n)
     }
@@ -615,13 +615,13 @@ fn get_vec3i(r: &mut Reader, base: &[i32; 3]) -> Option<[i32; 3]> {
     Some(out)
 }
 
-fn put_vel(out: &mut Vec<u8>, now: &[i16; 3], base: &[i16; 3]) {
+pub(crate) fn put_vel(out: &mut Vec<u8>, now: &[i16; 3], base: &[i16; 3]) {
     for axis in 0..3 {
         put_zig(out, now[axis] as i64 - base[axis] as i64);
     }
 }
 
-fn get_vel(r: &mut Reader, base: &[i16; 3]) -> Option<[i16; 3]> {
+pub(crate) fn get_vel(r: &mut Reader, base: &[i16; 3]) -> Option<[i16; 3]> {
     let mut out = [0; 3];
     for axis in 0..3 {
         out[axis] = i16::try_from((base[axis] as i64).checked_add(r.zig()?)?).ok()?;
@@ -799,7 +799,7 @@ impl Record for PlayerQ {
 }
 
 /// At most `MAX_NAME_BYTES`, cut on a character boundary.
-fn clip_name(name: &str) -> &str {
+pub(crate) fn clip_name(name: &str) -> &str {
     let mut end = name.len().min(MAX_NAME_BYTES);
     while !name.is_char_boundary(end) {
         end -= 1;
@@ -2194,14 +2194,14 @@ pub struct ClientState {
     pub tick: u64,
     pub server_time_ms: u64,
     pub world: WorldSnapshot,
-    anchor: [i32; 3],
+    pub(crate) anchor: [i32; 3],
     pub players: Vec<PlayerQ>,
     pub vehicles: Vec<VehicleQ>,
     pub npcs: Vec<NpcQ>,
     /// Server time of the NPC section: it can be one pass older than the rest.
     pub npc_time_ms: u64,
-    ped_density: u8,
-    vehicle_density: u8,
+    pub(crate) ped_density: u8,
+    pub(crate) vehicle_density: u8,
 }
 
 impl ClientState {
@@ -2267,7 +2267,7 @@ pub struct StateDecoder {
 }
 
 /// `a` is a later pass than `b`, across a wrap.
-fn newer(a: u32, b: u32) -> bool {
+pub(crate) fn newer(a: u32, b: u32) -> bool {
     a.wrapping_sub(b) as i32 > 0
 }
 

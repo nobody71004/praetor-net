@@ -10,7 +10,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 license = "AGPL-3.0-or-later"
 publish = false
@@ -24,6 +24,9 @@ clap = { version = "4", features = ["derive"] }
 socket2 = { version = "0.5", features = ["all"] }
 crossbeam-channel = "0.5"
 chacha20poly1305 = "0.10.1"
+ring = "0.17.14"
+# A server frees in one thread what another one allocated, hundreds of thousands of times a second.
+mimalloc = { version = "0.1.48", default-features = false }
 ed25519-dalek = { version = "2.1", features = ["rand_core"] }
 base64 = "0.22"
 hkdf = "0.12.1"

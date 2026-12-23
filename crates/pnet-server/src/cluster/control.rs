@@ -868,6 +868,7 @@ impl ClusterNow {
         }
         out.npc = npc;
         out.anticheat = anticheat;
+        out.load = self.0.load_now().json();
         out
     }
 

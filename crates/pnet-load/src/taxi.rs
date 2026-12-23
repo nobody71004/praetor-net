@@ -51,7 +51,7 @@ pub fn run(
 ) -> Result<()> {
     let key = pnet_core::crypto::load_public(public_key)?;
     let mut client = Client::new(&key, server, "Taxi", Protocol::Game).context("start the taxi bot")?;
-    client.set_state_v10(true);
+    client.set_state_v11(Some(pnet_core::client::CellMode::State));
     let start = Instant::now();
     let say = |text: String| println!("TAXI {:7.2} s: {text}", start.elapsed().as_secs_f32());
     let (mut step, mut since) = (Step::Settle, Instant::now());

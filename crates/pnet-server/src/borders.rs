@@ -297,6 +297,11 @@ impl Borders {
         })
     }
 
+    /// Whether no zone holds clearly more players than the others.
+    pub fn even(&self) -> bool {
+        !self.active
+    }
+
     /// The zones that answer. When it changes, the next round returns a map
     /// without the dead ones: their neighbours take over the area.
     fn set_alive(&mut self, alive: &[ZoneId]) -> bool {

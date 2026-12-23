@@ -162,6 +162,18 @@ impl RoamBot {
         }
     }
 
+    /// The connection was made again: his car is gone, and he goes on from
+    /// where he is.
+    pub fn start_again(&mut self) {
+        self.mode = Mode::Settling;
+        self.welcomed_ms = None;
+        self.last_ms = 0;
+        self.speed = 0.0;
+        self.vehicle_id = 0;
+        self.claim_tries = 0;
+        self.gave_up = false;
+    }
+
     fn unit(&mut self) -> f32 {
         (splitmix(&mut self.rng) >> 40) as f32 / (1u64 << 24) as f32
     }

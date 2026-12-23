@@ -17,6 +17,7 @@ use crate::packet::{
 };
 use crate::proto::{self, DeltaSnapshot, Input, PFrame, Snapshot, Welcome};
 use crate::proto10::{self, ClientState, StateDecoder};
+use crate::proto11::{self, CellDecoder};
 use crate::proto8;
 use crate::session::{
     decode_rel_ack, decode_rel_sack, encode_rel_ack, encode_rel_sack, ReliableRx, ReliableTx,
@@ -38,6 +39,17 @@ impl Protocol {
             other => bail!("unknown protocol '{other}' (compact|game)"),
         }
     }
+}
+
+/// What a protocol 11 client makes of the frames it gets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CellMode {
+    /// A `ClientEvent::State` for every frame: a game.
+    State,
+    /// Decodes everything, without a `State` event: a load-test bot.
+    Count,
+    /// Reads its own part only: a load-test bot among many thousand.
+    Lite,
 }
 
 #[derive(Debug)]
@@ -75,6 +87,13 @@ pub enum ClientEvent {
 /// unfinished handshake after 10 s.
 pub const JOIN_TIMEOUT_MS: u64 = 25_000;
 
+/// How long to wait before the handshake is sent again: four times a second,
+/// then less and less often. A full server answers when it has the time, and
+/// 60,000 clients that ask four times a second take it away.
+fn init_pause_ms(tries: u32) -> u64 {
+    250 << (tries / 4).min(3)
+}
+
 pub struct Client {
     pub socket: UdpSocket,
     pub server: SocketAddr,
@@ -89,6 +108,11 @@ pub struct Client {
     pub snapshots: u64,
     pub snapshots8: u64,
     pub inputs_sent: u64,
+    /// Protocol 11: how long a position took from this client to the server
+    /// and back in its own part of a snapshot. Counts per 10 ms, the last one
+    /// for everything longer.
+    pub echo_ms: Vec<u32>,
+    echo_sent: VecDeque<(u32, u64)>,
     pub reliable_in: u64,
     pub peers_seen: u32,
     pub self_pos: Option<[f32; 3]>,
@@ -133,12 +157,17 @@ pub struct Client {
     pub npc_batch_bytes: u64,
     /// Protocol 10 decoder. `None` speaks protocol 9.
     state10: Option<StateDecoder>,
+    /// Protocol 11 decoder.
+    state11: Option<CellDecoder>,
+    cell_mode: CellMode,
 
     tx: Option<TxKey>,
     rx: Option<RxKey>,
     handshake: Option<ClientHandshake>,
     confirm: Option<Vec<u8>>,
     last_init_ms: u64,
+    /// Times the handshake was repeated.
+    inits: u32,
     last_confirm_ms: u64,
     bad_accepts: u8,
     bad_rejects: u8,
@@ -247,6 +276,8 @@ impl Client {
             snapshots: 0,
             snapshots8: 0,
             inputs_sent: 0,
+            echo_ms: Vec::new(),
+            echo_sent: VecDeque::new(),
             reliable_in: 0,
             peers_seen: 0,
             self_pos: None,
@@ -274,11 +305,14 @@ impl Client {
             state_bytes: 0,
             npc_batch_bytes: 0,
             state10: None,
+            state11: None,
+            cell_mode: CellMode::State,
             tx: None,
             rx: None,
             handshake: Some(hs),
             confirm: None,
             last_init_ms: 0,
+            inits: 0,
             last_confirm_ms: 0,
             bad_accepts: 0,
             bad_rejects: 0,
@@ -327,6 +361,45 @@ impl Client {
     /// the version goes out with the Hello.
     pub fn set_state_v10(&mut self, enabled: bool) {
         self.state10 = enabled.then(StateDecoder::default);
+    }
+
+    /// Ask for the protocol 11 state wire, and say what to do with it.
+    pub fn set_state_v11(&mut self, mode: Option<CellMode>) {
+        self.state11 = mode.map(|_| CellDecoder::default());
+        self.cell_mode = mode.unwrap_or(CellMode::State);
+    }
+
+    /// The protocol 11 decoder: the world as this client knows it.
+    pub fn cells(&self) -> Option<&CellDecoder> {
+        self.state11.as_ref()
+    }
+
+    /// Takes over the counters of the client this one replaces: a load test
+    /// counts a player, not his connections.
+    pub fn carry_on(&mut self, old: &Client) {
+        self.snapshots += old.snapshots;
+        self.snapshots8 += old.snapshots8;
+        self.inputs_sent += old.inputs_sent;
+        self.reliable_in += old.reliable_in;
+        self.bytes_in += old.bytes_in;
+        self.bytes_out += old.bytes_out;
+        self.errors += old.errors;
+        self.wan_dropped += old.wan_dropped;
+        self.wan_delayed += old.wan_delayed;
+        self.path_responses += old.path_responses;
+        self.snapshot_nacks += old.snapshot_nacks;
+        self.state_bytes += old.state_bytes;
+        self.npc_batch_bytes += old.npc_batch_bytes;
+        self.echo_ms.resize(self.echo_ms.len().max(old.echo_ms.len()), 0);
+        for (sum, one) in self.echo_ms.iter_mut().zip(&old.echo_ms) {
+            *sum += one;
+        }
+    }
+
+    /// Least time between two player states, as the server's load asks for
+    /// (`CellDecoder::input_spacing_ms`). Zero: as often as the caller likes.
+    pub fn input_spacing_ms(&self) -> u32 {
+        self.state11.as_ref().map_or(0, CellDecoder::input_spacing_ms)
     }
 
     /// The protocol 10 decoder, for its counters and the latest state.
@@ -413,8 +486,9 @@ impl Client {
         if self.failed {
             return events;
         }
-        if self.handshake.is_some() && now_ms.saturating_sub(self.last_init_ms) >= 250 {
+        if self.handshake.is_some() && now_ms.saturating_sub(self.last_init_ms) >= init_pause_ms(self.inits) {
             self.last_init_ms = now_ms;
+            self.inits += 1;
             if let Err(error) = self.send_init() {
                 self.fail(error.to_string(), &mut events);
                 return events;
@@ -577,7 +651,9 @@ impl Client {
                     self.bytes_out += confirm.len() as u64;
                     if self.protocol == Protocol::Game && !self.hello_sent {
                         self.hello_sent = true;
-                        let version = if self.state10.is_some() {
+                        let version = if self.state11.is_some() {
+                            proto11::STATE11_VERSION
+                        } else if self.state10.is_some() {
                             proto10::STATE10_VERSION
                         } else {
                             proto8::PROTOCOL_VERSION
@@ -802,6 +878,7 @@ impl Client {
             proto10::KIND_STATE_KEY | proto10::KIND_STATE_DELTA => {
                 self.handle_state10(body, now_ms, events)
             }
+            proto11::KIND_STATE11 => self.handle_state11(body, now_ms, events),
             proto::KIND_FRAG => self.handle_frag(body, now_ms, events),
             proto::KIND_PONG => {
                 if body.len() >= 13 {
@@ -852,6 +929,56 @@ impl Client {
             state,
             npcs: got.npcs,
         });
+    }
+
+    /// One protocol 11 datagram. Each stands on its own; the event comes when
+    /// the last one of a frame is here.
+    fn handle_state11(&mut self, body: &[u8], now_ms: u64, events: &mut Vec<ClientEvent>) {
+        let Some(cells) = self.state11.as_mut() else {
+            return;
+        };
+        self.state_bytes += body.len() as u64;
+        let got = cells.receive(body, now_ms, self.cell_mode == CellMode::Lite);
+        let me = cells.me().map(|me| (me.id, me.pos));
+        let mut state = None;
+        if let Some(seq) = cells.me().map(|me| me.seq) {
+            // The newest input the server had when it built this.
+            while self.echo_sent.front().is_some_and(|(sent, _)| *sent < seq) {
+                self.echo_sent.pop_front();
+            }
+            if let Some((_, at)) = self.echo_sent.front().copied().filter(|(sent, _)| *sent == seq) {
+                self.echo_sent.pop_front();
+                self.echo_ms.resize(101, 0);
+                self.echo_ms[(now_ms.saturating_sub(at) / 10).min(100) as usize] += 1;
+            }
+        }
+        if got.complete {
+            self.snapshots8 += 1;
+            self.peers_seen = cells.players_seen() as u32;
+            if self.cell_mode == CellMode::State {
+                state = Some(Arc::new(cells.state()));
+            }
+        }
+        if let Some((id, pos)) = me {
+            if id == self.player_id || self.player_id == 0 {
+                self.self_pos = Some(proto8::from_game_position(proto10::unquant_pos(pos)));
+            }
+        }
+        if let Some(want) = got.want {
+            let _ = self.send_plain(TYPE_DATA, &want);
+        }
+        if let Some(state) = state {
+            events.push(ClientEvent::State { state, npcs: true });
+        }
+    }
+
+    fn note_input(&mut self, seq: u32) {
+        if self.state11.is_some() {
+            if self.echo_sent.len() >= 64 {
+                self.echo_sent.pop_front();
+            }
+            self.echo_sent.push_back((seq, self.last_tick_ms));
+        }
     }
 
     fn reset_snapshot_state(&mut self) {
@@ -1090,6 +1217,7 @@ impl Client {
             if n > 0 {
                 self.last_sent_input = Some([input.x, input.y, input.z]);
                 self.inputs_sent += 1;
+                self.note_input(input.seq);
             }
         }
     }
@@ -1117,6 +1245,7 @@ impl Client {
             if n > 0 {
                 self.last_sent_input = Some(proto8::from_game_position(input.position));
                 self.inputs_sent += 1;
+                self.note_input(input.seq);
             }
         }
     }

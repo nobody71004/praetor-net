@@ -55,13 +55,28 @@ pub fn legacy_reason(args: &ServeArgs) -> Option<String> {
     None
 }
 
+fn cores() -> usize {
+    thread::available_parallelism().map_or(4, |cores| cores.get())
+}
+
+/// Most snapshot threads of each front. All fronts work at the same moment, so
+/// 15 of them with 16 threads each only got in each other's way.
+fn snap_threads_for(cores: usize, fronts: usize) -> usize {
+    if fronts <= 1 {
+        usize::MAX
+    } else {
+        cores.div_ceil(fronts).max(2)
+    }
+}
+
 fn zone_count(args: &ServeArgs) -> Result<u16> {
     match args.zones {
         Some(zones @ 1..=64) => Ok(zones),
         Some(zones) => bail!("--zones must be 1 to 64, got {zones}"),
         None => {
-            let cores = thread::available_parallelism().map_or(4, |cores| cores.get());
-            Ok(zones_for(cores, args.sessions.saturating_mul(args.fronts)))
+            let cores = cores();
+            let places = args.players.unwrap_or(args.sessions.saturating_mul(args.fronts));
+            Ok(zones_for(cores, places))
         }
     }
 }
@@ -296,8 +311,30 @@ impl Drop for Zones {
     }
 }
 
+/// Players one front is meant for on a large server. It could hold twice as
+/// many, but one thread reads what they send and starts their snapshots.
+const PER_FRONT: usize = 4_000;
+
+/// UDP fronts and the sessions of each for this many players. Fronts on one
+/// port get their players by a hash of the address, so not all the same
+/// number: there are a tenth more places than players.
+fn fronts_for(players: usize) -> (usize, usize) {
+    let most = pnet_core::world::SLOT_COUNT;
+    let fronts = players.div_ceil(PER_FRONT).clamp(1, 16);
+    let sessions = if fronts == 1 { players } else { (players * 11).div_ceil(fronts * 10) };
+    (fronts, sessions.clamp(1, most))
+}
+
 pub fn run(args: ServeArgs) -> Result<()> {
     let count = zone_count(&args)?;
+    let (fronts, sessions) = match args.players {
+        Some(0) => bail!("--players must be at least 1"),
+        Some(players) if players > crate::protocol::MAX_PLAYERS => {
+            bail!("--players must be at most {}, got {players}", crate::protocol::MAX_PLAYERS)
+        }
+        Some(players) => fronts_for(players),
+        None => (args.fronts, args.sessions),
+    };
     let map = split_map(count);
     let ports = free_ports(count as usize)?;
     let (gateway_key, peer_key) = rpc_keys(&args.key)?;
@@ -357,7 +394,8 @@ pub fn run(args: ServeArgs) -> Result<()> {
     };
     info!(
         zones = count,
-        fronts = args.fronts,
+        fronts,
+        sessions,
         "cluster mode, a gateway and {count} zone(s); --legacy runs one process"
     );
     let gateway = GatewayArgs {
@@ -371,14 +409,17 @@ pub fn run(args: ServeArgs) -> Result<()> {
             .map(|(id, port)| format!("{id}=127.0.0.1:{port}"))
             .collect(),
         initial_zone: None,
-        sessions: args.sessions,
-        fronts: args.fronts,
+        sessions,
+        fronts,
+        players: args.players,
         front_ports: Vec::new(),
-        shared_port: args.fronts > 1 && pnet_core::server::can_share_port(),
+        shared_port: fronts > 1 && pnet_core::server::can_share_port(),
         join_spread_at: 1_024,
         fixed_borders: false,
         balance_zones: false,
         balance_interval_ms: 1_000,
+        share_at: args.share_at,
+        uplink_mbit: args.uplink_mbit,
         voice_range: args.voice_range,
         appearance_store: args.appearance_store,
         tick_hz: args.tick_hz,
@@ -395,7 +436,7 @@ pub fn run(args: ServeArgs) -> Result<()> {
         vehicles: args.vehicles,
         legacy_entities: None,
         legacy_vehicles: None,
-        snap_threads: args.snap_threads,
+        snap_threads: args.snap_threads.min(snap_threads_for(cores(), fronts)),
         handshake_workers: args.handshake_workers,
         hs_per_ip: args.hs_per_ip,
         join_public_key: args.join_public_key,
@@ -414,6 +455,7 @@ pub fn run(args: ServeArgs) -> Result<()> {
         metrics_port: args.metrics_port,
         report: args.report,
         no_state_v10: args.no_state_v10,
+        no_state_v11: args.no_state_v11,
         compress_snapshots: args.compress_snapshots,
         database_url,
         resources: args.resources,
@@ -439,6 +481,17 @@ mod tests {
         assert_eq!(zones_for(56, 65_536), 16);
         assert_eq!(zones_for(4, 8_192), 2);
         assert_eq!(zones_for(1, 1), 2);
+        assert_eq!(fronts_for(64), (1, 64));
+        assert_eq!(fronts_for(2_000), (1, 2_000));
+        assert_eq!(fronts_for(8_000), (2, 4_400));
+        assert_eq!(fronts_for(60_000), (15, 4_400));
+        assert_eq!(snap_threads_for(56, 15), 4);
+        assert_eq!(snap_threads_for(8, 2), 4);
+        assert!(snap_threads_for(4, 1) >= 32);
+        for players in [1usize, 100, 7_447, 7_448, 30_000, 65_536] {
+            let (fronts, sessions) = fronts_for(players);
+            assert!(fronts <= 16 && sessions <= 8_192 && fronts * sessions >= players, "{players}: {fronts} x {sessions}");
+        }
     }
 
     #[test]

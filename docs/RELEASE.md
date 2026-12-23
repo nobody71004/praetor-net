@@ -1,8 +1,14 @@
 # Release status — PRAETOR NET/1
 
-This page records what is built in version 0.2.1, how it is tested, and what is
+This page records what is built in version 0.3.0, how it is tested, and what is
 still open. Every code item below is in this build. Two gates are external: an
 independent audit and human soak runs.
+
+Changes in 0.3.0: state protocol 11 sends everybody in range ([WIRE.md](WIRE.md), section 3.6); load stages keep an
+overloaded cluster in time by sending less often; `--players N` up to 65,536 places; UI events for scripts; `ring` for
+ChaCha20-Poly1305 and `mimalloc`; `pnet-load` joins again like a real client. 60,000 bots stayed in for 7.5 minutes at 2.9
+updates a second each on one shared machine ([ZONE_SERVERS.md](ZONE_SERVERS.md)). Clients of 0.2 and 0.1 can join.
+`cargo test --release --workspace`: 458 passed, 0 failed, 6 ignored.
 
 Changes in 0.2.1: in a zone cluster, a joining player's client scripts and rights are sent once the gateway knows his
 front (they were lost for some joins); an NPC of another player's game moves to the player who fights it from up to

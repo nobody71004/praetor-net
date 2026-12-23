@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <em>Public preview · version 0.2.1 · Rust 2021 · AGPL-3.0-or-later</em>
+  <em>Public preview · version 0.3.0 · Rust 2021 · AGPL-3.0-or-later</em>
 </p>
 
 > **pnet — Praetor Net — is the game networking stack of the future. It supports and syncs thousands of game clients effortlessly over raw UDP.**
@@ -29,7 +29,13 @@ It is built to remove the two limits that hold most game transports back:
    envelopes or fixed 1 KiB cells. pnet uses a 37-byte record envelope and an
    optional 11-byte-per-player compact snapshot.
 
-The current build holds a fixed 8,192-session shard, keeps every client
+`pnet-server serve` runs a **zone cluster** by default: one gateway with up to 16
+network fronts, and zones that share the map ([docs/ZONE_SERVERS.md](docs/ZONE_SERVERS.md)).
+Everybody in range is sent, however many they are. On one 28-core machine that it
+shared with its test players, 60,000 of them got in, moved and stayed in, at 2.9
+updates a second each. One process (`serve --legacy`) is described below.
+
+One process holds a fixed 8,192-session shard, keeps every client
 synchronised at 17.44 snapshots per second on loopback with stateless cookies,
 rekey and delta snapshots, and runs snapshot senders in parallel without a
 mutex on the 20 Hz path. Short WAN and lossy profile runs pass the 15 Hz p05
@@ -89,23 +95,30 @@ across them, and a zone that dies is started again while the others play on. The
 single process stays as `serve --legacy`. How it works, the options and all
 numbers: [docs/ZONE_SERVERS.md](docs/ZONE_SERVERS.md).
 
-[![The cluster, one process and GNS under load](docs/benchmarks/cluster-0.10.9-2026-12-22.png)](docs/ZONE_SERVERS.md#load-test-results-22-december-2026-0109)
+[![The cluster, one process and GNS under load](docs/benchmarks/cluster-0.11.0-2026-12-22.png)](docs/ZONE_SERVERS.md#load-test-results-22-december-2026-030)
 
 | Moving players, 15% of them in cars, one shared VPS | Cluster | One process (before) | GNS |
 | ---: | ---: | ---: | ---: |
 | 500 | | | 20.0 Hz |
 | 2,000 | **20.0 Hz** | 19.9 Hz | 0.4 Hz, 416 lost |
 | 4,000 | **20.0 Hz** | 17.6 Hz | |
-| 8,000 | **19.9 Hz** | 8.5 Hz, 2,013 not in sync | |
-| 16,000 | **16.0 Hz** | | |
-| 30,000 | **5.7 Hz**, all in sync | | |
+| 8,000 | **19.6 Hz** | 8.5 Hz, 2,013 not in sync | |
+| 16,000 | **10.1 Hz** | | |
+| 30,000 | **6.4 Hz**, all in sync | | |
+| 60,000 | **2.9 Hz**, other servers paused | | |
 
-Half of the machine's 56 threads were busy with other people's servers, and the
-bots ran on it as well. From 16,000 players on it was full. 30,000 moving players
+In the cluster everybody gets all players in range, up to 480 of them here; one
+process and GNS send the nearest few dozen. Half of the machine's 56 threads were
+busy with other people's servers, and the bots ran on it as well. From 16,000
+players on it was full. 30,000 moving players
 at 15 Hz or more need a machine of their own; that is not proven here.
 
 What is proven today:
 
+- A cluster with 60,000 encrypted game clients in one world, all welcomed, moving
+  over the whole map or all inside one zone, on one machine: 2.9 updates a second,
+  82 ms round trip, nobody lost for good. That is a server that does not fall over,
+  not a smooth game: see [the results](docs/ZONE_SERVERS.md#load-test-results-22-december-2026-030).
 - 8,192 encrypted UDP clients on one shard, all welcomed and synced.
 - 17.44 snapshots per second per client at 8,192 sessions on loopback with
   cookies, rekey and delta snapshots; p05 17.05 Hz, 0 client errors.
@@ -518,17 +531,12 @@ On Windows, use Git Bash and add `.exe` if your shell does not do it for you:
 
 ### Build flags
 
-Build release servers with the plain 64-bit Poly1305:
-
-```bash
-RUSTFLAGS="--cfg poly1305_force_soft" cargo build --release --bin pnet-server
-```
-
-Since Rust 1.97 the AVX2 version in the `poly1305` crate is not inlined, and
-our packets are short: sealing a 120-byte packet takes 0.6 us with the flag and
-2.1 us without it, which was over a fifth of a full server's CPU time. Both
-compute the same tag, so a server and a client can be built either way.
-The server logs what one packet costs when it starts.
+None are needed. Packets are encrypted with `ring`, whose ChaCha20-Poly1305 is
+two to three times as fast for packets as short as ours as the pure Rust crates
+used until 0.2.1 (0.24 us instead of 0.56 for 110 bytes, 0.8 instead of 2.6 for
+1,180). It makes the same bytes, so old and new builds talk to each other. The
+flag `--cfg poly1305_force_soft`, which 0.2.1 and older needed to be fast, no
+longer changes anything. The server logs what one packet costs when it starts.
 
 ### Create the server identity
 

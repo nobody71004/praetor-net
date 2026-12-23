@@ -368,3 +368,248 @@ fn oversized_arguments_are_refused() {
     assert!(host.has_info("big false"), "{:?}", host.info());
     assert!(host.sent.is_empty());
 }
+
+// ---- ui -------------------------------------------------------------------
+
+const UI_LUA: &str = r#"
+    local clicks = 0
+    local shop = ui.open({ id = "shop", title = "Guns", focus = true, onClose = function() print("lua closed") end, children = {
+        "Hello",
+        false,
+        { type = "row", children = {
+            { type = "button", text = "Buy", onClick = function() clicks = clicks + 1 print("lua clicks " .. clicks) end } } },
+        { type = "slider", id = "ammo", max = 50, onChange = function(v) print("lua ammo " .. v) end },
+    } })
+    shop:set("ammo", { value = 7, onChange = function(v) print("lua new ammo " .. v) end })
+    shop:set({ title = "More guns" })
+    shop:on("ammo", "submit", function(v) print("lua submit " .. tostring(v)) end)
+"#;
+const UI_JS: &str = r#"
+    let clicks = 0;
+    const shop = ui.open({ id: "shop", title: "Guns", focus: true, onClose: () => print("js closed"), children: [
+        "Hello",
+        false,
+        { type: "row", children: [{ type: "button", text: "Buy", onClick: () => print("js clicks " + ++clicks) }] },
+        { type: "slider", id: "ammo", max: 50, onChange: (v) => print("js ammo " + v) },
+    ] });
+    shop.set("ammo", { value: 7, onChange: (v) => print("js new ammo " + v) });
+    shop.set({ title: "More guns" });
+    shop.on("ammo", "submit", (v) => print("js submit " + v));
+"#;
+
+fn ui_event(rt: &mut Runtime, host: &mut TestHost, args: Value) {
+    let Value::Array(args) = args else { panic!("args") };
+    rt.emit(host, "leonida:ui", &args);
+}
+
+#[test]
+fn a_client_panel_goes_out_as_data_and_its_functions_run_on_events() {
+    for (language, file, source) in [("lua", "client/a.lua", UI_LUA), ("js", "client/a.js", UI_JS)] {
+        let mut host = TestHost::default();
+        let mut rt = Runtime::new(Side::Client, &["__ui"], Duration::from_millis(250));
+        rt.start(&mut host, "guns", &[ScriptFile::new(file, source)]).expect("start");
+        assert!(host.errors().is_empty(), "{language}: {:?}", host.errors());
+        let calls: Vec<Vec<Value>> = host.calls.iter().filter(|c| c.1 == "__ui").map(|c| c.2.clone()).collect();
+        assert_eq!(
+            calls,
+            vec![
+                vec![
+                    serde_json::json!("open"),
+                    serde_json::json!("shop"),
+                    serde_json::json!(""),
+                    serde_json::json!({"id": "shop", "title": "Guns", "focus": true, "children": [
+                        "Hello",
+                        {"type": "row", "children": [{"type": "button", "text": "Buy", "id": "#1"}]},
+                        {"type": "slider", "id": "ammo", "max": 50}
+                    ]}),
+                ],
+                vec![serde_json::json!("set"), serde_json::json!("shop"), serde_json::json!("ammo"), serde_json::json!({"value": 7})],
+                vec![serde_json::json!("set"), serde_json::json!("shop"), serde_json::json!(""), serde_json::json!({"title": "More guns"})],
+            ],
+            "{language}"
+        );
+        ui_event(&mut rt, &mut host, serde_json::json!(["guns", "shop", "#1", "click", null]));
+        ui_event(&mut rt, &mut host, serde_json::json!(["guns", "shop", "#1", "click", null]));
+        ui_event(&mut rt, &mut host, serde_json::json!(["guns", "shop", "ammo", "change", 12]));
+        ui_event(&mut rt, &mut host, serde_json::json!(["guns", "shop", "ammo", "submit", 13]));
+        ui_event(&mut rt, &mut host, serde_json::json!(["other", "shop", "#1", "click", null]));
+        ui_event(&mut rt, &mut host, serde_json::json!(["guns", "shop", "nobody", "click", null]));
+        ui_event(&mut rt, &mut host, serde_json::json!(["guns", "shop", "", "close", null]));
+        ui_event(&mut rt, &mut host, serde_json::json!(["guns", "shop", "#1", "click", null]));
+        let said: Vec<String> = host.info().into_iter().filter(|l| l.contains(&format!("guns: {language}"))).collect();
+        let want: Vec<String> = ["clicks 1", "clicks 2", "new ammo 12", "submit 13", "closed"]
+            .iter()
+            .map(|w| format!("guns: {language} {w}"))
+            .collect();
+        assert_eq!(said, want);
+        assert!(host.errors().is_empty(), "{:?}", host.errors());
+    }
+}
+
+#[test]
+fn a_server_panel_names_the_player_and_hears_who_did_it() {
+    let lua = r#"
+        local menu = ui.open(4, { id = "menu", children = { { type = "input", id = "name", onSubmit = function(source, value)
+            print("lua " .. source .. " says " .. value) ui.close(source, "menu") end } } })
+        menu:set("name", { placeholder = "Your name" })
+        on("over", function() ui.closeAll(-1) end)
+    "#;
+    let js = r#"
+        const menu = ui.open(4, { id: "menu", children: [{ type: "input", id: "name", onSubmit: (source, value) => {
+            print("js " + source + " says " + value); ui.close(source, "menu"); } }] });
+        menu.set("name", { placeholder: "Your name" });
+        on("over", () => ui.closeAll(-1));
+    "#;
+    for (language, file, source) in [("lua", "a.lua", lua), ("js", "a.js", js)] {
+        let mut host = TestHost::default();
+        let mut rt = Runtime::new(Side::Server, &["__ui"], Duration::from_millis(250));
+        rt.start(&mut host, "menu", &[ScriptFile::new(file, source)]).expect("start");
+        // From somebody it was never opened for: not heard.
+        for who in [9, 4] {
+            rt.net(&mut host, "leonida:ui", Some(who), vec!["menu".into(), "menu".into(), "name".into(), "submit".into(), "Vee".into()]);
+        }
+        rt.emit(&mut host, "over", &[]);
+        assert!(host.errors().is_empty(), "{language}: {:?}", host.errors());
+        assert!(host.has_info(&format!("{language} 4 says Vee")), "{:?}", host.info());
+        assert!(!host.has_info(&format!("{language} 9 says")), "{:?}", host.info());
+        let ops: Vec<String> = host
+            .calls
+            .iter()
+            .filter(|c| c.1 == "__ui")
+            .map(|c| format!("{} {} {} {}", c.2[0], c.2[1].as_str().unwrap(), c.2[2].as_str().unwrap(), c.2[3].as_str().unwrap()))
+            .collect();
+        assert_eq!(ops, ["4 open menu ", "4 set menu name", "4 close menu ", "-1 close  "], "{language}");
+    }
+}
+
+#[test]
+fn wrong_ui_calls_say_what_is_wrong() {
+    for (file, source) in [
+        ("a.lua", r#"
+            print("1 " .. tostring(select(2, pcall(ui.open, 5))))
+            print("2 " .. tostring(select(2, pcall(ui.open, { title = "x" }))))
+            print("3 " .. tostring(select(2, pcall(ui.open, { id = "x", children = { { type = "button", onHover = print } } }))))
+        "#),
+        ("a.js", r#"
+            const tell = (n, f) => { try { f(); } catch (e) { print(n + " " + e.message); } };
+            tell(1, () => ui.open(5));
+            tell(2, () => ui.open({ title: "x" }));
+            tell(3, () => ui.open({ id: "x", children: [{ type: "button", onHover: print }] }));
+        "#),
+    ] {
+        let mut host = TestHost::default();
+        let mut rt = Runtime::new(Side::Client, &["__ui"], Duration::from_millis(250));
+        rt.start(&mut host, "r", &[ScriptFile::new(file, source)]).expect("start");
+        for needle in ["1 ", "ui.open expects a", "a panel needs an id", "onHover is a function"] {
+            assert!(host.has_info(needle), "{file}: {needle:?} in {:?}", host.info());
+        }
+        assert!(host.calls.iter().all(|c| c.1 != "__ui"));
+    }
+}
+
+#[test]
+fn without_a_ui_host_there_is_no_ui() {
+    let mut host = TestHost::default();
+    let mut rt = server();
+    rt.start(
+        &mut host,
+        "r",
+        &[
+            ScriptFile::new("a.lua", "print('lua ' .. type(ui) .. type(__ui))"),
+            ScriptFile::new("a.js", "print('js ' + typeof ui + typeof __ui)"),
+        ],
+    )
+    .expect("start");
+    assert!(host.has_info("lua nilnil") && host.has_info("js undefinedundefined"), "{:?}", host.info());
+}
+
+/// Holds the keys `isKeyDown` reports.
+struct KeyHost {
+    inner: TestHost,
+    down: Vec<i64>,
+}
+impl Host for KeyHost {
+    fn log(&mut self, resource: &str, level: Level, message: &str) {
+        self.inner.log(resource, level, message);
+    }
+    fn call(&mut self, _resource: &str, function: &str, args: &[Value]) -> Result<Value, String> {
+        assert_eq!(function, "isKeyDown");
+        Ok(Value::Bool(args[0].as_i64().is_some_and(|key| self.down.contains(&key))))
+    }
+    fn send_net(&mut self, _: &str, _: &str, _: i64, _: Vec<Value>) {}
+}
+
+#[test]
+fn on_key_runs_once_per_press() {
+    for (file, source) in [
+        ("a.lua", r#"onKey("e", function() print("E") end) onKey("F5", function() print("F5") end) onKey(0x20, function() print("space") end)
+            print(tostring(pcall(onKey, "NOKEY", print)))"#),
+        ("a.js", r#"onKey("e", () => print("E")); onKey("F5", () => print("F5")); onKey(0x20, () => print("space"));
+            try { onKey("NOKEY", print); } catch (e) { print("false"); }"#),
+    ] {
+        let mut host = KeyHost { inner: TestHost::default(), down: vec![0x45] };
+        let mut rt = Runtime::new(Side::Client, &["isKeyDown"], Duration::from_millis(250));
+        rt.start(&mut host, "r", &[ScriptFile::new(file, source)]).expect("start");
+        assert!(host.inner.has_info("false"), "{file}: {:?}", host.inner.info());
+        // E is held from before; then up, down for three frames, F5, and the space bar.
+        for down in [vec![0x45], vec![], vec![0x45], vec![0x45], vec![0x45, 0x74], vec![0x20]] {
+            host.down = down;
+            rt.tick(&mut host);
+        }
+        let said: Vec<String> = host.inner.info().into_iter().filter(|l| ["r: E", "r: F5", "r: space"].contains(&l.as_str())).collect();
+        assert_eq!(said, ["r: E", "r: F5", "r: space"], "{file}");
+        assert!(host.inner.errors().is_empty(), "{:?}", host.inner.errors());
+    }
+}
+
+#[test]
+fn every_player_has_their_own_panel_on_the_server() {
+    for (file, source) in [
+        ("a.lua", r#"
+            local function shop(who, word)
+              local p
+              p = ui.open(who, { id = "shop", onClose = function(player) print("close " .. player .. " " .. word) end,
+                children = { { type = "button", id = "buy", onClick = function(player) p:set("buy", { text = word .. player }) end } } })
+            end
+            shop(5, "five") shop(6, "six")
+            on("again", function() shop(-1, "all") end)
+            on("one", function() shop(6, "own") end)"#),
+        ("a.js", r#"
+            const shop = (who, word) => {
+              const p = ui.open(who, { id: "shop", onClose: (player) => print("close " + player + " " + word),
+                children: [{ type: "button", id: "buy", onClick: (player) => p.set("buy", { text: word + player }) }] });
+            };
+            shop(5, "five"); shop(6, "six");
+            on("again", () => shop(-1, "all"));
+            on("one", () => shop(6, "own"));"#),
+    ] {
+        let mut host = TestHost::default();
+        let mut rt = Runtime::new(Side::Server, &["__ui"], Duration::from_millis(250));
+        rt.start(&mut host, "r", &[ScriptFile::new(file, source)]).expect("start");
+        let ui = |rt: &mut Runtime, host: &mut TestHost, player: u64, node: &str, kind: &str| {
+            host.calls.clear();
+            rt.net(host, "leonida:ui", Some(player), vec![Value::from("r"), Value::from("shop"), Value::from(node), Value::from(kind), Value::Null]);
+            let sets: Vec<(Value, Value)> =
+                host.calls.iter().filter(|c| c.1 == "__ui" && c.2[1] == "set").map(|c| (c.2[0].clone(), c.2[4]["text"].clone())).collect();
+            sets
+        };
+        // The second player's shop did not take the first one's place.
+        assert_eq!(ui(&mut rt, &mut host, 5, "buy", "click"), [(Value::from(5), Value::from("five5"))], "{file}");
+        assert_eq!(ui(&mut rt, &mut host, 6, "buy", "click"), [(Value::from(6), Value::from("six6"))], "{file}");
+        // Closed by the player: its function runs once, and nothing is left of it.
+        ui(&mut rt, &mut host, 5, "", "close");
+        ui(&mut rt, &mut host, 5, "", "close");
+        assert_eq!(host.info().iter().filter(|l| l.contains("close 5 five")).count(), 1, "{file}: {:?}", host.info());
+        assert!(ui(&mut rt, &mut host, 5, "buy", "click").is_empty(), "{file}");
+        // One for everybody replaces all of them; one for a player after that is theirs alone.
+        rt.emit(&mut host, "again", &[]);
+        assert_eq!(ui(&mut rt, &mut host, 5, "buy", "click"), [(Value::from(-1), Value::from("all5"))], "{file}");
+        assert_eq!(ui(&mut rt, &mut host, 6, "buy", "click"), [(Value::from(-1), Value::from("all6"))], "{file}");
+        rt.emit(&mut host, "one", &[]);
+        assert_eq!(ui(&mut rt, &mut host, 6, "buy", "click"), [(Value::from(6), Value::from("own6"))], "{file}");
+        // Who leaves takes theirs along: the next one with this id starts without them.
+        rt.emit(&mut host, "playerDropped", &[Value::from(6), Value::from("Vee")]);
+        assert_eq!(ui(&mut rt, &mut host, 6, "buy", "click"), [(Value::from(-1), Value::from("all6"))], "{file}");
+        assert!(host.errors().is_empty(), "{:?}", host.errors());
+    }
+}

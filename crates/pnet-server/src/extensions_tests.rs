@@ -669,3 +669,67 @@ fn an_admin_only_does_what_he_has_the_right_to() {
     assert!(text.contains("right to run resources"), "{text}");
     let _ = std::fs::remove_file(audit);
 }
+
+/// Puts the parts of `leonida:ui` events together again, the way a game does.
+fn ui_calls(events: &[(u64, String, String)]) -> Vec<(u64, String, Value)> {
+    let mut calls = Vec::new();
+    let mut parts: BTreeMap<(u64, u64), Vec<String>> = BTreeMap::new();
+    for (player, name, payload) in events {
+        if name != UI_EVENT {
+            continue;
+        }
+        assert!(payload.len() <= MAX_SCRIPT_PAYLOAD, "{} bytes", payload.len());
+        let (resource, id, part, count, text): (String, u64, usize, usize, String) = serde_json::from_str(payload).expect("a part");
+        let list = parts.entry((*player, id)).or_default();
+        assert_eq!(list.len(), part, "in order");
+        list.push(text);
+        if list.len() == count {
+            calls.push((*player, resource, serde_json::from_str(&list.concat()).expect("the whole call")));
+        }
+    }
+    calls
+}
+
+#[test]
+fn a_server_script_opens_a_panel_and_hears_the_player() {
+    let mut world = FakeWorld::with(&[(4, "Vee", false, 0.0)]);
+    let mut ext = scripted(
+        "ui",
+        r#"
+        registerCommand("shop", function(source)
+          local rows = {}
+          for i = 1, 60 do rows[i] = { id = "item" .. i, label = "Pistol \"No. " .. i .. "\" – très bon", right = "$" .. i * 100 } end
+          local shop = ui.open(source, { id = "shop", title = "Guns", focus = true, children = {
+            { type = "list", id = "guns", items = rows, onSelect = function(who, id)
+              ui.open(who, { id = "shop", title = "You want " .. id }) end } } })
+          shop:set("guns", { rows = 9 })
+        end)
+        "#,
+        &mut world,
+    );
+    let (_, outs) = ext.on_message(&mut world, 4, &ClientMessage::Event(ClientEvent::Chat { text: "/shop".into() }));
+    let calls = ui_calls(&script_events(&outs));
+    assert_eq!((calls[0].0, calls[0].1.as_str()), (4, "test"));
+    assert_eq!(calls[0].2["op"], "open");
+    assert_eq!(calls[0].2["def"]["children"][0]["items"][59]["label"], "Pistol \"No. 60\" – très bon");
+    assert_eq!(calls[1].2, serde_json::json!({"op": "set", "panel": "shop", "node": "guns", "def": {"rows": 9}}));
+
+    // The player picks a row in the game.
+    ext.on_message(
+        &mut world,
+        4,
+        &ClientMessage::ScriptEvent {
+            name: UI_EVENT.into(),
+            payload: r#"["test","shop","guns","select","item7"]"#.into(),
+        },
+    );
+    let outs = tick_until(&mut ext, &mut world, |outs| !ui_calls(&script_events(outs)).is_empty());
+    assert_eq!(ui_calls(&script_events(&outs))[0].2["def"]["title"], "You want item7");
+
+    // The panels go with the resource.
+    let closes = |outs: &[Out]| outs.iter().any(|o| matches!(o, Out::All(ServerMessage::ScriptEvent { name, .. }) if name == UI_EVENT));
+    let outs = ext.stop_resource(&mut world, "test");
+    if !closes(&outs) {
+        tick_until(&mut ext, &mut world, closes);
+    }
+}

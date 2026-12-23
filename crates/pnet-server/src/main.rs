@@ -4,6 +4,9 @@
 //! listener. Praetor carries its protocol-8 messages, so accounts, characters,
 //! moderation, anti-cheat, vehicles, NPCs and data-only mods keep their behavior.
 
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use std::io::Write;
 use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
@@ -196,6 +199,10 @@ struct ServeArgs {
     /// all share --port, elsewhere they take --port, --port + 1, ...
     #[arg(long, default_value_t = 1)]
     fronts: usize,
+    /// Most players on the cluster, up to 65,536. Sets --fronts and --sessions
+    /// to match.
+    #[arg(long)]
+    players: Option<usize>,
     #[arg(long, default_value = "127.0.0.1")]
     bind: String,
     #[arg(long, default_value_t = pnet_core::server::DEFAULT_PORT)]
@@ -232,6 +239,16 @@ struct ServeArgs {
     /// game then joins with protocol 9 by itself.
     #[arg(long)]
     no_state_v10: bool,
+    /// Refuse the protocol 11 state wire; players who ask for it join with 10.
+    #[arg(long)]
+    no_state_v11: bool,
+    /// Share of its time a zone may work before its neighbours take players
+    /// over (0: always share evenly).
+    #[arg(long, default_value_t = 0.45)]
+    share_at: f32,
+    /// Most megabits a second for snapshots, shared by everyone (0: no limit).
+    #[arg(long, default_value_t = 0)]
+    uplink_mbit: u32,
     /// Parallel snapshot build+seal+send threads for this shard.
     #[arg(long, default_value_t = 8)]
     snap_threads: usize,
@@ -841,8 +858,11 @@ fn apply_account_store(database: &database::Database, core: &mut state::Core) ->
     Ok(())
 }
 
-fn run(args: ServeArgs) -> Result<()> {
+fn run(mut args: ServeArgs) -> Result<()> {
     let protocol = Protocol::parse(&args.protocol)?;
+    if let Some(players) = args.players {
+        args.sessions = players;
+    }
     if args.sessions == 0 || args.sessions > pnet_core::world::SLOT_COUNT {
         bail!(
             "--sessions must be 1..={} (one shard = 8,192 slots)",
@@ -1040,6 +1060,9 @@ fn run(args: ServeArgs) -> Result<()> {
                 .unwrap_or(48)
                 .min(pnet_core::game_protocol::MAX_VEHICLES),
             state_v10: !args.no_state_v10,
+            state_v11: !args.no_state_v11,
+            throttle: Arc::default(),
+            front: 0,
             state_limits,
             snapshot_threads: args.snap_threads,
             handshake_workers: args.handshake_workers,

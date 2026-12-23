@@ -23,7 +23,7 @@ client UDP ──▶ gateway: UDP front 0 … front N (pnet transport, 8,192 ses
 * [When a zone dies](#when-a-zone-dies)
 * [When the machine is too small](#when-the-machine-is-too-small)
 * [Database for many players](#database-for-many-players)
-* [Load test results](#load-test-results-22-december-2026-0109)
+* [Load test results](#load-test-results-22-december-2026-030)
 
 ## One command
 
@@ -38,7 +38,8 @@ zones on any PC. `--zones N` sets the number, `--fronts N` the UDP fronts:
 each front holds `--sessions` players (at most 8,192). On Linux all fronts share
 `--port`, and the kernel sends each client address to one of them, so
 `--fronts 8` takes 65,536 players on one address. Elsewhere the fronts take
-`--port`, `--port + 1`, and so on.
+`--port`, `--port + 1`, and so on. `--players N` works both out by itself:
+`--players 60000` runs 15 fronts with room to spare for an uneven share.
 
 `serve` keeps every option it had. The gateway runs in this process and starts
 the zones as child processes on free loopback ports, with RPC keys it makes
@@ -117,6 +118,8 @@ runs.
 
 ## Borders that move
 
+*Since 0.3.0 borders only move while a zone is busy: see [Load stages](#load-stages).*
+
 A crowd in one place would load the one zone that owns it. Handing single
 players to other zones does not help: 0.10.8 did that in id order, and two
 players side by side ended up in different zones, where they could not hit,
@@ -165,6 +168,57 @@ When a resource is running, chat and hits pass through the scripts first
 
 Each player may send 300 messages a second with a burst of 600; a game sends
 about 120 in a fight in a car with voice. More is dropped and counted.
+
+## Everybody sees everybody
+
+Up to 0.2.1 a player saw the nearest 48 to 64 others, because every one of them cost the server work for every
+receiver. Since 0.3.0 the state wire is protocol 11 ([WIRE.md](WIRE.md), section 3.6): the merger encodes the world once
+per frame, the fronts copy ready pieces of it, and a player gets everyone within `--radius`. `--entities` and `--vehicles`
+only count for clients that still speak protocol 9 or 10. `--no-state-v11` turns it off.
+
+A game has bodies for the nearest 40 to 240 players, as many as the PC draws well; the others in range are drawn as
+figures (`docs/GAME_ADAPTER.md`). Looks (outfits) come for the nearest 320.
+
+## Load stages
+
+A server that runs out of time without a plan becomes slower for everybody at once. The cluster measures once a second
+how much of its time every part needs, and acts before anything is late (`cluster/stages.rs`):
+
+1. **A zone works alone** as long as it has time to spare, however many players it holds. The borders stay where they
+   are. Only when its world is in use for more than 45 % of the time (`--share-at`), or its tick comes 40 ms late, do its
+   borders move and its neighbours take players over ([Borders that move](#borders-that-move)). They go on until the zones
+   are even and below 25 %. `--share-at 0` always shares, as 0.2.0 did.
+2. **The snapshots get smaller once, then rarer.** When a front works more than 80 % of its time (reading packets and
+   making snapshots), or a third of its snapshot passes starts late, three seconds in a row, the stage rises. Merging the
+   zones counts the same way, averaged over some seconds, but only up to stage 3: after that the world is not merged less
+   often. A second or two in which the whole machine is slow changes nothing. The stage falls when the one below should
+   need less than 75 %, three seconds in a row. That is an estimate, so it is a try: a stage that has to rise again within
+   30 seconds is left alone for 10 seconds, then 20, and so on up to five minutes, so a full server does not swing. When
+   the lower stage would need less than 40 %, it falls without waiting.
+
+   | Stage | Bytes of other players, cars and NPCs per snapshot | Snapshots a second |
+   |---|---|---|
+   | 1 open | 1,950 (two datagrams) | 20 |
+   | 2 busy | 920 (one datagram) | 20 |
+   | 3 crowded | 920 | 10 |
+   | 4 packed | 920 | 6.7 |
+   | 5 full | 920 | 5 |
+
+   Nobody is left out at any stage: fewer bytes mean that far players come less often. A datagram that is half full
+   costs the same work as a full one, so no stage sends less than one full datagram.
+
+   Each snapshot says when the next one is due. From stage 3 on the clients send their own state less often as well (at
+   three quarters of that interval): on a full server two packets in three are what the players send, and more of them
+   than the server passes on only cost it time. Zones are asked for their state, and merged, every second snapshot then.
+3. **The uplink has its own limit.** `--uplink-mbit 5000` shares 5 Gbit/s between everybody online.
+
+What it does is in the log (`load stage changed`, `a zone is busy`), in the metrics (`pnet_cluster_load_stage`,
+`pnet_cluster_snapshot_busy_ratio`, `pnet_cluster_snapshot_late_ratio`, `pnet_cluster_merge_busy_ratio`,
+`pnet_cluster_sharing`, `pnet_cluster_zone_busy_ratio{zone="N"}`, `pnet_cluster_zone_tick_late_ms{zone="N"}`), in
+`/v1/status` (`load`) and on the Owners page.
+
+`--players 60000` sets the fronts and sessions for that many places (at most 65,536) and is what the server list shows.
+A join beyond it is answered with "the server is full".
 
 ## When a zone dies
 
@@ -321,8 +375,11 @@ Details:
 * Replies to messages (a pong, a vehicle claim answer) leave on the next gateway
   tick, up to one tick (33 ms at 30 Hz) later than before.
 * A message queued just before its player crosses to another zone goes to the
-  old zone, which no longer has the player and drops it. Movement makes up for
-  itself on the next sample; a reliable event sent in that moment can be lost.
+  old zone. That zone knows where it sent him and passes the message on
+  (`passed_on` in the zone's log line), and it does not act on one while it is
+  handing him over. Until 0.2.1 it was answered with "unknown player": who got
+  into a car right behind a border sometimes stayed outside. Movement is not
+  passed on, the next sample makes up for it.
 * The zone frame queue on the gateway holds 65,536 frames per zone, and the
   zone's own queue 16,384 (both count what they drop).
 * Every 10 s each forwarder logs one `cluster message forwarding` line:
@@ -471,6 +528,10 @@ gateway takes the client-facing options of `serve`, with the same meaning:
 | Option | Default | Meaning |
 |---|---|---|
 | `--bind`, `--port` | `127.0.0.1`, `39001` | Client UDP address (front 0) |
+| `--players` | fronts × sessions | Most players on the whole cluster, at most 65,536 |
+| `--share-at` | `0.45` | A zone works alone until its world is in use for this share of the time ([Load stages](#load-stages)); `0`: always share |
+| `--uplink-mbit` | `0` | Most megabits a second for snapshots, shared by everyone (0: no limit) |
+| `--no-state-v11` | off | Refuse the protocol 11 state wire; those games join with 10 |
 | `--fronts` | `1` | UDP fronts (1-16), each a pnet server with `--sessions` slots |
 | `--shared-port` | off (`serve`: on, on Linux) | Every front on `--port`; the kernel shares the clients out by address |
 | `--front-ports` | `--port + 1`, ... | Ports of fronts 1, 2, ... when the next ports are taken |
@@ -478,7 +539,7 @@ gateway takes the client-facing options of `serve`, with the same meaning:
 | `--key`, `--public-key` | `keys/server.key`, next to it | The pinned server identity |
 | `--sessions` | `2048` | Most client sessions per front (at most 8,192) |
 | `--tick-hz`, `--snapshot-hz` | `30`, `20` | Gateway tick and snapshot rates (they replace the zone's in Welcome) |
-| `--radius`, `--entities` | serve's | Player interest radius and cap per snapshot |
+| `--radius`, `--entities` | serve's | Player interest radius, and the cap per snapshot for protocol 9 and 10 clients (protocol 11 has none) |
 | `--vehicle-radius`, `--vehicles` | serve's | Vehicle interest radius and cap |
 | `--legacy-entities`, `--legacy-vehicles` | `--entities`, `--vehicles` | Cap in one protocol 9 snapshot (a real game client through the bridge), so a viewer can see a bigger crowd than the protocol 10 load bots |
 | `--snap-threads`, `--handshake-workers` | `8`, `8` | Snapshot and handshake threads |
@@ -930,6 +991,69 @@ pnet-load --server 127.0.0.1:49250 --public-key keys/server.pub --protocol game 
   --clients 1000 --plane xy --center=-322.8,45.6 --spacing 3 --wander 1.5 --height 3.4 \
   --seconds 30 --steady --report load.json
 ```
+
+## Load test results (22 December 2026, 0.3.0)
+
+The 0.3.0 cluster on Shard 2: 4 zones, 16 UDP fronts, a Xeon E5-2680 v4 with 28 cores (56 threads) that also runs the
+bots, the official server and other tenants. The bots (`pnet-load --roam`) run over the whole map, 15 % claim a car and
+drive it, and a crowd stands where the zones meet.
+
+**With the other tenants running** (they use 15 to 30 threads), a crowd of 400, one minute from the moment all bots are in,
+as in the 0.2.0 test. All of them join within one to four seconds, which no server sees in practice:
+
+| Bots | In sync | Snapshots avg / p05 (Hz) | Longest gap | Round trip p50 / p95 | In range of one, avg / most | Joined again | Server CPU (cores) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2,000 | 2,000 | 20.0 / 20.0 | 82 ms | 20 / 21 ms | 85 / 402 | 0 | 5.0 |
+| 4,000 | 4,000 | 20.0 / 20.0 | 101 ms | 20 / 21 ms | 52 / 403 | 0 | 7.4 |
+| 8,000 | 8,000 | 18.5 / 18.4 | 169 ms | 20 / 21 ms | 46 / 415 | 0 | 10.8 |
+| 16,000 | 16,000 | 12.6 / 12.6 | 464 ms | 20 / 40 ms | 66 / 433 | 0 | 15.3 |
+| 24,000 | 24,000 | 6.3 / 6.2 | 621 ms | 20 / 40 ms | 87 / 475 | 0 | 15.6 |
+| 30,000 | 30,000 | 6.4 / 6.4 | 1,323 ms | 20 / 61 ms | 98 / 483 | 0 | 18.6 |
+
+The same for three minutes, so that the time after the rush counts for more:
+
+| Bots | In sync | Snapshots avg / p05 (Hz) | Longest gap | Round trip p50 / p95 | In range of one, avg / most | Joined again | Server CPU (cores) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8,000 | 8,000 | 19.6 / 19.5 | 202 ms | 20 / 21 ms | 48 / 415 | 0 | 11.0 |
+| 16,000 | 16,000 | 10.1 / 10.0 | 510 ms | 20 / 21 ms | 67 / 442 | 0 | 14.0 |
+| 24,000 | 24,000 | 6.3 / 6.3 | 560 ms | 20 / 41 ms | 90 / 472 | 0 | 14.9 |
+
+**With the four Windows machines and four browsers of the other tenants paused**, a crowd of 2,000. 60,000 ran for
+seven and a half minutes. This was before the last change to the rule for the stages, which matters at 30,000 and below:
+
+| Bots | In sync | Snapshots avg / p05 (Hz) | Longest gap | Round trip p50 / p95 | In range of one, avg / most | Joined again | Server CPU (cores) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 30,000 | 30,000 | 5.0 / 5.0 | 1,045 ms | 20 / 40 ms | 188 / 1,810 | 0 | 15.4 |
+| 45,000 | 45,000 | 4.2 / 4.1 | 910 ms | 40 / 100 ms | 199 / 1,843 | 0 | 20.7 |
+| 60,000 | 59,990 | 2.9 / 2.8 | 1,729 ms | 82 / 181 ms | 237 / 2,130 | 3,949 | 23.3 |
+
+**Everybody in one zone.** The same 60,000 bots inside 5.3 by 5.7 km, all of it in one zone at the start: 60,000 in
+sync, 2.9 Hz, round trip 80 ms, 1,227 players in range on average and 2,618 at most. The zone shared its players
+with its neighbours until every zone had about 15,000.
+
+**A dense crowd.** 2,500 bots, 2,000 of them in one place, other tenants running: 20.0 Hz with 1,599 players in range on
+average, 0 errors, round trip 20 ms, 7.4 cores. A real game stood among them: 18 to 19 frames a second in the thick of the crowd, 28 alone.
+
+Graphs: [`benchmarks/cluster-0.11.0-2026-12-22.png`](benchmarks/cluster-0.11.0-2026-12-22.png)
+([numbers](benchmarks/cluster-0.11.0-2026-12-22.json)).
+
+![The 0.3.0 cluster under load, compared with 0.2.0, one process and GNS](benchmarks/cluster-0.11.0-2026-12-22.png)
+
+* **60,000 players fit, and it is not smooth.** All of them got in, moved, drove and stayed. 3,949 joined again once
+  while the machine was full, by themselves; nobody was lost for good. 2.9 snapshots a second is a server that does
+  not fall over, not a game that feels right.
+* **What limits it is the machine.** At 60,000 the server used 23 cores and the bots 13, and all 56 threads together were
+  88 % busy. More than a third of the server's time is the kernel handing out packets: 128 iptables and 234 nftables rules
+  and connection tracking look at each of them. Bots on other machines, no connection tracking for the game's port and a
+  machine of its own would each help; none of the three is measured.
+* **Rate against 0.2.0.** With 8,000 to 24,000 bots 0.3.0 sends less often than 0.2.0 did: 10 to 13 a second instead of 16 at 16,000. With
+  30,000 it sends more (6.4 instead of 5.7). Everybody in range is in it now, up to 483 instead of 64, and the rate
+  falls before the queues grow: the round trip stays at 20 ms, where 0.2.0 went from 27 to 114.
+* **It sends far more than before.** 0.2.0 stopped at 64 players; here a player gets everybody in range, up to
+  2,618 in these runs. It costs little more CPU for that (10.8 instead of 9.5 cores at 8,000), because protocol 11 encodes
+  the world once a frame and shares it.
+* The first run with 16 fronts (45 minutes earlier) lost 16,800 of the 60,000: the server dropped packets it had no time
+  for and then took the silence for players who had left. It forgives that now, and takes joins in turns.
 
 ## Load test results (22 December 2026, 0.10.9)
 

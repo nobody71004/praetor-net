@@ -104,6 +104,9 @@ pub struct Overview {
     pub blocked: usize,
     pub admins: usize,
     pub world: WorldSnapshot,
+    /// How full a cluster is: stage, zones and how busy they are. Null for one
+    /// process.
+    pub load: Value,
 }
 
 /// The running game behind this API: the one `Core` of a single process, or
@@ -169,6 +172,7 @@ impl Realm for LocalRealm {
             blocked: core.blocked_name_count(),
             admins: core.admin_names(),
             world: core.world_snapshot(),
+            load: Value::Null,
         }
     }
 
@@ -652,6 +656,7 @@ fn admin_route(
             body["npcs"] = json!(now.npcs);
             body["npc"] = now.npc;
             body["anticheat"] = now.anticheat;
+            body["load"] = now.load;
         }
         return (200, body);
     }
@@ -688,6 +693,7 @@ fn admin_route(
                     "revision": now.world.revision,
                 },
                 "anticheat": now.anticheat,
+                "load": now.load,
             }),
         );
     }

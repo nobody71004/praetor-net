@@ -332,6 +332,38 @@ when it changed. The byte layout is in the module documentation of
 * A frame has at most 64 fragments. When more is in view, the furthest is left
   out.
 
+### 3.6 State datagrams (protocol 11, "cells")
+
+A server with thousands of players in one place cannot pick and encode a list for each of them. Protocol 11 turns the
+work around: the world is encoded once per frame, and what a player gets is copied out of it. The byte layout is in
+[`proto11.rs`](../crates/pnet-core/src/proto11.rs). The rules:
+
+* A client asks for it with game Hello version 11. The same server speaks 9, 10 and 11 side by side.
+* Every entity becomes one record of about 20 bytes that says everything about its state. It lies in memory by map cell,
+  on seven grids from 4 m to 256 m.
+* **Everybody in range is sent. There is no number of players after which the rest is left out.** Distance decides how
+  often: the players around you are in every frame, further out in every second one, from 128 m on in every fourth.
+  When that does not fit the frame's budget, the far rings get slower first, down to once in 64 frames. In a packed crowd
+  the grids get finer, so "around you" becomes the nearest few dozen. Each time the distance doubles, a ring costs about
+  the same, so ten times the crowd costs a few more rings and not ten times the bytes. Only when a frame still does not
+  fit with every far ring at its slowest does the view get shorter.
+* Who did not move or change since the last frame is left out and repeated every eighth frame.
+* Players in the same cell get the same bytes, so a crowd shares the work. On an open map a cell is 128 m wide. What lies
+  further out is the same for everybody in a larger cell, and the first receiver there works it out for the others.
+* Which turn of the slow rings a frame carries is counted for everybody together. Who missed a frame goes on where he was
+  and joins the others again as soon as that leaves nobody out twice.
+* The frame says how many milliseconds the server leaves between two of them. A client that sees more than 60 sends its
+  own state no more often than every three quarters of that.
+* A datagram (23) stands on its own: frame number, part, server time, then blocks of records. Nothing refers to an
+  earlier frame, so there are no keyframes, no confirmations and no baselines, and a lost datagram costs one update of
+  the players in it.
+* The first datagram carries the receiver's own state and the players in his car, in every frame.
+* Name, model, level and the owner of a car change rarely. A client that sees an entity it does not know, or one whose
+  one-byte revision changed, asks for them once (24, at most 120 entities a message).
+* Positions are 2 cm steps, velocities 5 cm/s, yaw 16 bits. Health and armor are in halves; who is alive never rounds
+  to dead.
+* An entity that has not been in a frame for longer than its ring allows is gone.
+
 ## 4. Reliable frames
 
 ```text

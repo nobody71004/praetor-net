@@ -4,7 +4,7 @@
 //! anti-cheat, vehicles, NPCs and snapshots are the same `Core` used by the
 //! legacy GNS listener. Praetor only moves the encoded messages.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -12,6 +12,7 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use pnet_core::game_backend::{AppFrame, GameBackend, JoinTicket, Near};
 use pnet_core::proto10::StateFrame;
+use pnet_core::proto11::CellFrame;
 use tracing::{info, warn};
 
 use crate::auth::{AuthError, Identity, SessionCache};
@@ -30,6 +31,9 @@ const BACKUP_EVERY: u32 = 4;
 
 /// The full game core, shared with the admin and account HTTP API.
 pub struct PraetorBackend {
+    /// The last protocol 11 world, to tell who moved since.
+    cells: Mutex<Option<Arc<CellFrame>>>,
+    in_cluster: bool,
     core: Arc<Mutex<Core>>,
     sessions: Option<Arc<Mutex<SessionCache>>>,
     mod_welcome: Vec<String>,
@@ -42,8 +46,6 @@ pub struct PraetorBackend {
     saving: Arc<AtomicBool>,
     /// The `leonida:population` event last sent: (when, a signature of who is on).
     population: Mutex<(u64, u64)>,
-    /// Player names shared between state frames. Locked before the core.
-    names: Mutex<HashMap<u64, Arc<str>>>,
     /// Protocol 9: appearance, player damage, Lua/JavaScript resources. Locked
     /// after the core, never before it.
     ext: Mutex<Extensions>,
@@ -288,6 +290,8 @@ impl PraetorBackend {
         voice_range: f32,
     ) -> Self {
         Self {
+            cells: Mutex::new(None),
+            in_cluster: false,
             core,
             sessions,
             mod_welcome: mods
@@ -304,7 +308,6 @@ impl PraetorBackend {
             moderation: Mutex::new(None),
             saving: Arc::new(AtomicBool::new(false)),
             population: Mutex::new((0, 0)),
-            names: Mutex::new(HashMap::new()),
             ext: Mutex::new(Extensions::new(ExtConfig::default())),
             pending: Mutex::new(Vec::new()),
         }
@@ -371,6 +374,37 @@ impl PraetorBackend {
             self.pending.lock().extend(frames);
         }
         result
+    }
+
+    #[cfg(test)]
+    pub fn core(&self) -> &Mutex<Core> {
+        &self.core
+    }
+
+    /// This is one zone of a cluster.
+    pub fn in_cluster(mut self) -> Self {
+        self.in_cluster = true;
+        self
+    }
+
+    /// Movement of many players under one lock. Every other message goes
+    /// through `message`.
+    /// Also says how long the lock was held.
+    pub fn apply_moves(&self, moves: &[(u64, ClientMessage)]) -> (Vec<AppFrame>, std::time::Duration) {
+        let mut core = self.core.lock();
+        let started = std::time::Instant::now();
+        for (player_id, message) in moves {
+            match message {
+                ClientMessage::Player(input) => {
+                    core.apply_player_input(*player_id, input.clone());
+                }
+                ClientMessage::Vehicle(input) => {
+                    core.apply_vehicle_input(*player_id, input.clone());
+                }
+                _ => {}
+            }
+        }
+        (drain_events(&mut core), started.elapsed())
     }
 
     /// A message from a player who is in another zone about a player of this
@@ -622,12 +656,18 @@ impl GameBackend for PraetorBackend {
     }
 
     fn snapshot_frame(&self) -> Option<Arc<StateFrame>> {
-        let mut names = self.names.lock();
         // The core is locked for the copy only. Quantising, sorting and the
         // grid run after it is free again.
-        let raw = self.core.lock().raw_state(&mut names);
-        drop(names);
+        let raw = self.core.lock().raw_state();
         Some(Arc::new(StateFrame::build(raw)))
+    }
+
+    fn cell_frame(&self) -> Option<Arc<CellFrame>> {
+        let raw = self.core.lock().raw_state();
+        let mut before = self.cells.lock();
+        let frame = Arc::new(CellFrame::from_raw(raw, 1, before.as_deref(), 75));
+        *before = Some(frame.clone());
+        Some(frame)
     }
 
     fn tick(&self) -> Vec<AppFrame> {
@@ -647,8 +687,11 @@ impl GameBackend for PraetorBackend {
             core.leave(player_id);
         }
         let now = now_ms();
-        if let Some(frame) = self.population_frame(&core, now) {
-            frames.push(frame);
+        // In a cluster the gateway tells the games how many are online.
+        if !self.in_cluster {
+            if let Some(frame) = self.population_frame(&core, now) {
+                frames.push(frame);
+            }
         }
         let mut last = self.last_save_ms.lock();
         if now.saturating_sub(*last) >= 30_000 {
@@ -681,6 +724,12 @@ impl GameBackend for PraetorBackend {
 
 fn encode(message: ServerMessage) -> Option<Vec<u8>> {
     bincode::serialize(&message).ok()
+}
+
+/// Whether a client message is a movement sample: on foot or at the wheel, the
+/// second and third kind of `ClientMessage`.
+pub fn is_move(data: &[u8]) -> bool {
+    matches!(data, [1 | 2, 0, 0, 0, ..])
 }
 
 /// `leonida:population` goes as one reliable message, which must fit one datagram (900 bytes of body): the names
@@ -1195,7 +1244,6 @@ mod tests {
         assert!(Arc::ptr_eq(&a.players[0].name, &b.players[0].name));
         backend.leave(1);
         assert!(backend.snapshot_frame().unwrap().players.is_empty());
-        assert!(backend.names.lock().is_empty());
     }
 
     #[test]

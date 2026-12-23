@@ -24,6 +24,10 @@
 //!   `clearInterval`), `onTick(fn)` (every frame on the client, every server
 //!   tick on the server), `registerCommand(name, fn, restricted)`,
 //!   `print`/`console.log`, `getResourceName()`.
+//! - `ui.open(...)`, `panel:set(...)`, `ui.close(...)`: panels described as
+//!   data (docs/SCRIPT_UI.md), when the embedding has the function `__ui`
+//!   (client: op, panel, widget, table; server: the player first). It answers
+//!   with the event `leonida:ui`: resource, panel, widget, kind, value.
 //! - Host functions: whatever the embedding passes to [`Runtime::new`]
 //!   (server: players, chat, kick, storage; client: natives, notifications).
 //!
@@ -44,6 +48,8 @@ const LUA_PRELUDE: &str = include_str!("prelude.lua");
 const JS_PRELUDE: &str = include_str!("prelude.js");
 /// Most data one net event, host call or log line may carry.
 pub const MAX_ARGS_BYTES: usize = 16 * 1024;
+/// Most data a panel (`ui.open`) may be described with.
+pub const MAX_UI_BYTES: usize = 64 * 1024;
 const MAX_PENDING_ROUNDS: usize = 32;
 const JS_RECURSION_LIMIT: usize = 512;
 
@@ -579,8 +585,9 @@ fn host_call(name: &str, args: Vec<Value>) -> Result<Value, String> {
     let host = unsafe { &mut *host };
     let shared = unsafe { &mut *shared };
     let size = serde_json::to_string(&args).map(|text| text.len()).unwrap_or(usize::MAX);
-    if size > MAX_ARGS_BYTES {
-        return Err(format!("{name}: arguments are {size} bytes; the limit is {MAX_ARGS_BYTES}"));
+    let (what, limit) = if name == "__ui" { ("ui", MAX_UI_BYTES) } else { (name, MAX_ARGS_BYTES) };
+    if size > limit {
+        return Err(format!("{what}: arguments are {size} bytes; the limit is {limit}"));
     }
     let text = |index: usize| -> String {
         match args.get(index) {

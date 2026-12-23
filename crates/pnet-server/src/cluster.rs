@@ -4156,6 +4156,12 @@ impl ClusterBackend {
                     return match outcome {
                         Ok(joined) => {
                             self.fronts_of.write().insert(joined.player_id, front);
+                            // Only now: what the control thread has for a new
+                            // player (client scripts, rights) goes to his
+                            // front, and until here he had none. 0.10.9 told
+                            // it as soon as the zone answered, and the scripts
+                            // of many joins went nowhere.
+                            self.control.joined(joined.player_id, &joined.name);
                             Ok(JoinTicket {
                                 player_id: joined.player_id,
                                 name: joined.name,
@@ -4253,7 +4259,6 @@ impl ClusterBackend {
                 if let Some(account) = joined.account {
                     self.accounts_of.lock().insert(joined.player_id, account);
                 }
-                self.control.joined(joined.player_id, &joined.name);
                 self.welcomes.lock().insert(joined.player_id, welcome.clone());
                 self.stats.joins_ok.fetch_add(1, Ordering::Relaxed);
                 // A frame for everyone (a world event the join drained) must

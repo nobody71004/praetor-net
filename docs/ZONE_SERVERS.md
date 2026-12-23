@@ -155,6 +155,8 @@ players, epoch and dead zones. Metrics: `pnet_cluster_balance_enabled`,
 | Doors, horns, car events | a zone names a place and a radius; the gateway finds everyone there |
 | Chat | goes to everybody |
 | Scripts, `/commands`, admin menu | run once, on the gateway, with the merged world (`cluster/control.rs`) |
+| What a player gets when he joins (client scripts of the resources, his rights) | sent once the gateway knows his front. Before 0.2.1 it could go out earlier and was lost for some joins |
+| A fight with an NPC of another player | the player's zone moves the NPC to his game, up to 300 m away (60 m before 0.2.1) |
 | Time and weather | all zones follow one clock; a zone that restarted takes it over |
 | Bans, blocks, allowlist | kept by the gateway (`--moderation`, default `moderation.json`), sent to every zone, and kept over a restart |
 
@@ -903,6 +905,7 @@ artifact.
 | `--roam` | off | Bots move like players: waypoints over `--area`, the crowd around `--center` |
 | `--drivers F` | `0` | With `--roam`: share of bots (0..1) that claims a car and drives it |
 | `--dip X,Y` | none | With `--roam`: the `--crowd` bots (the others still roam the area) alternate between their home spot and a target 5..`--dip-radius` m across the nearest zone border line (x = X or y = Y). Use the zone corner `-322.8,45.6` for a four-zone map |
+| `--fighter X,Y` | none | Not a load run: armed bots for a test with one real game (0.2.1). One bot per `--model` body, the first at X,Y and the next ones 3 m further along Y. The first one hits the nearest real player for 3 health every 3 seconds and runs two pedestrians; every answer and every hit a bot takes is printed with its time |
 | `--dip-radius R` | `80` | With `--dip`: farthest a bot dips across the border, in metres (min 10) |
 
 With `--plane xy` the centre and height are game coordinates (z up). The client

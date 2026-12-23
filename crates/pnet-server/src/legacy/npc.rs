@@ -44,8 +44,10 @@ pub const NPC_MAX_SEAT: u8 = 15;
 /// a refused takeover left two cars (the NPC's and the player's).
 pub const NPC_TAKEOVER_RANGE: f32 = 30.0;
 /// A player may take over an NPC it fights, aims at or runs into this far away
-/// (`engage`, sent as the `leonida:npc:engage` script event).
-pub const NPC_ENGAGE_RANGE: f32 = 60.0;
+/// (`engage`, sent as the `leonida:npc:engage` script event). 0.10.10: as far as
+/// NPCs are shown (`NPC_INTEREST`) and a bit; at 60 m a rifle could not hurt
+/// anybody that another player's game runs.
+pub const NPC_ENGAGE_RANGE: f32 = 300.0;
 /// After an engage moved an NPC, another player's engage waits this long, so
 /// two players fighting one NPC do not toss it back and forth every hit.
 pub const NPC_ENGAGE_HOLD_MS: u64 = 1_500;
@@ -1009,6 +1011,15 @@ mod tests {
         );
         let driver = reg.get(r[1].id).unwrap();
         assert_eq!((driver.vehicle, driver.seat), (0, 0));
+    }
+
+    #[test]
+    fn a_rifle_shot_takes_over_an_npc_as_far_away_as_npcs_are_shown() {
+        let mut reg = NpcRegistry::new();
+        let walker = reg.claim(1, ORIGIN, &[ped(1, 10.0, 0.0)], 1_000)[0].id;
+        let (event, refused) = reg.engage(2, Vec3::new(10.0 + NPC_INTEREST, 0.0, 0.0), &[walker], 2_000);
+        assert_eq!(refused, 0);
+        assert!(matches!(event, Some(WorldEvent::NpcOwner { owner: 2, .. })));
     }
 
     #[test]

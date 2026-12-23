@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <em>Public preview · version 0.2.0 · Rust 2021 · AGPL-3.0-or-later</em>
+  <em>Public preview · version 0.2.1 · Rust 2021 · AGPL-3.0-or-later</em>
 </p>
 
 > **pnet — Praetor Net — is the game networking stack of the future. It supports and syncs thousands of game clients effortlessly over raw UDP.**

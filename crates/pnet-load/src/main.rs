@@ -27,6 +27,7 @@ mod roam;
 use crowd::{Checked, CrowdBot};
 use roam::{RoamBot, RoamConfig};
 
+mod fighter;
 mod taxi;
 
 #[derive(Parser)]
@@ -160,6 +161,11 @@ struct Cli {
     /// takes a passenger for a round, then gets out for good.
     #[arg(long, value_name = "X,Y", allow_hyphen_values = true)]
     taxi: Option<String>,
+    /// Armed bots at X,Y, one for every body in --model, for a test with one
+    /// real game (`fighter.rs`): the first hits the nearest player every three
+    /// seconds, and every answer and every hit taken is printed.
+    #[arg(long, value_name = "X,Y", allow_hyphen_values = true)]
+    fighter: Option<String>,
     /// Stress movement (`roam.rs`): bots run between waypoints over the whole
     /// --area (the --crowd bots around --center) instead of circling their
     /// spot, so they keep crossing zone borders. Needs --protocol game.
@@ -780,19 +786,35 @@ fn rss_kb() -> u64 {
     }
 }
 
+/// `--model`: hex keys, comma-separated.
+fn parse_models(text: Option<&str>) -> Result<Vec<u64>> {
+    text.unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            u64::from_str_radix(part.trim_start_matches("0x").trim_start_matches("0X"), 16)
+                .with_context(|| format!("bad --model {part}"))
+        })
+        .collect()
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    if let Some(at) = &cli.taxi {
-        let at: Vec<f32> = at
+    if let Some(text) = cli.taxi.as_ref().or(cli.fighter.as_ref()) {
+        let at: Vec<f32> = text
             .split(',')
             .map(|part| part.trim().parse::<f32>())
             .collect::<std::result::Result<_, _>>()
-            .with_context(|| format!("bad --taxi {at}"))?;
+            .with_context(|| format!("bad place {text}"))?;
         let [x, y] = at[..] else {
-            bail!("--taxi needs X,Y");
+            bail!("--taxi and --fighter need X,Y");
         };
         let model = u64::from_str_radix(cli.car_model.trim_start_matches("0x"), 16).context("bad --car-model")?;
         let server = cli.server.split(',').next().unwrap_or("").trim().parse().context("bad --server")?;
+        if cli.taxi.is_none() {
+            return fighter::run(server, &cli.public_key, [x, y], cli.height, &parse_models(cli.model.as_deref())?, cli.seconds);
+        }
         return taxi::run(server, &cli.public_key, [x, y], cli.height, model, cli.seconds);
     }
     let protocol = Protocol::parse(&cli.protocol)?;
@@ -912,18 +934,7 @@ fn main() -> Result<()> {
     } else {
         cli.clients
     };
-    let models: Vec<u64> = match &cli.model {
-        None => Vec::new(),
-        Some(text) => text
-            .split(',')
-            .map(str::trim)
-            .filter(|part| !part.is_empty())
-            .map(|part| {
-                u64::from_str_radix(part.trim_start_matches("0x").trim_start_matches("0X"), 16)
-                    .with_context(|| format!("bad --model {part}"))
-            })
-            .collect::<Result<_>>()?,
-    };
+    let models = parse_models(cli.model.as_deref())?;
     let bind_ips = match &cli.bind_ips {
         None => Vec::new(),
         Some(text) => parse_bind_ips(text)?,

@@ -1,8 +1,13 @@
 # Release status — PRAETOR NET/1
 
-This page records what is built in version 0.2.0, how it is tested, and what is
+This page records what is built in version 0.2.1, how it is tested, and what is
 still open. Every code item below is in this build. Two gates are external: an
 independent audit and human soak runs.
+
+Changes in 0.2.1: in a zone cluster, a joining player's client scripts and rights are sent once the gateway knows his
+front (they were lost for some joins); an NPC of another player's game moves to the player who fights it from up to
+300 m away instead of 60; `pnet-load --fighter X,Y`. The wire is the same. `cargo test --release --workspace`: 425
+passed, 0 failed, 5 ignored.
 
 ## 1. Signed, short-lived join tokens — implemented
 

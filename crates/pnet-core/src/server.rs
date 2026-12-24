@@ -36,6 +36,7 @@ use crate::session::{
     decode_rel_ack, decode_rel_sack, encode_rel_ack, encode_rel_sack, PathCandidate, RelPolicy,
     RelStats, ReliableTx, Session,
 };
+use crate::throttle::PASSES;
 use crate::vehicles::EventOutcome;
 use crate::world::{World, SLOT_COUNT, SLOT_MASK};
 
@@ -117,9 +118,12 @@ const STRAINED_MS: u64 = 2_000;
 /// Strained for longer than this, silence counts again: somebody who is gone
 /// must not hold his place for hours.
 const STRAINED_MOST_MS: u64 = 120_000;
-/// Joins a strained front works on at once. The others ask again on their own
+/// Joins that a server without time to spare works on at once
+/// (`ServerConfig::joins_when_busy`). The others ask again on their own
 /// (`client::init_pause_ms`), and what it has time for goes to those inside.
-const STRAINED_JOINS: usize = 512;
+pub const JOINS_WHEN_BUSY: usize = 512;
+/// A server whose snapshots began late has no time to spare for this long.
+const LATE_MS: u64 = 500;
 /// Closed sessions with a log line of their own in one housekeeping round.
 const CLOSE_LINES: usize = 20;
 /// How long a join may wait (`GameBackend::join_retry_ms`). A client gives up after
@@ -155,6 +159,9 @@ pub struct ServerConfig {
     pub max_vehicles: usize,
     pub snapshot_threads: usize,
     pub handshake_workers: usize,
+    /// New connections it works on at once while its snapshots are late or it
+    /// has to leave packets out. Fronts that share a machine share this too.
+    pub joins_when_busy: usize,
     pub handshakes_per_ip: u32,
     pub seconds: u64,
     pub server_name: String,
@@ -228,6 +235,7 @@ impl Default for ServerConfig {
             max_vehicles: 48,
             snapshot_threads: 8,
             handshake_workers: 8,
+            joins_when_busy: JOINS_WHEN_BUSY,
             handshakes_per_ip: 100_000,
             seconds: 0,
             server_name: "Praetor Net".into(),
@@ -779,7 +787,7 @@ pub struct Server {
     unix_start_ms: u64,
     world_snapshot: proto8::WorldSnapshot,
     next_tick_ms: u64,
-    next_snapshot_ms: u64,
+    next_snapshot_us: u64,
     next_reliable_ms: u64,
     next_npc_ms: u64,
     next_sweep_ms: u64,
@@ -798,6 +806,7 @@ pub struct Server {
     status_loop_time: LoopTime,
     /// Packets were left out until shortly before this moment...
     strained_until_ms: u64,
+    late_until_ms: u64,
     /// ...and since when that has been going on.
     strained_since_ms: u64,
     last_house_ms: u64,
@@ -807,6 +816,8 @@ pub struct Server {
     /// Snapshot passes so far. Numbers protocol 10 frames, so it must move on
     /// every pass even when the world tick does not.
     pass_number: u32,
+    /// Turns that the next pass covers when it comes in time (`Stage::stride`).
+    stride: u32,
     /// The last pass served protocol 10 sessions from a shared frame.
     state10_live: bool,
     /// Whether the last pass had a protocol 11 frame.
@@ -835,6 +846,19 @@ pub struct Server {
     /// times a second and 30,000 joins can wait at once during a ramp.
     next_join_retry_ms: u64,
 }
+
+/// This thread's work can wait for that of the others. New connections cost a
+/// lot of arithmetic, and 60,000 of them at once (24 December 2026) left the
+/// snapshots of those who were in no time to run.
+#[cfg(target_os = "linux")]
+fn behind_the_others() {
+    // Linux keeps this value for each thread; 0 is the calling one.
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+    }
+}
+#[cfg(not(target_os = "linux"))]
+fn behind_the_others() {}
 
 /// Several servers of one process can take the same UDP port on Linux. The
 /// kernel sends all packets of one client address to the same one of them, so
@@ -914,6 +938,7 @@ impl Server {
             thread::Builder::new()
                 .name("pnet-handshake".into())
                 .spawn(move || {
+                    behind_the_others();
                     while let Ok(job) = job_rx.recv() {
                         let span = tracing::debug_span!(
                             "handshake",
@@ -953,6 +978,7 @@ impl Server {
                     thread::Builder::new()
                         .name("pnet-verify".into())
                         .spawn(move || {
+                            behind_the_others();
                             while let Some(gate) = &gate {
                                 if gate.load(Ordering::SeqCst) {
                                     break;
@@ -1055,7 +1081,7 @@ impl Server {
                 revision: 1,
             },
             next_tick_ms: 0,
-            next_snapshot_ms: 0,
+            next_snapshot_us: 0,
             next_reliable_ms: 0,
             next_npc_ms: 0,
             next_sweep_ms: 0,
@@ -1073,10 +1099,12 @@ impl Server {
             status_loop_time: LoopTime::default(),
             work_at_pass: Duration::ZERO,
             strained_until_ms: 0,
+            late_until_ms: 0,
             strained_since_ms: 0,
             last_house_ms: 0,
             pass_times: PassHistogram::new(),
             pass_number: 0,
+            stride: 1,
             state10_live: false,
             state11_live: false,
             start_cpu_secs: process_cpu_seconds(),
@@ -1151,19 +1179,23 @@ impl Server {
                 self.next_tick_ms = now + (1000 / self.cfg.tick_hz.max(1)) as u64;
             }
             clock.lap(&mut self.loop_time.tick);
-            if now >= self.next_snapshot_ms {
-                let behind = now.saturating_sub(self.next_snapshot_ms);
-                self.snapshot_lag_last_ms = behind;
-                self.loop_lag_max_ms = self.loop_lag_max_ms.max(behind);
-                self.send_snapshots(now);
+            let now_us = self.start.elapsed().as_micros() as u64;
+            if now_us >= self.next_snapshot_us {
+                let behind = now_us - self.next_snapshot_us;
+                self.snapshot_lag_last_ms = behind / 1000;
+                self.loop_lag_max_ms = self.loop_lag_max_ms.max(behind / 1000);
+                // Those whose turn came while this server was busy, or waited
+                // for the machine, have it now, together. One turn a pass meant
+                // that a pass of 100 ms on a full machine cost five of six
+                // snapshots (24 December 2026).
+                let period = self.pass_us();
+                let missed = (behind / period).min(u64::from(u32::MAX / 2)) as u32;
+                let turns = (self.stride + missed).min(self.cfg.throttle.now().every).max(1);
+                self.send_snapshots(now, turns, behind);
                 // Stay on the schedule's own grid. Counting the next interval
                 // from the (late) loop pass lost up to a millisecond each time.
-                let period = (1000 / self.cfg.snapshot_hz.max(1)) as u64;
-                self.next_snapshot_ms = if behind < period {
-                    self.next_snapshot_ms + period
-                } else {
-                    now + period
-                };
+                self.stride = self.cfg.throttle.now().stride();
+                self.next_snapshot_us += u64::from(missed + self.stride) * period;
             }
             clock.lap(&mut self.loop_time.snapshots);
             if now >= self.next_reliable_ms {
@@ -1272,6 +1304,11 @@ impl Server {
                 .enqueue(proto::KIND_CLAIM, &[status], session.rel_rx.ack(), now);
             let _ = session.send_due_reliable(&self.socket, now);
         }
+    }
+
+    /// From one snapshot pass to the next.
+    fn pass_us(&self) -> u64 {
+        1_000_000 / u64::from(self.cfg.snapshot_hz.max(1) * PASSES)
     }
 
     /// A round of the loop that took long was this server's fault: what the
@@ -2013,6 +2050,14 @@ impl Server {
                                 }
                             }
                         }
+                        proto11::KIND_WATCH11 => {
+                            if let Some(cells) = session.state11.as_mut() {
+                                if !cells.on_watch(&body[1..]) {
+                                    session.violations += 1;
+                                    self.counters.violations += 1;
+                                }
+                            }
+                        }
                         proto::KIND_BYE => {
                             session.leaving = true;
                             // Run the normal leave path on this loop pass.
@@ -2732,8 +2777,8 @@ impl Server {
         // 60,000 players who come back at once after a restart are let in as
         // fast as this front can do it, and not all together: that cost those
         // who were in already their place (22 December 2026: 37,000 of them).
-        if now < self.strained_until_ms
-            && self.pending.len() + self.waiting_joins.len() >= STRAINED_JOINS
+        if now < self.strained_until_ms.max(self.late_until_ms)
+            && self.pending.len() + self.waiting_joins.len() >= self.cfg.joins_when_busy
             && !self.pending.contains_key(&addr)
         {
             self.counters.joins_put_off += 1;
@@ -3084,7 +3129,8 @@ impl Server {
         // snapshots and inputs long enough for the idle sweep to drop the swarm.
     }
 
-    fn send_snapshots(&mut self, now: u64) {
+    /// One pass: `turns` turns of the grid, `behind` us after its time.
+    fn send_snapshots(&mut self, now: u64, turns: u32, behind: u64) {
         // Split the work over live sessions, not over slots: slots fill from
         // zero, so a split over all 8,192 gave 2,000 players to one worker.
         let mut live: Vec<(u32, &mut Session)> = self
@@ -3105,11 +3151,14 @@ impl Server {
         let _enter = span.enter();
         let pass_start = Instant::now();
         let server_ms = self.unix_start_ms + now;
-        self.pass_number = self.pass_number.wrapping_add(1);
+        let before = self.pass_number;
+        self.pass_number = before.wrapping_add(turns);
+        // Everything before protocol 11 gets its snapshots in every other turn.
+        let whole = before / PASSES != self.pass_number / PASSES;
 
         let state10 = live.iter().filter(|(_, s)| s.state10.is_some()).count();
         let mut shared = None;
-        if state10 > 0 {
+        if state10 > 0 && whole {
             shared = match &self.backend {
                 Some(backend) => backend.snapshot_frame(),
                 None => Some(Arc::new(StateFrame::build(self.world.raw_state(
@@ -3130,7 +3179,9 @@ impl Server {
                 );
             }
         }
-        self.state10_live = shared.is_some();
+        if whole {
+            self.state10_live = shared.is_some();
+        }
 
         // Protocol 11: the world encoded once, shared by every session on it.
         let on11 = live.iter().filter(|(_, s)| s.state11.is_some()).count();
@@ -3150,7 +3201,7 @@ impl Server {
         let stage = self.cfg.throttle.now();
 
         // The built-in world's own frame is only for sessions that still use it.
-        let legacy_world = self.backend.is_none() && (state10 + on11 < live.len() || (state10 > 0 && shared.is_none()));
+        let legacy_world = whole && self.backend.is_none() && (state10 + on11 < live.len() || (state10 > 0 && shared.is_none()));
         let frame = if legacy_world {
             self.world.rebuild_grid();
             self.world.frame(now)
@@ -3169,7 +3220,10 @@ impl Server {
                 bytes: stage.view_bytes as usize,
             },
             every: stage.every,
+            interval: stage.interval_ms(self.cfg.snapshot_hz),
             number: self.pass_number,
+            turns,
+            whole,
             backend: self.backend.as_deref(),
             now,
             server_ms,
@@ -3241,9 +3295,18 @@ impl Server {
         let work = self.loop_time.packets + self.loop_time.tick + self.loop_time.other;
         let other_us = work.saturating_sub(self.work_at_pass).as_micros() as u64;
         self.work_at_pass = work;
-        let period_us = 1_000_000 / u64::from(self.cfg.snapshot_hz.max(1));
+        let period = self.pass_us();
+        let late = behind * 2 > (1_000_000 / u64::from(self.cfg.snapshot_hz.max(1))).max(u64::from(self.stride) * period);
+        if late {
+            self.late_until_ms = now + elapsed.as_millis() as u64 + LATE_MS;
+        }
+        let sent = crate::throttle::Sent {
+            snapshots: total.state11.frames,
+            datagrams: total.state11.datagrams,
+            bytes: total.state11.bytes,
+        };
         self.cfg.throttle
-            .passed(self.cfg.front, elapsed.as_micros() as u64, other_us, self.snapshot_lag_last_ms * 1000, period_us);
+            .passed(self.cfg.front, elapsed.as_micros() as u64, other_us, late, u64::from(turns) * period, sent);
         self.pass_times.record(elapsed);
         self.snapshot_pass_last_ms = elapsed.as_millis() as u64;
         self.snapshot_pass_max_ms = self.snapshot_pass_max_ms.max(self.snapshot_pass_last_ms);
@@ -3367,10 +3430,8 @@ impl Server {
         }
         if !stale_slots.is_empty() {
             if let Some(backend) = self.backend.clone() {
-                for player_id in stale_players {
-                    let frames = backend.leave(player_id);
-                    self.emit_frames(frames, now);
-                }
+                let frames = backend.leave_many(&stale_players);
+                self.emit_frames(frames, now);
             } else {
                 // One pass over the surviving players, not one per timed-out
                 // session: a mass disconnect must not make housekeeping O(n²).
@@ -3474,12 +3535,17 @@ struct Pass<'a> {
     frame: &'a crate::world::Frame,
     /// The protocol 10 frame. `None` when no session needs it.
     shared: Option<&'a Arc<StateFrame>>,
-    /// The protocol 11 frame, what it shows each player, and every how many
-    /// passes he gets one.
+    /// The protocol 11 frame, what it shows each player, every how many passes
+    /// he gets one, and how many milliseconds that is.
     cells: Option<&'a CellFrame>,
     view: CellView,
     every: u32,
+    interval: u64,
+    /// The last turn that this pass covers, how many it covers, and whether one
+    /// of them is for the protocols before 11.
     number: u32,
+    turns: u32,
+    whole: bool,
     backend: Option<&'a dyn GameBackend>,
     now: u64,
     server_ms: u64,
@@ -3495,7 +3561,10 @@ fn send_chunk(pass: &Pass, sessions: &mut [(u32, &mut Session)], worker: &mut Wo
         cells,
         view,
         every,
+        interval,
         number,
+        turns,
+        whole,
         backend,
         now,
         server_ms,
@@ -3529,6 +3598,9 @@ fn send_chunk(pass: &Pass, sessions: &mut [(u32, &mut Session)], worker: &mut Wo
         // two seconds is gone or stalled. Without its acks every frame would be
         // a keyframe until the idle sweep closes it: pause until it talks.
         if session.priority_enabled && quiet_ms > 2_000 {
+            continue;
+        }
+        if !whole && session.state11.is_none() {
             continue;
         }
         let mut was_delta = false;
@@ -3630,14 +3702,20 @@ fn send_chunk(pass: &Pass, sessions: &mut [(u32, &mut Session)], worker: &mut Wo
             }
             // Protocol 11: ready bytes, no backend call.
             Protocol::Game if session.state11.is_some() => {
-                let (Some(frame), Some(mut state)) = (cells, session.state11.take()) else {
+                let Some(frame) = cells else {
+                    continue;
+                };
+                let Some(mut state) = session.state11.take() else {
                     continue;
                 };
                 let mut result = Ok(0usize);
                 let mut sent = None;
-                if state.is_turn(frame, number, session.player_id, every) && session.flow.try_snapshot(now) {
-                    let interval = 1000 * every as u64 / cfg.snapshot_hz.max(1) as u64;
+                if state.is_turn(frame, number, turns, session.player_id, every) && session.flow.try_snapshot(now) {
                     let player = session.player_id;
+                    let view = CellView {
+                        bytes: session.flow.view_bytes(view.bytes),
+                        ..view
+                    };
                     sent = state.encode(frame, number, player, &view, interval, plain, |datagram| {
                         if let Ok(total) = result {
                             result = session
@@ -3674,7 +3752,7 @@ fn send_chunk(pass: &Pass, sessions: &mut [(u32, &mut Session)], worker: &mut Wo
                 let before = encoder.stats;
                 let encoded = encoder.encode(
                     shared,
-                    number,
+                    number / PASSES,
                     session.player_id,
                     &cfg.state_limits,
                     now,
@@ -4493,7 +4571,7 @@ mod tests {
         session.welcome_acked = false;
         server.slots[0] = Some(session);
 
-        server.send_snapshots(0);
+        server.send_snapshots(0, PASSES, 0);
         assert_eq!(
             server.counters.snapshots_sent, 0,
             "no snapshot before Welcome is acknowledged"
@@ -4505,7 +4583,7 @@ mod tests {
         assert!(server.slots[0].as_ref().unwrap().welcome_acked);
         assert_eq!(server.counters.welcome_acked, 1);
 
-        server.send_snapshots(0);
+        server.send_snapshots(0, PASSES, 0);
         assert!(
             server.counters.snapshots_sent > 0,
             "snapshots start after the real Welcome ACK"

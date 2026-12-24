@@ -51,6 +51,7 @@ mod lifecycle;
 mod lines;
 mod metrics_http;
 mod supervise;
+mod uplink;
 #[path = "legacy/mods.rs"]
 mod mods;
 #[path = "legacy/npc.rs"]
@@ -216,7 +217,8 @@ struct ServeArgs {
     sessions: usize,
     #[arg(long, default_value_t = 30)]
     tick_hz: u32,
-    #[arg(long, default_value_t = 20)]
+    /// Snapshots a second for every player.
+    #[arg(long, default_value_t = 30)]
     snapshot_hz: u32,
     /// Offer the optional snapshot compressor to clients that advertise it.
     #[arg(long)]
@@ -246,9 +248,10 @@ struct ServeArgs {
     /// over (0: always share evenly).
     #[arg(long, default_value_t = 0.45)]
     share_at: f32,
-    /// Most megabits a second for snapshots, shared by everyone (0: no limit).
-    #[arg(long, default_value_t = 0)]
-    uplink_mbit: u32,
+    /// Most megabits a second for snapshots, shared by everyone (0: no
+    /// limit). Without it: four fifths of what the network card can do.
+    #[arg(long)]
+    uplink_mbit: Option<u32>,
     /// Parallel snapshot build+seal+send threads for this shard.
     #[arg(long, default_value_t = 8)]
     snap_threads: usize,
@@ -327,6 +330,8 @@ struct ServeArgs {
     /// Turn player versus player damage off.
     #[arg(long)]
     no_pvp: bool,
+    #[command(flatten)]
+    map: crate::extensions::mapkit::MapArgs,
     /// Comma-separated names that get admin menus. Never taken from a client.
     #[arg(long, default_value = "")]
     admins: String,
@@ -1014,6 +1019,7 @@ fn run(mut args: ServeArgs) -> Result<()> {
                         pvp: !args.no_pvp,
                         looks_by_interest: false,
                         audit_log: Some(args.audit_log.clone()),
+                        map: args.map.clone().into(),
                     })
                     .with_moderation(&args.moderation)
                     .map_err(|error| anyhow::anyhow!(error))?;
@@ -1066,6 +1072,7 @@ fn run(mut args: ServeArgs) -> Result<()> {
             state_limits,
             snapshot_threads: args.snap_threads,
             handshake_workers: args.handshake_workers,
+            joins_when_busy: pnet_core::server::JOINS_WHEN_BUSY,
             handshakes_per_ip: args.hs_per_ip,
             seconds: args.seconds,
             server_name: args.name.clone(),

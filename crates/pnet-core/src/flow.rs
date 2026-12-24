@@ -16,6 +16,10 @@
 //! radio or long path, and sending less does not cure it. The round trip tells
 //! the two apart. While it stays near the path's own minimum, loss lowers the
 //! rate gently; once a queue builds, the rate drops steeply (`goal`).
+//!
+//! In a crowd a snapshot is several datagrams long. A line that cannot carry
+//! that first gets shorter ones (`view_bytes`): fewer people far away, instead
+//! of everybody more rarely.
 
 use std::collections::VecDeque;
 
@@ -47,8 +51,21 @@ const LOSS_WEIGHT: f64 = 0.02;
 const HEAVY_LOSS: f64 = 0.15;
 /// Hz gained back per feedback once the path allows more.
 const RECOVERY_HZ: f64 = 0.2;
+/// The bucket fills this much faster than the rate it allows. The server's own
+/// schedule decides when a snapshot is sent; without the slack its rounding
+/// (whole microseconds) held one back every few minutes.
+const BUCKET_SLACK: f64 = 1.02;
 /// The path minimum is the lowest RTT of the last one to two of these.
 const MIN_RTT_WINDOW_MS: u64 = 10_000;
+/// Sizes of a snapshot's view. Only these few: those who stand in the same
+/// place share their bytes as long as they get equally many.
+const VIEWS: [usize; 4] = [6_100, 3_500, 1_950, 920];
+/// Below this share of the rate the view shrinks, at most this often. It grows
+/// by some bytes with every datagram that arrives: in half a minute from the
+/// smallest to the largest.
+const SHRINK_BELOW: f64 = 0.85;
+const SHRINK_EVERY_MS: u64 = 1_500;
+const GROW_BYTES: f64 = 2.0;
 
 struct SentPacket {
     seq: u32,
@@ -81,6 +98,9 @@ pub struct FlowControl {
     snapshot_bytes: f64,
     /// Bytes sent since the last admitted snapshot.
     burst_bytes: f64,
+    /// Bytes of a view that this line carries, and when that became less.
+    view_room: f64,
+    shrunk_ms: u64,
     history: VecDeque<SentPacket>,
     resolved: u64,
     /// Snapshots held back by the token bucket (the loss-scaled rate).
@@ -107,6 +127,8 @@ impl FlowControl {
             inflight_bytes: 0.0,
             snapshot_bytes: 0.0,
             burst_bytes: 0.0,
+            view_room: VIEWS[0] as f64,
+            shrunk_ms: 0,
             history: VecDeque::with_capacity(HISTORY),
             resolved: 0,
             paced_rate: 0,
@@ -120,7 +142,7 @@ impl FlowControl {
         let elapsed = now_ms.saturating_sub(self.last_refill_ms);
         if elapsed > 0 {
             self.tokens =
-                (self.tokens + elapsed as f64 / 1000.0 * self.target_hz).min(TOKEN_CAPACITY);
+                (self.tokens + elapsed as f64 / 1000.0 * self.target_hz * BUCKET_SLACK).min(TOKEN_CAPACITY);
             self.last_refill_ms = now_ms;
         }
         if self.tokens < 1.0 {
@@ -237,6 +259,14 @@ impl FlowControl {
         // after one clean feedback would refill the queue.
         let goal = self.base_hz * self.goal();
         self.target_hz = goal.min(self.target_hz + RECOVERY_HZ);
+        if goal >= self.base_hz * SHRINK_BELOW {
+            self.view_room = (self.view_room + acked_now as f64 * GROW_BYTES).min(VIEWS[0] as f64);
+        } else if now_ms.saturating_sub(self.shrunk_ms) >= SHRINK_EVERY_MS {
+            // From what it really got: nobody around him is no reason to shrink.
+            let least = VIEWS[VIEWS.len() - 1] as f64;
+            self.view_room = (self.view_room.min(self.snapshot_bytes.max(least)) * 0.6).max(least);
+            self.shrunk_ms = now_ms;
+        }
         if goal < self.base_hz * 0.99 {
             self.cwnd_bytes = (self.cwnd_bytes * 0.85).max(MIN_CWND_BYTES);
         } else {
@@ -283,6 +313,13 @@ impl FlowControl {
 
     pub fn target_hz(&self) -> f64 {
         self.target_hz
+    }
+
+    /// Bytes for the view of the next snapshot, of the `most` that the server
+    /// has for him.
+    pub fn view_bytes(&self, most: usize) -> usize {
+        let room = VIEWS.into_iter().find(|bytes| self.view_room >= *bytes as f64).unwrap_or(VIEWS[VIEWS.len() - 1]);
+        most.min(room)
     }
 
     pub fn loss_pct(&self) -> f64 {
@@ -389,6 +426,72 @@ mod tests {
             dropped as f64 / datagrams.max(1) as f64,
             flow.rtt_ms(),
         )
+    }
+
+    /// A crowd on a line that is too thin for it: views of `flow.view_bytes`,
+    /// 30 a second. Returns the bytes of a view, the snapshots that arrived
+    /// whole per second, and the loss, over the last half minute.
+    fn crowd_on(link_kbps: f64, queue_ms: f64) -> (f64, f64, f64) {
+        let mut flow = FlowControl::new(30, 0);
+        let mut link_free = 0.0f64;
+        let (mut seq, mut views, mut whole, mut lost, mut all) = (0u32, vec![], 0u32, 0u32, 0u32);
+        let mut there: std::collections::BTreeMap<u32, f64> = Default::default();
+        let mut up: VecDeque<(u64, u32, u32)> = VecDeque::new();
+        for now in 0..90_000u64 {
+            if now % 33 == 7 {
+                if let Some((highest, _)) = there.iter().rev().find(|(_, at)| **at <= now as f64) {
+                    let bits = (0..32u32).fold(0, |bits, i| {
+                        let got = *highest > i && there.get(&(highest - 1 - i)).is_some_and(|at| *at <= now as f64);
+                        bits | (got as u32) << i
+                    });
+                    up.push_back((now + 25, *highest, bits));
+                }
+            }
+            while up.front().is_some_and(|(at, ..)| *at <= now) {
+                let (_, ack, bits) = up.pop_front().unwrap();
+                flow.on_feedback(ack, bits, now);
+            }
+            if now % 33 == 0 && flow.try_snapshot(now) {
+                let view = flow.view_bytes(6_100);
+                let mut left = view + 90;
+                let mut complete = true;
+                while left > 0 {
+                    let bytes = left.min(1163) + 37;
+                    left -= left.min(1163);
+                    flow.on_sent(seq, bytes, now);
+                    let start = link_free.max(now as f64);
+                    let drops = start - now as f64 > queue_ms;
+                    if drops {
+                        complete = false;
+                    } else {
+                        link_free = start + (bytes + 28) as f64 * 8.0 / link_kbps;
+                        there.insert(seq, link_free + 25.0);
+                    }
+                    if now >= 60_000 {
+                        all += 1;
+                        lost += drops as u32;
+                    }
+                    seq += 1;
+                }
+                if now >= 60_000 {
+                    views.push(view as f64);
+                    whole += complete as u32;
+                }
+            }
+        }
+        (views.iter().sum::<f64>() / views.len() as f64, whole as f64 / 30.0, lost as f64 / all as f64)
+    }
+
+    #[test]
+    fn a_thin_line_gets_shorter_snapshots_before_fewer() {
+        // 6,100 bytes 30 times a second are 1.6 Mbit/s with everything around them.
+        let (view, whole, lost) = crowd_on(20_000.0, 100.0);
+        assert!(view > 6_050.0 && whole > 29.0 && lost == 0.0, "{view} {whole} {lost}");
+        for (link, least_view, least_hz) in [(1_200.0, 1_900.0, 22.0), (700.0, 1_400.0, 20.0), (400.0, 900.0, 18.0)] {
+            let (view, whole, lost) = crowd_on(link, 150.0);
+            println!("{link} kbit/s: {view:.0} bytes a view, {whole:.1} whole ones a second, {:.1} % lost", lost * 100.0);
+            assert!(view >= least_view && whole >= least_hz && lost < 0.12, "{link}: {view} {whole} {lost}");
+        }
     }
 
     #[test]

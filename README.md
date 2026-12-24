@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <em>Public preview · version 0.3.0 · Rust 2021 · AGPL-3.0-or-later</em>
+  <em>Public preview · version 0.4.0 · Rust 2021 · AGPL-3.0-or-later</em>
 </p>
 
 > **pnet — Praetor Net — is the game networking stack of the future. It supports and syncs thousands of game clients effortlessly over raw UDP.**
@@ -18,7 +18,7 @@
 PRAETOR NET/1 is a complete, server-authoritative networking stack for real-time
 games. It owns the path from the encrypted handshake to the snapshot on the
 client: raw UDP records, session management, a 30 Hz authoritative world, a
-20 Hz interest-filtered snapshot pipeline, per-session congestion control and
+30 Hz interest-filtered snapshot pipeline, per-session congestion control and
 pacing, a small reliable control channel and a real client implementation.
 
 It is built to remove the two limits that hold most game transports back:
@@ -32,8 +32,8 @@ It is built to remove the two limits that hold most game transports back:
 `pnet-server serve` runs a **zone cluster** by default: one gateway with up to 16
 network fronts, and zones that share the map ([docs/ZONE_SERVERS.md](docs/ZONE_SERVERS.md)).
 Everybody in range is sent, however many they are. On one 28-core machine that it
-shared with its test players, 60,000 of them got in, moved and stayed in, at 2.9
-updates a second each. One process (`serve --legacy`) is described below.
+shared with its test players and with other work, 60,000 of them were in and moved,
+at 2.8 updates a second each. One process (`serve --legacy`) is described below.
 
 One process holds a fixed 8,192-session shard, keeps every client
 synchronised at 17.44 snapshots per second on loopback with stateless cookies,
@@ -100,13 +100,14 @@ numbers: [docs/ZONE_SERVERS.md](docs/ZONE_SERVERS.md).
 | Moving players, 15% of them in cars, one shared VPS | Cluster | One process (before) | GNS |
 | ---: | ---: | ---: | ---: |
 | 500 | | | 20.0 Hz |
-| 2,000 | **20.0 Hz** | 19.9 Hz | 0.4 Hz, 416 lost |
-| 4,000 | **20.0 Hz** | 17.6 Hz | |
-| 8,000 | **19.6 Hz** | 8.5 Hz, 2,013 not in sync | |
-| 16,000 | **10.1 Hz** | | |
-| 30,000 | **6.4 Hz**, all in sync | | |
-| 60,000 | **2.9 Hz**, other servers paused | | |
+| 2,000 | **30.0 Hz** | 19.9 Hz | 0.4 Hz, 416 lost |
+| 4,000 | **30.0 Hz** | 17.6 Hz | |
+| 8,000 | **25.6 Hz** | 8.5 Hz, 2,013 not in sync | |
+| 16,000 | **15.5 Hz** | | |
+| 30,000 | **7.9 Hz**, all in sync | | |
+| 60,000 | **2.8 Hz** | | |
 
+The first column is 0.4.0 (23 and 24 December 2026); the picture shows 0.3.0, which sent at most 20 a second.
 In the cluster everybody gets all players in range, up to 480 of them here; one
 process and GNS send the nearest few dozen. Half of the machine's 56 threads were
 busy with other people's servers, and the bots ran on it as well. From 16,000
@@ -666,7 +667,7 @@ See [docs/ZONE_SERVERS.md](docs/ZONE_SERVERS.md).
 | `--protocol` | `game` | `compact` or `game` (aliases: `full`, `protocol8`, `pnet8`) |
 | `--sessions` | `2048` | Slots to open, 1..8192 |
 | `--tick-hz` | `30` | Authoritative tick rate |
-| `--snapshot-hz` | `20` | Snapshot rate |
+| `--snapshot-hz` | `30` | Snapshots a second for every player while the server has the time |
 | `--compress-snapshots` | off | Offer optional RLE snapshot compression to clients that advertise it |
 | `--metrics` | off | Serve Prometheus `/metrics` on a loopback port |
 | `--metrics-bind` | `127.0.0.1` | Metrics bind; a non-loopback address is refused |

@@ -6,7 +6,7 @@
 //! when their owner leaves or moves away, and builds per-player snapshots.
 //! See `docs/NPC_SYNC.md`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use pnet_core::zone::{self, ZoneId};
 
@@ -546,6 +546,20 @@ impl NpcRegistry {
         )
     }
 
+    /// These players have left: nothing is kept of them. True when they own NPCs, which need somebody else now
+    /// (`maintain`). One look at the NPCs for all of them: when thousands leave a full server at once, a look for each
+    /// of them is seconds in which nobody else gets anything.
+    pub fn forget(&mut self, players: &HashSet<u64>) -> bool {
+        for player in players {
+            self.last_batch_seq.remove(player);
+            self.claim_window.remove(player);
+            self.engage_window.remove(player);
+        }
+        self.keys.retain(|(owner, _), _| !players.contains(owner));
+        self.engaged.retain(|_, (by, _)| !players.contains(by));
+        self.npcs.values().any(|npc| players.contains(&npc.owner))
+    }
+
     /// Timeouts and ownership changes. `players` lists every connected
     /// player; `left` names a player that just disconnected (its NPCs move
     /// immediately). Runs at most every 500 ms unless a player left.
@@ -563,11 +577,7 @@ impl NpcRegistry {
         }
         let mut events = Vec::new();
         if let Some(player) = left {
-            self.last_batch_seq.remove(&player);
-            self.claim_window.remove(&player);
-            self.keys.retain(|(owner, _), _| *owner != player);
-            self.engage_window.remove(&player);
-            self.engaged.retain(|_, (by, _)| *by != player);
+            self.forget(&HashSet::from([player]));
         }
 
         // Owners that went quiet: their NPCs left their world (or the client

@@ -245,6 +245,28 @@ if isKeyDown then
   end
 end
 
+-- map: markers a script puts on the players' maps (docs/MAP.md). The game itself draws them; they go when the resource
+-- stops.
+if __map then
+  local raw = __map
+  __map = nil
+  local Marker = {}
+  Marker.__index = Marker
+  -- marker:set({ label = "Closed", colour = "grey" }) changes what the table names, marker:set({ x = .., y = .. }) moves it.
+  function Marker:set(def) raw("set", self.id, def) return self end
+  function Marker:remove() raw("remove", self.id) end
+  map = {
+    marker = function(def) return setmetatable({ id = raw("add", def) }, Marker) end,
+    remove = function(marker) raw("remove", type(marker) == "table" and marker.id or marker) end,
+    clear = function() raw("clear") end,
+    -- (player, x, y, z), (player, { x, y, z by name }), or (player) for none.
+    destination = function(player, x, y, z)
+      if type(x) == "table" then x, y, z = x.x, x.y, x.z end
+      raw("destination", player, x, y, z)
+    end,
+  }
+end
+
 local function call(where, fn, args)
   local ok, result = xpcall(fn, debug and debug.traceback or tostring, unpack(args, 1, args.n or #args))
   if not ok then report(where, result); return nil end

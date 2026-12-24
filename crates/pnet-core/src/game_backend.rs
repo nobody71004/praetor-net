@@ -117,6 +117,11 @@ pub trait GameBackend: Send + Sync {
         0
     }
     fn leave(&self, player_id: u64) -> Vec<AppFrame>;
+
+    /// Several players leave together.
+    fn leave_many(&self, player_ids: &[u64]) -> Vec<AppFrame> {
+        player_ids.iter().flat_map(|id| self.leave(*id)).collect()
+    }
     /// Handles a decoded protocol-8 client message (Player, Vehicle, Event,
     /// voice or NPC data).
     fn message(&self, player_id: u64, data: &[u8]) -> Vec<AppFrame>;

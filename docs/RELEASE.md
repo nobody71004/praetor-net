@@ -1,8 +1,17 @@
 # Release status — PRAETOR NET/1
 
-This page records what is built in version 0.3.0, how it is tested, and what is
+This page records what is built in version 0.4.0, how it is tested, and what is
 still open. Every code item below is in this build. Two gates are external: an
 independent audit and human soak runs.
+
+Changes in 0.4.0: 30 snapshots a second; nine load stages with one budget that crowds can use, which go straight to where
+they fit ([ZONE_SERVERS.md](ZONE_SERVERS.md#load-stages)); a server that survives everybody joining or leaving at once;
+snapshot passes that do not wait for threads the machine has not let run; rings that go by how old a position is, and up
+to six players that a client watches come in every frame ([WIRE.md](WIRE.md)); states numbered by the sender's clock, sent
+no more often than is useful; the uplink's limit comes from the network card; the map kit (markers, one destination per
+vehicle, where the others are) with `map.marker` and `map.destination` for scripts; `pnet-load --mapper`, `--join-rate`,
+`--far-rate`, bots that aim, brake and walk on slopes. Clients of 0.3, 0.2 and 0.1 can join.
+`cargo test --release --workspace`: 496 passed, 0 failed, 8 ignored (they need a database or a long run).
 
 Changes in 0.3.0: state protocol 11 sends everybody in range ([WIRE.md](WIRE.md), section 3.6); load stages keep an
 overloaded cluster in time by sending less often; `--players N` up to 65,536 places; UI events for scripts; `ring` for

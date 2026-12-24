@@ -48,6 +48,10 @@ pub const STATE11_VERSION: u16 = 11;
 pub const KIND_STATE11: u8 = 23;
 /// Client to server: entities whose name and model the client does not have.
 pub const KIND_WANT11: u8 = 24;
+/// Client to server (0.4.0): players the client wants in every frame, however
+/// far away they are: whom he aims at, and who shot at him. Servers before
+/// 0.4.0 do not know it and pass over it.
+pub const KIND_WATCH11: u8 = 25;
 
 /// Side of the finest cell: 4 m, in position units of 2 cm.
 const FINE: i32 = 200;
@@ -75,6 +79,9 @@ const BLOCK_HEADER: usize = 5;
 const OWN_ROOM: usize = 130;
 /// Occupants of the receiver's own car that travel with him in every frame.
 const PINNED: usize = 8;
+/// Players that one client may watch, and for how long one request holds.
+pub const WATCHED: usize = 6;
+const WATCH_MS: u64 = 1_500;
 
 const PLAYERS: u8 = 0;
 const VEHICLES: u8 = 1;
@@ -87,6 +94,9 @@ const TAG_STILL: u8 = 8;
 
 const OWN_WORLD: u8 = 1;
 const OWN_VEHICLE: u8 = 2;
+/// The players he watches follow. Only for a client that asked for it: one
+/// that does not know of it could not read on.
+const OWN_WATCHED: u8 = 4;
 
 /// Entities one request may name, and requests remembered per session.
 pub const MAX_WANT: usize = 120;
@@ -925,6 +935,15 @@ fn merge(a: &[u64], b: &[u64]) -> Vec<u64> {
     out
 }
 
+/// How long somebody who stopped still counts as moving: until every ring has
+/// had its turn once, those from 128 m on with one frame in four. Before
+/// 0.4.0 who was far away heard of it with the still ones, once in eight.
+/// `interval_ms`: between two frames of a receiver, `beat_ms`: between two of
+/// the server's.
+pub fn moved_window_ms(interval_ms: u64, beat_ms: u64) -> u64 {
+    interval_ms * 4 + beat_ms + 10
+}
+
 /// When each entity of a list sorted by id last changed: now, unless the list
 /// before had the same.
 fn changes<E>(
@@ -951,11 +970,18 @@ fn changes<E>(
         .collect()
 }
 
+/// Who moves is never the same, however little it was since the last frame:
+/// frames are closer together than their states.
+fn stands(velocity: Vec3) -> bool {
+    velocity.x.abs() <= 0.1 && velocity.y.abs() <= 0.1 && velocity.z.abs() <= 0.1
+}
+
 /// Everything others see of a player, but not his sample number and its age: a
 /// player who stands still sends those too.
 fn same_player(a: &PlayerState, b: &PlayerState) -> bool {
     let turned = (a.yaw - b.yaw).abs() > 0.02 || (a.pitch - b.pitch).abs() > 0.02;
     !turned
+        && stands(b.velocity)
         && close_by(a.position, b.position, 0.02)
         && close_by(a.velocity, b.velocity, 0.05)
         && a.flags == b.flags
@@ -974,6 +1000,7 @@ fn same_vehicle(a: &VehicleSnapshot, b: &VehicleSnapshot) -> bool {
     let (p, q) = (a.rotation, b.rotation);
     let turned = (p.x - q.x).abs() + (p.y - q.y).abs() + (p.z - q.z).abs() + (p.w - q.w).abs() > 0.004;
     !turned
+        && stands(b.velocity)
         && close_by(a.position, b.position, 0.02)
         && close_by(a.velocity, b.velocity, 0.05)
         && a.health == b.health
@@ -984,6 +1011,7 @@ fn same_vehicle(a: &VehicleSnapshot, b: &VehicleSnapshot) -> bool {
 
 fn same_npc(a: &NpcSnapshot, b: &NpcSnapshot) -> bool {
     (a.yaw - b.yaw).abs() <= 0.02
+        && stands(b.velocity)
         && close_by(a.position, b.position, 0.02)
         && close_by(a.velocity, b.velocity, 0.05)
         && (a.flags, a.vehicle, a.seat, a.owner, a.model) == (b.flags, b.vehicle, b.seat, b.owner, b.model)
@@ -1088,6 +1116,67 @@ struct Ring<'a> {
     cells: Cells<'a>,
     bytes: usize,
     log: u32,
+    /// Its rate when there is room, and how far away it begins, in finest cells.
+    least: u32,
+    away: f32,
+}
+
+/// What the nearest ring counts as, in sides of its cells: it is slowed down
+/// only when the next one comes eight times as rarely as it could.
+const NEAREST: f32 = 0.125;
+
+/// How often each ring is sent, so that a frame fits `budget`.
+///
+/// Somebody twice as far away is seen half as well, so he may be twice as old:
+/// the ring that is freshest for its distance is slowed down first. (Until
+/// 0.3.0 it was the one that cost most. In a crowd those were the farthest,
+/// and when they could not get any slower everybody else had to.)
+fn choose_rates(rings: &mut Vec<Ring>, budget: usize) {
+    let cost = |ring: &Ring, log: u32| (ring.bytes >> log) + BLOCK_HEADER;
+    // The farthest are too many even at the slowest rate: the view gets
+    // shorter, and those who are in it stay fresh.
+    while rings.len() > 1 {
+        let last = &rings[rings.len() - 1];
+        let all: usize = rings.iter().map(|ring| cost(ring, MAX_LOG)).sum();
+        if all <= budget && cost(last, MAX_LOG) <= budget * 2 / 5 {
+            break;
+        }
+        rings.pop();
+    }
+    let mut total: usize = rings.iter().map(|ring| cost(ring, ring.log)).sum();
+    while total > budget {
+        let freshest = rings
+            .iter()
+            .enumerate()
+            .filter(|(_, ring)| ring.log < MAX_LOG)
+            .min_by(|(_, a), (_, b)| {
+                let old = |ring: &Ring| (1u32 << ring.log) as f32 / ring.away;
+                old(a).total_cmp(&old(b)).then(b.bytes.cmp(&a.bytes))
+            })
+            .map(|(at, _)| at);
+        let Some(at) = freshest else {
+            break;
+        };
+        // Nobody farther away comes more often.
+        let log = rings[at].log + 1;
+        for ring in rings[at..].iter_mut().filter(|ring| ring.log < log) {
+            total = total + cost(ring, log) - cost(ring, ring.log);
+            ring.log = log;
+        }
+    }
+    // What is left goes to the nearest ones that it is enough for.
+    let mut at = 0;
+    while at < rings.len() {
+        let least = rings[at].least.max(if at > 0 { rings[at - 1].log } else { 0 });
+        let ring = &mut rings[at];
+        let more = if ring.log > least { cost(ring, ring.log - 1) - cost(ring, ring.log) } else { usize::MAX };
+        if total <= budget && more <= budget - total {
+            total += more;
+            ring.log -= 1;
+        } else {
+            at += 1;
+        }
+    }
 }
 
 /// Cells that hold somebody: where, who, and their bytes at the full rate.
@@ -1146,7 +1235,7 @@ const CACHE_SHARDS: usize = 64;
 impl CellFrame {
     /// `raw.players` and `raw.vehicles` sorted by id. `before` is the frame
     /// made last: who is the same as in there for longer than `window_ms`
-    /// (a little more than the time between two snapshots) counts as still.
+    /// counts as still. [`moved_window_ms`] says how long that should be.
     pub fn build(raw: Arc<RawState>, threads: usize, before: Option<&CellFrame>, window_ms: u64) -> Self {
         let started = std::time::Instant::now();
         let base = raw
@@ -1437,15 +1526,18 @@ impl CellFrame {
             }
             let bytes = cells.get().bytes;
             if bytes > 0 {
+                let least = base.max(match distance {
+                    ..16 => 0,
+                    16..32 => 1,
+                    _ => 2,
+                });
                 rings.push(Ring {
                     level,
                     cells,
                     bytes,
-                    log: base.max(match distance {
-                        ..16 => 0,
-                        16..32 => 1,
-                        _ => 2,
-                    }),
+                    log: least,
+                    least,
+                    away: distance as f32,
                 });
             }
         };
@@ -1491,30 +1583,10 @@ impl CellFrame {
                 }
                 first.log += 1;
             }
+            first.least = first.log;
+            first.away = (1 << near) as f32 * NEAREST;
         }
-        // Slow down the ring that costs most until a frame fits. The nearest
-        // ring goes last.
-        let cost = |rings: &[Ring]| -> usize { rings.iter().map(|r| (r.bytes >> r.log) + BLOCK_HEADER).sum() };
-        while cost(&rings) > budget && !rings.is_empty() {
-            let worst = (1..rings.len())
-                .filter(|at| rings[*at].log < MAX_LOG)
-                .max_by_key(|at| (rings[*at].bytes >> rings[*at].log) * (12 + at));
-            match worst {
-                Some(at) => {
-                    rings[at].log += 1;
-                    for outer in at + 1..rings.len() {
-                        rings[outer].log = rings[outer].log.max(rings[at].log);
-                    }
-                }
-                // Everything beyond is at the slowest rate and still too much:
-                // the view gets shorter, and the players in it stay fresh.
-                None if rings.len() > 1 => {
-                    rings.pop();
-                }
-                None if rings[0].log < MAX_LOG => rings[0].log += 1,
-                None => break,
-            }
-        }
+        choose_rates(&mut rings, budget);
         rings
     }
 
@@ -1770,12 +1842,27 @@ pub struct CellSession {
     common: Option<u32>,
     me: u32,
     wanted: Vec<(u8, u64)>,
+    /// Whom he watches, each with his last place in a frame, and until when
+    /// (the server's time; 0: the request has just come).
+    watched: Vec<(u64, u32)>,
+    watched_until_ms: u64,
+}
+
+/// The body of a `KIND_WATCH11` message. None: he watches nobody any more.
+pub fn encode_watch(players: &[u64]) -> Vec<u8> {
+    let count = players.len().min(WATCHED);
+    let mut out = vec![count as u8];
+    for id in &players[..count] {
+        put_var(&mut out, *id);
+    }
+    out
 }
 
 impl CellSession {
     /// With `every` > 1 a session gets one frame in `every`; everyone in the
-    /// same 128 m cell gets the same one, so they still share the bytes.
-    pub fn is_turn(&mut self, frame: &CellFrame, number: u32, player_id: u64, every: u32) -> bool {
+    /// same 128 m cell gets the same one, so they still share the bytes. True
+    /// when his was one of the last `turns`, the one with this `number` included.
+    pub fn is_turn(&mut self, frame: &CellFrame, number: u32, turns: u32, player_id: u64, every: u32) -> bool {
         self.common = None;
         if every <= 1 {
             return true;
@@ -1785,7 +1872,7 @@ impl CellSession {
         };
         let at = number.wrapping_add(turn % every);
         self.common = Some(at / every);
-        at % every == 0
+        at % every < turns
     }
 
     /// The client's request for names and models. False when it is malformed.
@@ -1801,6 +1888,79 @@ impl CellSession {
             if layer <= NPCS && self.wanted.len() < MAX_WANTED && !self.wanted.contains(&(layer, id)) {
                 self.wanted.push((layer, id));
             }
+        }
+        true
+    }
+
+    /// Whom the client watches. False when it is malformed.
+    pub fn on_watch(&mut self, body: &[u8]) -> bool {
+        let mut r = Reader { data: body };
+        let Some(count) = r.u8().filter(|count| *count as usize <= WATCHED) else {
+            return false;
+        };
+        let mut watched = Vec::with_capacity(count as usize);
+        for _ in 0..count {
+            let Some(id) = r.var() else {
+                return false;
+            };
+            if !watched.iter().any(|(known, _)| *known == id) {
+                let place = self.watched.iter().find(|(known, _)| *known == id).map_or(0, |(_, at)| *at);
+                watched.push((id, place));
+            }
+        }
+        self.watched = watched;
+        self.watched_until_ms = 0;
+        true
+    }
+
+    /// Those he watches and their cars, as far as they are in his range and
+    /// fit into `room` bytes. False: nobody.
+    fn put_watched(&mut self, frame: &CellFrame, me: usize, view: &CellView, room: usize, plain: &mut Vec<u8>) -> bool {
+        let raw = &frame.raw;
+        if self.watched_until_ms == 0 {
+            self.watched_until_ms = raw.server_time_ms + WATCH_MS;
+        }
+        if raw.server_time_ms > self.watched_until_ms {
+            self.watched.clear();
+            return false;
+        }
+        let (count_at, limit) = (plain.len(), plain.len() + room);
+        plain.push(0);
+        let mine = raw.players[me].position;
+        for (id, place) in &mut self.watched {
+            let Some(at) = frame.player(*id, *place) else {
+                continue;
+            };
+            *place = at;
+            let other = &raw.players[at as usize];
+            let (dx, dy) = (other.position.x - mine.x, other.position.y - mine.y);
+            // Nothing about anybody whom he could not see: this is no radar.
+            if at as usize == me || dx * dx + dy * dy > view.player_radius * view.player_radius {
+                continue;
+            }
+            let before = plain.len();
+            let pos = quant_pos(other.position);
+            put_region(plain, region_of(pos));
+            put_player(plain, frame.base, other, pos);
+            let car = (other.vehicle_id != 0)
+                .then(|| raw.vehicles.binary_search_by_key(&other.vehicle_id, |v| v.id).ok())
+                .flatten();
+            plain.push(car.is_some() as u8);
+            if let Some(car) = car {
+                let car = &raw.vehicles[car];
+                let pos = quant_pos(car.position);
+                put_region(plain, region_of(pos));
+                put_vehicle(plain, frame.base, car, pos);
+            }
+            if plain.len() > limit {
+                plain.truncate(before);
+                break;
+            }
+            plain[count_at] += 1;
+        }
+        if plain[count_at] == 0 {
+            plain.pop();
+            return false;
         }
         true
     }
@@ -1891,6 +2051,7 @@ impl CellSession {
         let car = (player.vehicle_id != 0)
             .then(|| raw.vehicles.binary_search_by_key(&player.vehicle_id, |v| v.id).ok())
             .flatten();
+        let flags_at = plain.len();
         plain.push(if world { OWN_WORLD } else { 0 } | if car.is_some() { OWN_VEHICLE } else { 0 });
         put_var(plain, raw.tick);
         if world {
@@ -1931,6 +2092,14 @@ impl CellSession {
                     put_player(plain, frame.base, other, pos);
                     plain[count_at] += 1;
                 }
+            }
+        }
+        if !self.watched.is_empty() {
+            // What the first shared part leaves free: a datagram more for them
+            // would cost as much as everybody else together.
+            let room = MAX_PLAIN.saturating_sub(plain.len() + body.parts.first().map_or(0, Vec::len));
+            if self.put_watched(frame, me as usize, view, room, plain) {
+                plain[flags_at] |= OWN_WATCHED;
             }
         }
         sent.own_bytes = (plain.len() - from) as u64;
@@ -1979,6 +2148,8 @@ pub struct CellStats {
     pub malformed: u64,
     pub names: u64,
     pub wants: u64,
+    /// Records of players this client watches.
+    pub watched: u64,
 }
 
 /// What a received datagram asks the client to do.
@@ -2183,12 +2354,14 @@ fn take<E: Cell>(
 impl CellDecoder {
     /// How long a client waits between two states of its own, at least. A
     /// server that has to send its frames further apart cannot pass more of
-    /// them on: what comes in between only costs it time.
+    /// them on: what comes in between only costs it time. While there is some,
+    /// a client is a little ahead of the frames, so what it says is not old
+    /// when the next one leaves.
     pub fn input_spacing_ms(&self) -> u32 {
-        if self.interval_ms > 60 {
-            self.interval_ms * 3 / 4
-        } else {
-            0
+        match self.interval_ms {
+            0..=60 => 0,
+            61..=110 => self.interval_ms * 3 / 4,
+            more => more,
         }
     }
 
@@ -2311,6 +2484,19 @@ impl CellDecoder {
                     let region = get_region(&mut r)?;
                     let other = get_player(&mut r, base, region)?;
                     take(&mut self.players, &mut self.unknown, other, &own);
+                }
+            }
+            if flags & OWN_WATCHED != 0 {
+                for _ in 0..r.u8()? {
+                    let region = get_region(&mut r)?;
+                    let other = get_player(&mut r, base, region)?;
+                    take(&mut self.players, &mut self.unknown, other, &own);
+                    if r.u8()? != 0 {
+                        let region = get_region(&mut r)?;
+                        let car = get_vehicle(&mut r, base, region)?;
+                        take(&mut self.vehicles, &mut self.unknown, car, &own);
+                    }
+                    self.stats.watched += 1;
                 }
             }
             self.stats.records += 1;
@@ -2472,14 +2658,18 @@ impl CellDecoder {
         // fresh sample of him. With an old one it would start his next step
         // from then, and he would slip forward.
         let since = |time_ms: u64, still: bool| if still { 0 } else { self.time_ms.saturating_sub(time_ms) };
-        // The game takes a sample only with a new number.
-        let next = |seq: u32, number: u32, still: bool| if still { seq.wrapping_add(self.number.wrapping_sub(number)) } else { seq };
+        // The game takes a sample only with a new number, and reads the time
+        // between two of them from it (`pace::stamp`).
+        let next = |seq: u32, time_ms: u64, still: bool| {
+            let later = self.time_ms.saturating_sub(time_ms) as f64 / crate::pace::STAMP_UNIT_MS;
+            if still { seq.wrapping_add(later as u32) } else { seq }
+        };
         let mut players: Vec<PlayerQ> = self
             .players
             .values()
             .filter(|seen| seen.known.is_some())
             .map(|seen| PlayerQ {
-                seq: if seen.e.id == self.me { seen.e.seq } else { next(seen.e.seq, seen.number, seen.still) },
+                seq: if seen.e.id == self.me { seen.e.seq } else { next(seen.e.seq, seen.time_ms, seen.still) },
                 age: aged(seen.e.age, since(seen.time_ms, seen.still)),
                 ..seen.e.clone()
             })
@@ -2490,7 +2680,7 @@ impl CellDecoder {
             .values()
             .filter(|seen| seen.known.is_some())
             .map(|seen| VehicleQ {
-                seq: next(seen.e.seq, seen.number, seen.still),
+                seq: next(seen.e.seq, seen.time_ms, seen.still),
                 age: aged(seen.e.age, since(seen.time_ms, seen.still)),
                 ..seen.e.clone()
             })

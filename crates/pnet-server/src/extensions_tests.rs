@@ -19,6 +19,8 @@ struct FakeWorld {
     vehicles: Vec<VehicleSnapshot>,
     grants: Vec<(u64, i64)>,
     next_vehicle: u64,
+    /// The vehicle a player sits in.
+    aboard: BTreeMap<u64, u64>,
 }
 
 impl FakeWorld {
@@ -75,6 +77,12 @@ impl World for FakeWorld {
     }
     fn player(&self, id: u64) -> Option<WorldPlayer> {
         self.players.iter().find(|p| p.id == id).cloned()
+    }
+    fn spots(&self, each: &mut dyn FnMut(Spot)) {
+        for p in &self.players {
+            let vehicle = self.aboard.get(&p.id).copied().unwrap_or(0);
+            each(Spot { id: p.id, position: p.position, vehicle, ..Spot::default() });
+        }
     }
     fn kick(&mut self, player: u64, reason: &str) {
         self.kicked.push((player, reason.to_string()));
@@ -731,5 +739,99 @@ fn a_server_script_opens_a_panel_and_hears_the_player() {
     let outs = ext.stop_resource(&mut world, "test");
     if !closes(&outs) {
         tick_until(&mut ext, &mut world, closes);
+    }
+}
+
+/// The same resource in both languages: a marker for everybody, one for the
+/// player who asks, a command that sends a taxi's passenger somewhere, and
+/// what players do on the map.
+#[test]
+fn a_server_script_marks_the_map_and_hears_the_players() {
+    let lua = r##"
+        local shop = map.marker({ x = 10, y = 20, z = 3, icon = "cash", colour = "#22cc88", label = "Shop" })
+        registerCommand("open", function() shop:set({ label = "Open" }):set({ colour = "green" }) end)
+        registerCommand("close", function() shop:remove() end)
+        registerCommand("mine", function(source) map.marker({ x = 1, y = 2, player = source, kind = "home" }) end)
+        registerCommand("taxi", function(source) map.destination(source, { x = 5, y = 6, z = 7 }) end)
+        registerCommand("nowhere", function(source) map.destination(source) end)
+        registerCommand("wrong", function() map.marker({ x = 1 }) end)
+        on("markerPlaced", function(player, m) sendChat(-1, player .. " placed " .. m.kind .. " " .. m.label .. " at " .. m.x) end)
+        on("markerRemoved", function(player, id) sendChat(-1, player .. " removed one") end)
+        on("destinationSet", function(player, vehicle, at) sendChat(-1, player .. " in " .. vehicle .. " to " .. (at and at.x or "nowhere")) end)
+    "##;
+    let js = r##"
+        const shop = map.marker({ x: 10, y: 20, z: 3, icon: "cash", colour: "#22cc88", label: "Shop" });
+        registerCommand("open", () => shop.set({ label: "Open" }).set({ colour: "green" }));
+        registerCommand("close", () => shop.remove());
+        registerCommand("mine", (source) => { map.marker({ x: 1, y: 2, player: source, kind: "home" }); });
+        registerCommand("taxi", (source) => map.destination(source, { x: 5, y: 6, z: 7 }));
+        registerCommand("nowhere", (source) => map.destination(source));
+        registerCommand("wrong", () => { map.marker({ x: 1 }); });
+        on("markerPlaced", (player, m) => sendChat(-1, `${player} placed ${m.kind} ${m.label} at ${m.x}`));
+        on("markerRemoved", (player) => sendChat(-1, `${player} removed one`));
+        on("destinationSet", (player, vehicle, at) => sendChat(-1, `${player} in ${vehicle} to ${at ? at.x : "nowhere"}`));
+    "##;
+    for (file, code) in [("server.lua", lua), ("server.js", js)] {
+        let mut world = FakeWorld::with(&[(4, "Vee", false, 0.0), (5, "Jay", false, 100.0)]);
+        let resources = temp_dir("map").join("resources");
+        write_resource(&resources, "test", &[(file, code)], &format!(r#"{{"server_scripts": ["{file}"]}}"#));
+        let mut ext = Extensions::new(ExtConfig {
+            resources_dir: Some(resources),
+            ..Default::default()
+        });
+        ext.start_resources(&mut world);
+        let game = |payload: &str| ClientMessage::ScriptEvent { name: MAP_EVENT.into(), payload: payload.into() };
+        let maps = |outs: &[Out], player: u64| -> Vec<Value> {
+            script_events(outs)
+                .into_iter()
+                .filter(|(to, name, _)| *to == player && name == MAP_EVENT)
+                .map(|(_, _, payload)| serde_json::from_str(&payload).unwrap())
+                .collect()
+        };
+        let has = |outs: &[Out], player: u64, what: &str| maps(outs, player).into_iter().find(|m| m.get(what).is_some()).map(|m| m[what].clone());
+        let said = |text: &'static str| move |outs: &[Out]| chat_texts(outs).iter().any(|(_, line)| line.contains(text));
+
+        let (handled, outs) = ext.on_message(&mut world, 4, &game(r#"["hello",1]"#));
+        assert!(handled && has(&outs, 4, "rules").is_some());
+        let outs = tick_until(&mut ext, &mut world, |outs| has(outs, 4, "add").is_some());
+        let row = has(&outs, 4, "add").unwrap()[0].clone();
+        assert_eq!(row.as_array().unwrap()[1..], serde_json::json!([0, 0, "cash", "#22cc88", 10.0, 20.0, 3.0, "all", "Shop", "test"]).as_array().unwrap()[1..]);
+        assert!(maps(&outs, 5).is_empty(), "{file}: player 5's game does not know the kit");
+
+        let command = |ext: &mut Extensions, world: &mut FakeWorld, text: &str| {
+            ext.on_message(world, 4, &ClientMessage::Event(ClientEvent::Chat { text: text.into() })).1
+        };
+        command(&mut ext, &mut world, "/open");
+        let outs = tick_until(&mut ext, &mut world, |outs| maps(outs, 4).iter().any(|m| m["add"][0][3] == "green"));
+        assert!(maps(&outs, 4).iter().any(|m| m["add"][0][8] == "Open"), "{file}: {outs:?}");
+        command(&mut ext, &mut world, "/mine");
+        let outs = tick_until(&mut ext, &mut world, |outs| has(outs, 4, "add").is_some());
+        assert_eq!(has(&outs, 4, "add").unwrap()[0][2], "home");
+        command(&mut ext, &mut world, "/taxi");
+        let outs = tick_until(&mut ext, &mut world, |outs| has(outs, 4, "go").is_some());
+        assert_eq!(has(&outs, 4, "go").unwrap(), serde_json::json!([5.0, 6.0, 7.0, "test"]));
+        command(&mut ext, &mut world, "/nowhere");
+        let outs = tick_until(&mut ext, &mut world, |outs| has(outs, 4, "go").is_some());
+        assert_eq!(has(&outs, 4, "go").unwrap(), serde_json::json!([]));
+        command(&mut ext, &mut world, "/wrong");
+
+        // What the player does on their map reaches the script.
+        let (_, outs) = ext.on_message(&mut world, 4, &game(r#"["add",1,"skull","red",-30.5,1,2,"all","Boss"]"#));
+        let id = has(&outs, 4, "ok").unwrap()[1].as_u64().unwrap();
+        tick_until(&mut ext, &mut world, said("4 placed skull Boss at -30.5"));
+        ext.on_message(&mut world, 4, &game(&format!(r#"["del",{id}]"#)));
+        tick_until(&mut ext, &mut world, said("4 removed one"));
+        world.aboard.insert(4, 77);
+        ext.on_message(&mut world, 4, &game(r#"["way",250,1,2]"#));
+        tick_until(&mut ext, &mut world, said("4 in 77 to 250"));
+        ext.on_message(&mut world, 4, &game(r#"["way"]"#));
+        tick_until(&mut ext, &mut world, said("4 in 77 to nowhere"));
+
+        // The script's markers go when it stops.
+        command(&mut ext, &mut world, "/close");
+        tick_until(&mut ext, &mut world, |outs| has(outs, 4, "del").is_some());
+        ext.stop_resource(&mut world, "test");
+        tick_until(&mut ext, &mut world, |outs| has(outs, 4, "del").is_some());
+        assert_eq!(ext.stats.map.markers, 0);
     }
 }

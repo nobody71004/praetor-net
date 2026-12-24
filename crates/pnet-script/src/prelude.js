@@ -229,6 +229,29 @@
     };
   }
 
+  // map: markers a script puts on the players' maps (docs/MAP.md). The game itself draws them; they go when the resource
+  // stops.
+  if (g.__map) {
+    const raw = g.__map;
+    delete g.__map;
+    class Marker {
+      constructor(id) { this.id = id; }
+      // marker.set({ label: "Closed", colour: "grey" }) changes what the object names, marker.set({ x, y }) moves it.
+      set(def) { raw("set", this.id, def); return this; }
+      remove() { raw("remove", this.id); }
+    }
+    g.map = Object.freeze({
+      marker: (def) => new Marker(raw("add", def)),
+      remove: (marker) => { raw("remove", marker instanceof Marker ? marker.id : marker); },
+      clear: () => { raw("clear"); },
+      // (player, x, y, z), (player, { x, y, z }), or (player) for none.
+      destination: (player, x, y, z) => {
+        if (x !== null && typeof x === "object") ({ x, y, z } = x);
+        raw("destination", player, x === undefined ? null : x, y === undefined ? null : y, z === undefined ? null : z);
+      },
+    });
+  }
+
   const run = (where, fn, args) => {
     try {
       return fn(...args);

@@ -188,29 +188,58 @@ how much of its time every part needs, and acts before anything is late (`cluste
    are. Only when its world is in use for more than 45 % of the time (`--share-at`), or its tick comes 40 ms late, do its
    borders move and its neighbours take players over ([Borders that move](#borders-that-move)). They go on until the zones
    are even and below 25 %. `--share-at 0` always shares, as 0.2.0 did.
-2. **The snapshots get smaller once, then rarer.** When a front works more than 80 % of its time (reading packets and
+2. **The snapshots get smaller first, then rarer.** When a front works more than 80 % of its time (reading packets and
    making snapshots), or a third of its snapshot passes starts late, three seconds in a row, the stage rises. Merging the
-   zones counts the same way, averaged over some seconds, but only up to stage 3: after that the world is not merged less
+   zones counts the same way, averaged over some seconds, but only up to stage 7: after that the world is not merged less
    often. A second or two in which the whole machine is slow changes nothing. The stage falls when the one below should
    need less than 75 %, three seconds in a row. That is an estimate, so it is a try: a stage that has to rise again within
    30 seconds is left alone for 10 seconds, then 20, and so on up to five minutes, so a full server does not swing. When
    the lower stage would need less than 40 %, it falls without waiting.
 
-   | Stage | Bytes of other players, cars and NPCs per snapshot | Snapshots a second |
+   When the passes need more than one and a half times what there is, the stage does not climb by one: it goes at once to
+   the first one that should fit. Players on their way in count too: with twice as many as a second ago, the next second
+   is taken to cost twice as much. And a stage does not fall because sessions are silent and cost nothing for the moment:
+   their players are about to come back (see [below](#when-everybody-comes-or-goes-at-once)).
+
+   | Stage | Bytes of other players, cars and NPCs per snapshot, on average | Snapshots a second |
    |---|---|---|
-   | 1 open | 1,950 (two datagrams) | 20 |
-   | 2 busy | 920 (one datagram) | 20 |
-   | 3 crowded | 920 | 10 |
-   | 4 packed | 920 | 6.7 |
-   | 5 full | 920 | 5 |
+   | 1 lavish | 6,100 | 30 |
+   | 2 wide | 3,500 | 30 |
+   | 3 open | 1,950 (two datagrams) | 30 |
+   | 4 roomy | 920 (one datagram) | 30 |
+   | 5 busy | 920 | 20 |
+   | 6 crowded | 920 | 15 |
+   | 7 packed | 920 | 10 |
+   | 8 dense | 920 | 7.5 |
+   | 9 full | 920 | 5 |
+
+   (With `--snapshot-hz 30`, the default since 0.4.0; the rates go with it. Before, there were five stages: 20, 20, 10,
+   6.7 and 5 a second.) There are two turns per interval, 60 a second, and each player has one turn in 2, 3, 4, 6, 8 or
+   12: so the steps are small, and at every stage the work is spread evenly. A front makes a snapshot pass for each turn,
+   at the last two stages for two or three together.
+
+   The bytes are an **average over everybody**. Most players have a handful of others around them and need 200 bytes; what
+   they leave goes to whoever stands in a crowd, up to 6,100 bytes in one snapshot (1.5 Mbit/s). Once a second the server
+   sets how much that is, so that all snapshots together stay at what the stage allows (`Throttle::balance`). In a crowd of
+   1,500 on 120 by 120 metres, somebody 25 m away comes 9 times a second with 6,100 bytes, 2.7 times with 1,950. A stage
+   that would save nothing (nobody has that many others around) is skipped.
+
+   A player whose own line is too thin for that gets shorter snapshots before he gets fewer (`flow.rs`): 6,100, 3,500,
+   1,950, 920 bytes, then half as many. They grow again, slowly, when nothing is lost any more.
 
    Nobody is left out at any stage: fewer bytes mean that far players come less often. A datagram that is half full
    costs the same work as a full one, so no stage sends less than one full datagram.
 
-   Each snapshot says when the next one is due. From stage 3 on the clients send their own state less often as well (at
-   three quarters of that interval): on a full server two packets in three are what the players send, and more of them
-   than the server passes on only cost it time. Zones are asked for their state, and merged, every second snapshot then.
-3. **The uplink has its own limit.** `--uplink-mbit 5000` shares 5 Gbit/s between everybody online.
+   Each snapshot says when the next one is due, and the clients send their own state no more often than that is useful
+   (`pnet_core::pace`): on a full server two packets in three were what the players sent. From stage 6 on at three
+   quarters of the interval, from stage 8 on once per interval; four times a second while they stand still, and half as
+   often in a vehicle, whose driver tells where it is. What happens (a shot, a hit, a jump) goes out at once at every
+   stage. Zones are asked for their state, and merged, once per pass while that is cheap, and at most 100 ms apart.
+3. **The uplink has its own limit.** `--uplink-mbit 5000` shares 5 Gbit/s between everybody online; `0` sets none.
+   Without the option it is four fifths of what the network card says it can do (Linux: the card of the default route, or
+   the fastest real one below a bridge, a bond or a VLAN), and none when the server listens on 127.0.0.1 only. The log
+   says which card and how much at the start. 60,000 players at 5 snapshots a second need about 2.5 Gbit/s; on 1 Gbit/s
+   each of them gets a third of that.
 
 What it does is in the log (`load stage changed`, `a zone is busy`), in the metrics (`pnet_cluster_load_stage`,
 `pnet_cluster_snapshot_busy_ratio`, `pnet_cluster_snapshot_late_ratio`, `pnet_cluster_merge_busy_ratio`,
@@ -238,6 +267,25 @@ A join beyond it is answered with "the server is full".
   player never gets the id of one who walked into the next zone before the
   crash.
 
+## When everybody comes or goes at once
+
+A server restarts, or a machine stands still for some seconds, and thousands of players are there in the same moment.
+On 24 December 2026, 60,000 bots joined a test build within half a minute. A snapshot pass took fifty times its time in
+the first second, players heard nothing for 12 seconds and joined again, every one who left cost a zone 2.5 ms, the zones
+fell behind until the gateway took them for dead, and their players joined again too: 1.8 million joins in a quarter of an
+hour, and no way back. Since then (0.4.0):
+
+* **Leaving costs the same however many are there.** A batch of players leaves in one step, and the others are looked at
+  only when somebody who left owned NPCs, once for the whole batch (`Core::leave_many`). 6,000 leave in a few ms.
+* **New connections wait for those inside.** While a front's snapshots begin late, or it has to leave packets out, it works
+  on at most 512 joins at once, shared by all fronts of the gateway (32 each with 16 of them). The others ask again on
+  their own. The threads for the handshakes are shared by the fronts too, and on Linux they stand behind the others
+  (`nice` 10).
+* **The load stage jumps** to where it fits, as above.
+* **One line for many** joins that nobody took.
+
+`joins_put_off` in the status line counts the joins that were asked to wait.
+
 ## When the machine is too small
 
 A server that gets more than it can handle has to become slower for everybody,
@@ -262,6 +310,16 @@ other tenants kept busy:
   session's 20-second limits ("silent", "not confirming messages").
 * **One line for many.** Joins that waited are one line a second, and of the
   sessions closed in one second the first 20 have a line of their own.
+* **A pass does not wait for threads that have not come** (0.4.0). A snapshot
+  pass has helpers (`--snap-threads`), and all of them take the next few players
+  from one list. On a machine with more to do than processors a helper needs
+  some 100 ms to wake up. The pass used to wait for it, although everybody had
+  been served long before: 60,000 players got one snapshot a second or less at a
+  stage of five. Now it is over when the list is empty and those who helped are
+  done.
+* **A late pass makes up for the ones it missed** (0.4.0). It covers every turn
+  whose time has come, so nobody loses his snapshot because the server was
+  busy with something else for a moment.
 
 ## RPC authentication
 
@@ -318,8 +376,8 @@ all clients.
 
 The merged view is built once per change, not once per client or call. Every
 new `RawState` from a poller bumps a shared generation counter. A **merger
-thread** watches it and, at most twice per snapshot interval (every 25 ms at
-20 Hz), merges the zones and builds the protocol 10 `StateFrame` with it; the
+thread** watches it and, at most twice per snapshot interval (every 17 ms at
+30 Hz), merges the zones and builds the protocol 10 `StateFrame` with it; the
 snapshot passes of every UDP front only take a reference to the latest result,
 so none of them waits for a merge. (Before the rework the first snapshot pass
 after a change did the merge on its packet loop and the other passes waited for
@@ -331,8 +389,8 @@ takes about 3 ms and the frame about 5 ms (a `#[ignore]` test,
 whose cell is the interest radius (a protocol-9 snapshot looks at the 3×3 cells
 around the player instead of every entity) are built on the first protocol 9
 snapshot of a view only: a cluster of protocol 10 clients never needs them. Each zone's whole state is
-fetched at twice the snapshot rate (`500 / --snapshot-hz` ms, 15–50 ms; 25 ms
-at 20 Hz); events, route moves and retried leaves are still polled every 15 ms. This lets a client see players and vehicles in a neighbouring zone
+fetched at twice the snapshot rate (`500 / --snapshot-hz` ms, 12–50 ms; 17 ms
+at 30 Hz) while that is cheap; events, route moves and retried leaves are still polled every 15 ms. This lets a client see players and vehicles in a neighbouring zone
 across the border without reconnecting. Protocol 9 snapshot requests and NPC
 batches are also built from the merged cache within the normal interest radius
 and caps. The gateway replaces the zone's Welcome `server_name`, `tick_hz` and
@@ -530,7 +588,7 @@ gateway takes the client-facing options of `serve`, with the same meaning:
 | `--bind`, `--port` | `127.0.0.1`, `39001` | Client UDP address (front 0) |
 | `--players` | fronts × sessions | Most players on the whole cluster, at most 65,536 |
 | `--share-at` | `0.45` | A zone works alone until its world is in use for this share of the time ([Load stages](#load-stages)); `0`: always share |
-| `--uplink-mbit` | `0` | Most megabits a second for snapshots, shared by everyone (0: no limit) |
+| `--uplink-mbit` | four fifths of the network card | Most megabits a second for snapshots, shared by everyone (0: no limit) |
 | `--no-state-v11` | off | Refuse the protocol 11 state wire; those games join with 10 |
 | `--fronts` | `1` | UDP fronts (1-16), each a pnet server with `--sessions` slots |
 | `--shared-port` | off (`serve`: on, on Linux) | Every front on `--port`; the kernel shares the clients out by address |
@@ -538,11 +596,11 @@ gateway takes the client-facing options of `serve`, with the same meaning:
 | `--join-spread-at` | `4096` | Players in the initial zone before joins go to the least loaded zone |
 | `--key`, `--public-key` | `keys/server.key`, next to it | The pinned server identity |
 | `--sessions` | `2048` | Most client sessions per front (at most 8,192) |
-| `--tick-hz`, `--snapshot-hz` | `30`, `20` | Gateway tick and snapshot rates (they replace the zone's in Welcome) |
+| `--tick-hz`, `--snapshot-hz` | `30`, `30` | Gateway tick and snapshot rates (they replace the zone's in Welcome) |
 | `--radius`, `--entities` | serve's | Player interest radius, and the cap per snapshot for protocol 9 and 10 clients (protocol 11 has none) |
 | `--vehicle-radius`, `--vehicles` | serve's | Vehicle interest radius and cap |
 | `--legacy-entities`, `--legacy-vehicles` | `--entities`, `--vehicles` | Cap in one protocol 9 snapshot (a real game client through the bridge), so a viewer can see a bigger crowd than the protocol 10 load bots |
-| `--snap-threads`, `--handshake-workers` | `8`, `8` | Snapshot and handshake threads |
+| `--snap-threads`, `--handshake-workers` | `8`, `8` | Threads for snapshots per front; threads for handshakes (with several fronts twice this number for all of them, at least two each) |
 | `--hs-per-ip` | `32` | Handshakes per IP address and second (loopback is not counted) |
 | `--join-public-key`, `--allow-open` | none | A non-loopback bind needs signed join tokens or an explicit `--allow-open` |
 | `--master-url`, `--master-token`, `--master-official-token`, `--master-interval` | off | Registry heartbeat, as `serve` (tokens also from the environment) |
@@ -968,6 +1026,10 @@ artifact.
 | `--dip X,Y` | none | With `--roam`: the `--crowd` bots (the others still roam the area) alternate between their home spot and a target 5..`--dip-radius` m across the nearest zone border line (x = X or y = Y). Use the zone corner `-322.8,45.6` for a four-zone map |
 | `--fighter X,Y` | none | Not a load run: armed bots for a test with one real game (0.2.1). One bot per `--model` body, the first at X,Y and the next ones 3 m further along Y. The first one hits the nearest real player for 3 health every 3 seconds and runs two pedestrians; every answer and every hit a bot takes is printed with its time |
 | `--dip-radius R` | `80` | With `--dip`: farthest a bot dips across the border, in metres (min 10) |
+| `--crowd-radius M` | `90` | With `--roam`: how far from `--center` the `--crowd` bots walk |
+| `--crowd-on-foot` | off | With `--roam`: nobody of the crowd takes a car, whatever `--drivers` says |
+| `--slope X,Y` | `0,0` | With `--roam`: what the ground gains for each metre to +x and to +y from `--center` (an apron of 200 m is not level) |
+| `--aimers F` | `0` | With `--roam`: this share of the bots carries a pistol and walks with it pointed at `--center` on half of its ways |
 
 With `--plane xy` the centre and height are game coordinates (z up). The client
 sends y-up positions and turns them into the game's (`proto8::to_game_position`
@@ -991,6 +1053,33 @@ pnet-load --server 127.0.0.1:49250 --public-key keys/server.pub --protocol game 
   --clients 1000 --plane xy --center=-322.8,45.6 --spacing 3 --wander 1.5 --height 3.4 \
   --seconds 30 --steady --report load.json
 ```
+
+## Load test results (23 and 24 December 2026, 0.4.0)
+
+The same machine as below (56 threads, E5-2680 v4 at 2.4 GHz, a load of 30 and more before the test, nothing paused), with
+the bots on it too. 30 snapshots a second instead of 20, nine load stages, clients that send no more often than is useful.
+From 2,000 to 30,000 on 23 December, a crowd of 400 and the others all over the map, all of them joining at once:
+
+| Bots | Snapshots a second | 0.3.0 |
+| ---: | ---: | ---: |
+| 2,000 | 30.0 | 20.0 |
+| 4,000 | 30.0 | 20.0 |
+| 8,000 | 25.6 | 19.6 |
+| 16,000 | 15.5 | 10.1 |
+| 24,000 | 11.7 | 6.3 |
+| 30,000 | 7.9 | 6.4 |
+
+60,000 on 24 December, 5,000 of them on foot within 90 m of the corner where the four zones meet. The first try, with all of
+them joining at once, never got steady ([why](#when-everybody-comes-or-goes-at-once)). Then 600 joined in a second, and those
+outside of the crowd sent four times a second instead of ten, because the machine that serves them also has to play them:
+
+| | Snapshots a second, avg / p05 | In at the end | Joined again | Round trip p50 / p95 | In range of one, avg / most | Server, bots, everything (threads busy) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| before the two fixes to the [snapshot passes](#when-the-machine-is-too-small), 15 minutes | 1.0 / 0.7 | 60,000 | 18,740 | 64 / 163 ms | 288 / 1,655 | |
+| with them, 2.5 minutes | 2.8 / 1.8 | 59,625 | 30,353 | 141 / 231 ms | 266 / 1,992 | 18.2, 10.1, 53.7 of 56 |
+
+Nearly all of those who joined again did so while everybody was coming in: the machine had no time for their handshakes. The
+second run had a load of 130 on 56 threads. 0.3.0 reached 2.9 with the other tenants paused, and 1.2 without.
 
 ## Load test results (22 December 2026, 0.3.0)
 

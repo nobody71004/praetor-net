@@ -343,10 +343,16 @@ work around: the world is encoded once per frame, and what a player gets is copi
   on seven grids from 4 m to 256 m.
 * **Everybody in range is sent. There is no number of players after which the rest is left out.** Distance decides how
   often: the players around you are in every frame, further out in every second one, from 128 m on in every fourth.
-  When that does not fit the frame's budget, the far rings get slower first, down to once in 64 frames. In a packed crowd
+  When that does not fit the frame's budget, the ring that is freshest *for its distance* gets slower, one step after the
+  other, down to once in 64 frames: somebody twice as far away may be twice as old. (Until 0.3.0 it was the ring that
+  cost most, so in a crowd the farthest were slowed to the end first and then everybody else at once.) In a packed crowd
   the grids get finer, so "around you" becomes the nearest few dozen. Each time the distance doubles, a ring costs about
   the same, so ten times the crowd costs a few more rings and not ten times the bytes. Only when a frame still does not
   fit with every far ring at its slowest does the view get shorter.
+* **Whom a player watches comes in every frame** (0.4.0), however far away: a client names up to 6 players with a
+  watch message (25: a count, then their ids as varints), whom he aims at and who shot at him. It holds for 1.5 seconds, so
+  it is sent again while it is true. They come in the first datagram after the players of his car, as far as that has
+  room. A server from before 0.4.0 passes over the message.
 * Who did not move or change since the last frame is left out and repeated every eighth frame.
 * Players in the same cell get the same bytes, so a crowd shares the work. On an open map a cell is 128 m wide. What lies
   further out is the same for everybody in a larger cell, and the first receiver there works it out for the others.

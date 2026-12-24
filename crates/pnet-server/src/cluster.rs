@@ -22,7 +22,7 @@ mod control;
 pub(crate) mod packed;
 mod stages;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
@@ -39,8 +39,8 @@ use pnet_core::crypto;
 use pnet_core::game_backend::{AppFrame, GameBackend, JoinTicket, Near, JOIN_PENDING};
 use pnet_core::game_protocol::{NpcSnapshot, Vec3, VehicleSnapshot, WorldSnapshot};
 use pnet_core::proto10::{PlayerState, RawState, StateFrame, StateLimits};
-use pnet_core::proto11::CellFrame;
-use pnet_core::throttle::{Throttle, STAGES};
+use pnet_core::proto11::{moved_window_ms, CellFrame};
+use pnet_core::throttle::{Throttle, PASSES, STAGES};
 use pnet_core::server::{Server, ServerConfig};
 use pnet_core::zone::{parse_rect_spec, ZoneId, ZoneMap};
 use serde::{Deserialize, Serialize};
@@ -248,9 +248,10 @@ pub struct GatewayArgs {
     #[arg(long, default_value_t = stages::SHARE_AT)]
     pub share_at: f32,
     /// Most megabits a second for snapshots (0: no limit). With more players
-    /// than it serves at full detail everyone gets a smaller share.
-    #[arg(long, default_value_t = 0)]
-    pub uplink_mbit: u32,
+    /// than it serves at full detail everyone gets a smaller share. Without
+    /// it: four fifths of what the network card can do.
+    #[arg(long)]
+    pub uplink_mbit: Option<u32>,
     /// Voice range in metres (0: off).
     #[arg(long, default_value_t = 60.0)]
     pub voice_range: f32,
@@ -259,7 +260,9 @@ pub struct GatewayArgs {
     pub appearance_store: PathBuf,
     #[arg(long, default_value_t = 30)]
     pub tick_hz: u32,
-    #[arg(long, default_value_t = 20)]
+    /// Snapshots a second for every player while the server has the time; load
+    /// stages lower it.
+    #[arg(long, default_value_t = 30)]
     pub snapshot_hz: u32,
     #[arg(long, default_value_t = 0)]
     pub seconds: u64,
@@ -367,6 +370,8 @@ pub struct GatewayArgs {
     /// Turn player versus player damage off (give the zones the same flag).
     #[arg(long)]
     pub no_pvp: bool,
+    #[command(flatten)]
+    pub map: crate::extensions::mapkit::MapArgs,
     /// Comma-separated player names with the admin menu.
     #[arg(long, default_value = "")]
     pub admins: String,
@@ -1918,42 +1923,35 @@ impl ZoneContext {
     }
 
     /// One leave from the gateway (or forwarded by a peer zone).
-    fn leave(&self, player_id: u64) -> Vec<WireAppFrame> {
-        self.stats.leaves.fetch_add(1, Ordering::Relaxed);
+    fn leave(&self, player_ids: &[u64]) -> Vec<WireAppFrame> {
+        self.stats.leaves.fetch_add(player_ids.len() as u64, Ordering::Relaxed);
         // Wait for an in-flight outbound handoff to finish, so the leave sees
         // its committed target and can forward to it when needed.
         let (frames, targets) = {
             let _handoff = self.handoff.lock();
-            let frames = wire_frames(self.backend.leave(player_id));
-            let mut targets = self.take_uncertain(player_id);
-            if let Some(last) = self.take_last_handoff(player_id) {
-                if last != self.zone_id && !targets.contains(&last) {
-                    targets.push(last);
+            let frames = wire_frames(self.backend.leave_many(player_ids));
+            let mut targets: BTreeMap<ZoneId, Vec<u64>> = BTreeMap::new();
+            for player_id in player_ids {
+                let mut of = self.take_uncertain(*player_id);
+                if let Some(last) = self.take_last_handoff(*player_id) {
+                    if last != self.zone_id && !of.contains(&last) {
+                        of.push(last);
+                    }
+                }
+                for target in of {
+                    targets.entry(target).or_default().push(*player_id);
                 }
             }
             (frames, targets)
         };
-        for target in targets {
-            match self.peer_links.get(&target) {
-                Some(link) => {
-                    if let Err(error) = link.request(&ZoneRequest::Leave { player_id }) {
-                        warn!(
-                            zone = %self.zone_id,
-                            player = player_id,
-                            target = %target,
-                            "forwarded leave failed: {error}"
-                        );
-                        self.remember_uncertain(&[player_id], target);
-                    }
-                }
-                None => {
-                    warn!(
-                        zone = %self.zone_id,
-                        target = %target,
-                        "missing peer for forwarded leave"
-                    );
-                    self.remember_uncertain(&[player_id], target);
-                }
+        for (target, ids) in targets {
+            let failed = match self.peer_links.get(&target) {
+                Some(link) => link.request(&ZoneRequest::LeaveBatch { player_ids: ids.clone() }).err().map(|error| error.to_string()),
+                None => Some("no such peer".to_string()),
+            };
+            if let Some(error) = failed {
+                warn!(zone = %self.zone_id, players = ids.len(), target = %target, "forwarded leave failed: {error}");
+                self.remember_uncertain(&ids, target);
             }
         }
         frames
@@ -2006,15 +2004,11 @@ fn handle_zone_request(ctx: &ZoneContext, request: ZoneRequest) -> ZoneReply {
             results: ctx.join_many(items),
         },
         ZoneRequest::Leave { player_id } => ZoneReply::Ok {
-            frames: ctx.leave(player_id),
+            frames: ctx.leave(&[player_id]),
         },
-        ZoneRequest::LeaveBatch { player_ids } => {
-            let mut frames = Vec::new();
-            for player_id in player_ids {
-                frames.extend(ctx.leave(player_id));
-            }
-            ZoneReply::Ok { frames }
-        }
+        ZoneRequest::LeaveBatch { player_ids } => ZoneReply::Ok {
+            frames: ctx.leave(&player_ids),
+        },
         ZoneRequest::Message { player_id, data } => {
             ctx.stats.messages.fetch_add(1, Ordering::Relaxed);
             let frames = wire_frames(ctx.act(player_id, data, 0));
@@ -2600,27 +2594,31 @@ fn merge_sorted(a: &[(u64, u16, u32)], b: &[(u64, u16, u32)]) -> Vec<(u64, u16, 
 /// merged twice as often to make up for it).
 struct Beat {
     start: Instant,
-    /// Time between two polls of a zone, in microseconds: twice per snapshot
-    /// while that is cheap, down to once per snapshot when the state is large.
+    /// Time between two polls of a zone, in microseconds: once per snapshot
+    /// pass while that is cheap, and further apart when the state is large.
     every_us: AtomicU64,
-    fastest: Duration,
-    slowest: Duration,
+    /// One pass of the snapshots.
+    pass: Duration,
     fresh: Mutex<()>,
     ready: Condvar,
 }
 
 impl Beat {
     fn new(snapshot_hz: u16) -> Self {
-        let snapshot = 1000 / u64::from(snapshot_hz.max(1));
-        let fastest = Duration::from_millis((snapshot / 2).clamp(12, 50));
-        Self {
+        let pass = Duration::from_micros(1_000_000 / u64::from(u32::from(snapshot_hz.max(1)) * PASSES));
+        let beat = Self {
             start: Instant::now(),
-            every_us: AtomicU64::new(fastest.as_micros() as u64),
-            fastest,
-            slowest: Duration::from_millis(snapshot.clamp(25, 100)),
+            every_us: AtomicU64::new(0),
+            pass,
             fresh: Mutex::new(()),
             ready: Condvar::new(),
-        }
+        };
+        beat.every_us.store(beat.fastest().as_micros() as u64, Ordering::Relaxed);
+        beat
+    }
+
+    fn fastest(&self) -> Duration {
+        self.pass.clamp(Duration::from_millis(12), Duration::from_millis(50))
     }
 
     /// The first beat after now, as time since `start`.
@@ -2630,16 +2628,15 @@ impl Beat {
         Duration::from_micros((now / every + 1) * every)
     }
 
-    /// The slowest beat while a player gets one snapshot in `every`: once per
-    /// snapshot, or twice when those are further apart.
-    fn slowest(&self, every: u32) -> Duration {
-        self.slowest * every.clamp(1, 2)
+    /// The slowest beat at a stage (`stages::beat`).
+    fn slowest(&self, stage: usize) -> Duration {
+        (self.pass * stages::beat(stage)).max(Duration::from_millis(25))
     }
 
     /// Adjusts the beat to what one round (poll and merge) costs: at most a
     /// third of the time goes into it.
-    fn cost(&self, took: Duration, every: u32) {
-        let wanted = (took * 3).clamp(self.fastest, self.slowest(every)).as_micros() as u64;
+    fn cost(&self, took: Duration, stage: usize) {
+        let wanted = (took * 3).clamp(self.fastest(), self.slowest(stage).max(self.fastest())).as_micros() as u64;
         let now = self.every_us.load(Ordering::Relaxed);
         // Quick to slow down, slow to speed up.
         let next = if wanted > now { (now + wanted) / 2 } else { (now * 15 + wanted) / 16 };
@@ -3639,6 +3636,8 @@ const MAX_JOIN_BATCH: usize = 256;
 /// A finished join that no session took for this long is left again, so the
 /// zone does not keep a player whose client gave up.
 const UNCLAIMED_JOIN_MS: u128 = 30_000;
+/// Those with a log line of their own in one sweep.
+const UNCLAIMED_LINES: usize = 10;
 
 /// A session's join, as the packet loop asks for it again until it is done.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -3725,7 +3724,10 @@ struct ZoneNow {
 struct LoadNow {
     players: usize,
     places: usize,
+    snapshot_hz: u32,
     stage: usize,
+    /// The most that one snapshot shows now, where it is crowded.
+    crowd_bytes: u32,
     second: Second,
     sharing: bool,
     zones: Vec<ZoneNow>,
@@ -3740,6 +3742,8 @@ impl LoadNow {
             "places": self.places,
             "stage": self.stage,
             "stage_name": stage.name,
+            "snapshots_per_s": stage.hz(self.snapshot_hz),
+            "crowd_bytes": self.crowd_bytes,
             "stages": STAGES.len(),
             "snapshot_percent": percent(self.second.pass),
             "late_percent": percent(self.second.late),
@@ -4877,13 +4881,20 @@ impl ClusterBackend {
                 _ => None,
             })
             .collect();
+        let mut unclaimed = 0usize;
         for (key, player_id) in stale {
             self.joins.lock().remove(&key);
             if let Some(player_id) = player_id {
-                self.stats.joins_unclaimed.fetch_add(1, Ordering::Relaxed);
-                warn!(player = player_id, name = %key.name, "join was never taken by its session; leaving it");
+                unclaimed += 1;
+                if unclaimed <= UNCLAIMED_LINES {
+                    warn!(player = player_id, name = %key.name, "join was never taken by its session; leaving it");
+                }
                 self.leave(player_id);
             }
+        }
+        self.stats.joins_unclaimed.fetch_add(unclaimed as u64, Ordering::Relaxed);
+        if unclaimed > UNCLAIMED_LINES {
+            warn!(joins = unclaimed, "joins were never taken by their sessions; the first {UNCLAIMED_LINES} are above");
         }
         // A mirror whose player left without `forget` (or a route move that
         // raced a snapshot) must not stay forever.
@@ -5124,7 +5135,9 @@ impl ClusterBackend {
         LoadNow {
             players,
             places: self.plan.max_players,
+            snapshot_hz: u32::from(self.snapshot_hz),
             stage,
+            crowd_bytes: self.plan.throttle.now().view_bytes,
             second,
             sharing: self.sharing.load(Ordering::Relaxed),
             zones: self
@@ -5265,9 +5278,9 @@ fn spawn_merger(backend: std::sync::Weak<ClusterBackend>, beat: Arc<Beat>) {
                     merge_raw_states(&states, &routes, threads)
                 };
                 drop(states);
-                // One and a half snapshots: every change is sent once or twice.
-                let every = shared.plan.throttle.now().every;
-                let window_ms = 1_500 * u64::from(every) / u64::from(shared.snapshot_hz.max(1));
+                let stage = shared.plan.throttle.stage();
+                let interval_ms = shared.plan.throttle.now().interval_ms(u32::from(shared.snapshot_hz));
+                let window_ms = moved_window_ms(interval_ms, beat.every_us.load(Ordering::Relaxed) / 1_000);
                 let view = MergedView::new(generation, merged).after(cells_before.clone(), window_ms, threads);
                 // Built here, not on a front's packet loop, and only what
                 // somebody on the server uses.
@@ -5284,7 +5297,7 @@ fn spawn_merger(backend: std::sync::Weak<ClusterBackend>, beat: Arc<Beat>) {
                 shared.stats.merges.lock().add(took.as_micros() as u64);
                 shared.stats.merge_count.fetch_add(1, Ordering::Relaxed);
                 shared.stats.merge_us.fetch_add(took.as_micros() as u64, Ordering::Relaxed);
-                beat.cost(took + Duration::from_micros(poll_us), every);
+                beat.cost(took + Duration::from_micros(poll_us), stage);
             }
         })
         .expect("spawn cluster merger");
@@ -5572,8 +5585,10 @@ fn spawn_stages(backend: std::sync::Weak<ClusterBackend>) {
     let _ = thread::Builder::new().name("cluster-stages".into()).spawn(move || {
         let mut stages = Stages::default();
         let mut merges = (0u64, 0u64);
+        let mut players = 0usize;
         let mut last_log = Instant::now();
         loop {
+            let began = Instant::now();
             thread::sleep(Duration::from_secs(1));
             let Some(shared) = backend.upgrade() else {
                 return;
@@ -5581,7 +5596,7 @@ fn spawn_stages(backend: std::sync::Weak<ClusterBackend>) {
             if shared.stop.load(Ordering::Relaxed) {
                 return;
             }
-            let (pass, late) = shared.plan.throttle.take();
+            let taken = shared.plan.throttle.take();
             let total = (
                 shared.stats.merge_count.load(Ordering::Relaxed),
                 shared.stats.merge_us.load(Ordering::Relaxed),
@@ -5589,24 +5604,29 @@ fn spawn_stages(backend: std::sync::Weak<ClusterBackend>) {
             let count = total.0.saturating_sub(merges.0).max(1);
             let merge_us = total.1.saturating_sub(merges.1) / count;
             merges = total;
-            let period_us = u64::from(stages::beat(stages.stage())) * 1_000_000 / u64::from(shared.snapshot_hz.max(1));
+            let hz = u32::from(shared.snapshot_hz.max(1));
+            let period_us = stages::beat(stages.stage()) * 1_000_000 / (hz * PASSES);
+            let before = std::mem::replace(&mut players, shared.routes.read().len());
+            let due = before.min(players) as f64 * STAGES[stages.stage()].hz(hz) * began.elapsed().as_secs_f64();
             let now = Second {
-                pass,
-                late,
+                pass: taken.pass,
+                late: taken.late,
                 merge: merge_us as f32 / period_us as f32,
+                filled: taken.sent.work().map_or(1.0, |work| work / STAGES[stages.stage()].allowance()),
+                growth: players as f32 / before.max(1) as f32,
+                served: if due < 1.0 { 1.0 } else { (taken.sent.snapshots as f64 / due) as f32 },
             };
             let before = stages.stage();
             let stage = stages.second(now);
             let throttle = &shared.plan.throttle;
             throttle.set_stage(stage);
-            let players = shared.routes.read().len();
             if shared.plan.uplink_mbit > 0 {
                 // Everyone's share of the line, less what a datagram and his
                 // own part take.
                 let per_second = f64::from(shared.plan.uplink_mbit) * 1e6 / 8.0 / players.max(1) as f64;
-                let frames = f64::from(shared.snapshot_hz) / f64::from(STAGES[stage].every);
-                throttle.set_ceiling((per_second / frames - 160.0).max(0.0) as u32);
+                throttle.set_ceiling((per_second / STAGES[stage].hz(hz) - 160.0).max(0.0) as u32);
             }
+            throttle.balance(taken.sent);
             *shared.stage_line.lock() = (stage, now);
             let changed = stage != before;
             if changed || (stage > 0 && last_log.elapsed() >= Duration::from_secs(10)) {
@@ -5616,8 +5636,9 @@ fn spawn_stages(backend: std::sync::Weak<ClusterBackend>) {
                     players,
                     stage,
                     name = now_stage.name,
-                    view_bytes = now_stage.view_bytes,
-                    snapshots_per_s = shared.snapshot_hz / now_stage.every.max(1) as u16,
+                    crowd_bytes = now_stage.view_bytes,
+                    average_bytes = taken.sent.bytes / taken.sent.snapshots.max(1),
+                    snapshots_per_s = now_stage.hz(hz),
                     pass = format_args!("{:.0} %", now.pass * 100.0),
                     late = format_args!("{:.0} %", now.late * 100.0),
                     merge = format_args!("{:.0} %", now.merge * 100.0),
@@ -6040,7 +6061,12 @@ pub(crate) fn run_gateway_with(args: GatewayArgs, mut host: Option<Box<dyn ZoneH
         compress_snapshots: args.compress_snapshots,
         state_limits,
         snapshot_threads: args.snap_threads,
-        handshake_workers: args.handshake_workers,
+        // The fronts share the machine: 16 with eight threads for new
+        // connections each left none for the snapshots of those inside.
+        handshake_workers: (args.handshake_workers * 2)
+            .div_ceil(args.fronts.max(1))
+            .clamp(args.handshake_workers.min(2), args.handshake_workers.max(1)),
+        joins_when_busy: (pnet_core::server::JOINS_WHEN_BUSY / args.fronts.max(1)).max(32),
         handshakes_per_ip: args.hs_per_ip,
         seconds: args.seconds,
         server_name: args.name.clone(),
@@ -6096,6 +6122,7 @@ pub(crate) fn run_gateway_with(args: GatewayArgs, mut host: Option<Box<dyn ZoneH
         pvp: !args.no_pvp,
         admins: args.admins.clone(),
         audit_log: Some(args.audit_log.clone()),
+        map: args.map.clone().into(),
     };
 
     // One pass is one run of the server. A restart from the admin API or the
@@ -6119,7 +6146,7 @@ pub(crate) fn run_gateway_with(args: GatewayArgs, mut host: Option<Box<dyn ZoneH
             LoadPlan {
                 max_players: args.players.unwrap_or(args.fronts * args.sessions).max(1),
                 share_at: args.share_at,
-                uplink_mbit: args.uplink_mbit,
+                uplink_mbit: crate::uplink::limit(args.uplink_mbit, &args.bind),
                 throttle: cfg.throttle.clone(),
             },
             state_limits,
@@ -6467,20 +6494,21 @@ mod tests {
         let beat = Beat::new(20);
         assert_eq!(beat.every_us.load(Ordering::Relaxed), 25_000);
         for _ in 0..20 {
-            beat.cost(Duration::from_millis(60), 1);
+            beat.cost(Duration::from_millis(60), 0);
         }
         assert_eq!(beat.every_us.load(Ordering::Relaxed) / 1_000, 49);
         for _ in 0..400 {
-            beat.cost(Duration::from_millis(2), 1);
+            beat.cost(Duration::from_millis(2), 0);
         }
         assert!(beat.every_us.load(Ordering::Relaxed) < 26_000);
-        // Twice as far apart while everybody gets every fourth snapshot.
+        // Twice as far apart while everybody gets half as many snapshots.
+        let half = STAGES.iter().position(|stage| stage.every == 2 * STAGES[0].every).unwrap();
         for _ in 0..12 {
-            beat.cost(Duration::from_millis(60), 4);
+            beat.cost(Duration::from_millis(60), half);
         }
         assert_eq!(beat.every_us.load(Ordering::Relaxed) / 1_000, 99);
         for _ in 0..200 {
-            beat.cost(Duration::from_millis(2), 1);
+            beat.cost(Duration::from_millis(2), 0);
         }
         let next = beat.next();
         assert!(next + Duration::from_millis(1) > beat.start.elapsed());

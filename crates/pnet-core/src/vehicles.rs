@@ -50,6 +50,12 @@ pub struct Vehicle {
     pub created_ms: u64,
 }
 
+/// Whether a client's state is not newer than the last one that counted; none
+/// counted yet when that is 0. The numbers go round.
+fn stale(seq: u32, last: u32) -> bool {
+    last != 0 && seq.wrapping_sub(last) as i32 <= 0
+}
+
 impl Vehicle {
     fn new(id: u64, model: u64, position: Vec3, at_ms: u64) -> Self {
         Self {
@@ -396,6 +402,9 @@ impl VehicleStore {
         }
         vehicle.occupants[seat as usize] = player_id;
         if seat == 0 {
+            if vehicle.driver != player_id {
+                vehicle.seq = 0; // every driver numbers by himself
+            }
             vehicle.driver = player_id;
             vehicle.last_input_doors = 0;
         }
@@ -448,7 +457,7 @@ impl VehicleStore {
         let Some(vehicle) = self.vehicles.get_mut(&input.vehicle_id) else {
             return false;
         };
-        if vehicle.driver != player_id || input.seq <= vehicle.seq {
+        if vehicle.driver != player_id || stale(input.seq, vehicle.seq) {
             return false;
         }
         if !input.position.is_finite()

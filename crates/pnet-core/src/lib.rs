@@ -26,6 +26,7 @@ pub mod join;
 pub mod line;
 pub mod metrics;
 pub mod npcs;
+pub mod pace;
 pub mod packet;
 mod pool;
 pub mod proto;

@@ -72,6 +72,8 @@ struct Line {
     decoder: CellDecoder,
     me: u64,
     bytes: Vec<u64>,
+    /// Without the names.
+    states: Vec<u64>,
 }
 
 impl Line {
@@ -81,6 +83,7 @@ impl Line {
             decoder: CellDecoder::default(),
             me,
             bytes: Vec::new(),
+            states: Vec::new(),
         }
     }
 
@@ -93,6 +96,7 @@ impl Line {
             .expect("the player is in the frame");
         assert_eq!(sent.datagrams as usize, got.len());
         self.bytes.push(sent.bytes);
+        self.states.push(sent.bytes - sent.name_bytes);
         for (i, datagram) in got.iter().enumerate() {
             assert!(datagram.len() <= MAX_PLAIN, "{} bytes", datagram.len());
             assert_eq!((datagram[5] as usize, datagram[6] as usize), (i, got.len()));
@@ -336,6 +340,40 @@ fn receivers_in_one_cell_get_the_same_bytes() {
     assert!(bodies < 1_500, "{bodies} bodies for 3,000 receivers");
 }
 
+/// A pass covers one turn, or some, or more than there are when the server was
+/// late: everybody gets one frame in `every` turns, and the count that the rings
+/// go by goes on one at a time.
+#[test]
+fn passes_of_several_turns_leave_nobody_out() {
+    let players = crowd(400, 900.0, 0);
+    let ids: Vec<u64> = players.iter().map(|p| p.id).collect();
+    let frame = CellFrame::from_raw(raw(players, 0), 1, None, 0);
+    let mut rng = Rng(3);
+    for every in [2u32, 3, 4, 6, 8, 12] {
+        let mut sessions: Vec<CellSession> = ids.iter().map(|_| CellSession::default()).collect();
+        let mut last: Vec<Option<(u32, u32)>> = vec![None; ids.len()];
+        let mut number = 1_000u32;
+        let mut frames = 0u32;
+        for _ in 0..2_000 {
+            let turns = 1 + (rng.next() * every as f32) as u32 % every;
+            number += turns;
+            for ((session, id), last) in sessions.iter_mut().zip(&ids).zip(&mut last) {
+                if !session.is_turn(&frame, number, turns, *id, every) {
+                    continue;
+                }
+                frames += 1;
+                let common = session.common.unwrap();
+                if let Some((before, at)) = last.replace((common, number)) {
+                    assert_eq!(common, before + 1, "every {every}, {turns} turns");
+                    assert!(number - at < 2 * every, "every {every}: {} turns without one", number - at);
+                }
+            }
+        }
+        let due = (number - 1_000) as f32 / every as f32 * ids.len() as f32;
+        assert!((frames as f32 - due).abs() <= ids.len() as f32, "every {every}: {frames} of {due}");
+    }
+}
+
 #[test]
 fn slots_cover_every_frame_once() {
     for log in 0..=MAX_LOG {
@@ -498,6 +536,133 @@ fn phases_come_together_and_leave_no_slot_out() {
                     assert!(worst <= 3 * PHASES + 8, "every {every} {sends}: a slot waits {worst} frames");
                 }
             }
+        }
+    }
+}
+
+/// Whom he aims at comes in every frame, however crowded it is and however far away he stands, with his car. Nobody can
+/// follow somebody who is out of his range.
+#[test]
+fn who_is_watched_comes_in_every_frame() {
+    let view = CellView { bytes: 920, ..CellView::default() };
+    let me = (1u64 << 32) + 1;
+    let place = |tick: u32| {
+        let mut all = crowd(3_000, 150.0, tick);
+        all[0].position = Vec3::new(1.0, 1.0, 12.5);
+        all[7].position = Vec3::new(120.0 + tick as f32 * 0.1, 60.0, 12.5);
+        all[8].position = Vec3::new(-90.0, 100.0 - tick as f32, 12.5);
+        all[9].position = Vec3::new(900.0, 60.0, 12.5);
+        let car = VehicleSnapshot {
+            id: (1 << 32) + 9_000,
+            model: 7,
+            position: all[8].position,
+            rotation: Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+            velocity: Vec3::new(0.0, -20.0, 0.0),
+            health: 1000.0,
+            doors: 0,
+            honk: false,
+            engine: true,
+            flags: 0,
+            driver: all[8].id,
+            owner: all[8].id,
+            occupants: vec![SeatOccupant { seat: 1, player: all[8].id }],
+            age_ms: 12,
+            seq: 3 + tick,
+        };
+        all[8].vehicle_id = car.id;
+        all[8].seat = 1;
+        let mut state = raw(all, tick as u64);
+        state.vehicles = vec![car];
+        CellFrame::from_raw(state, 1, None, 0)
+    };
+    let (far, driver, away) = (me + 7, me + 8, me + 9);
+    let mut line = Line::new(me);
+    for tick in 0..200u32 {
+        line.step(&place(tick), tick + 1, &view, || false);
+    }
+    let rate = |line: &mut Line, from: u32, watch: Option<&[u64]>| {
+        let mut fresh = [0u32; 3];
+        for tick in from..from + 60 {
+            if let Some(ids) = watch.filter(|_| tick % 10 == 0) {
+                assert!(line.session.on_watch(&encode_watch(ids)));
+            }
+            line.step(&place(tick), tick + 1, &view, || false);
+            for (n, id) in [far, driver, away].iter().enumerate() {
+                fresh[n] += line.decoder.players.get(id).is_some_and(|seen| seen.number == tick + 1) as u32;
+            }
+        }
+        fresh
+    };
+    let before = rate(&mut line, 200, None);
+    assert!(before[0] < 20 && before[1] < 20 && before[2] == 0, "{before:?}");
+    let bytes: u64 = line.states[200..].iter().sum::<u64>() / 60;
+    let watched = rate(&mut line, 260, Some(&[far, driver, away, 5]));
+    // The second one waits when the frame is full to the last bytes.
+    assert!(watched[0] == 60 && watched[1] >= 55 && watched[2] == 0, "{watched:?}");
+    let car = &line.decoder.vehicles[&((1 << 32) + 9_000)];
+    assert_eq!(car.number, 320);
+    assert!((crate::proto10::unquant_pos(car.e.pos).y - (100.0 - 319.0)).abs() < 0.02);
+    let more: u64 = line.states[260..].iter().sum::<u64>() / 60;
+    assert!(more < bytes + 160, "{bytes} bytes a frame, {more} with them");
+    assert!(line.decoder.stats.watched >= 115);
+    // Nobody asks any more: it ends by itself.
+    let after = rate(&mut line, 320, None);
+    assert!(after[0] < 50, "{after:?}");
+    let later = rate(&mut line, 380, None);
+    assert!(later[0] < 20 && later[1] < 20, "{later:?}");
+    // What nobody sends.
+    let mut session = CellSession::default();
+    assert!(!session.on_watch(&[]) && !session.on_watch(&[7, 1, 2, 3, 4, 5, 6, 7]) && !session.on_watch(&[2, 1]));
+    assert!(session.on_watch(&[0]) && session.on_watch(&[2, 9, 9]));
+    assert_eq!(session.watched.len(), 1);
+}
+
+/// How often a player in a crowd hears of the others, by distance: for the choice of `throttle::STAGES`.
+#[test]
+#[ignore]
+fn how_fresh_the_others_are_in_a_crowd() {
+    let bins = [6.0f32, 12.0, 25.0, 50.0, 100.0, 200.0, 351.0];
+    println!("{:>7} {:>6} {:>6} | {:>7} {:>5} | frames between two states of somebody up to so many metres away: {bins:?}", "players", "half m", "view B", "bytes", "dgr.");
+    for (n, half) in [(60usize, 60.0f32), (200, 60.0), (500, 60.0), (1_500, 60.0), (1_500, 160.0), (4_000, 160.0), (12_000, 300.0)] {
+        for bytes in [920usize, 1_950, 3_000, 4_050, 6_100] {
+            let view = CellView { bytes, ..CellView::default() };
+            let mut line = Line::new((1u64 << 32) + 1);
+            let mut last: std::collections::HashMap<u64, u32> = Default::default();
+            let mut gaps = [(0u64, 0u64); 7];
+            let mut datagrams = 0;
+            let mut all = crowd(n, half, 0);
+            all[0].position = Vec3::new(1.0, 1.0, 12.5);
+            for number in 0..400u32 {
+                let mut now = crowd(n, half, number);
+                now[0].position = Vec3::new(1.0, 1.0, 12.5);
+                let frame = CellFrame::from_raw(raw(now, number as u64), 1, None, 0);
+                let before = line.decoder.stats.datagrams;
+                line.step(&frame, number + 1, &view, || false);
+                if number < 140 {
+                    continue;
+                }
+                datagrams += line.decoder.stats.datagrams - before;
+                for (id, seen) in &line.decoder.players {
+                    if *id == line.me {
+                        continue;
+                    }
+                    if let Some(old) = last.insert(*id, seen.number) {
+                        if old != seen.number {
+                            let at = crate::proto10::unquant_pos(seen.e.pos);
+                            let far = ((at.x - 1.0).powi(2) + (at.y - 1.0).powi(2)).sqrt();
+                            let bin = bins.iter().position(|b| far <= *b).unwrap_or(6);
+                            gaps[bin].0 += (seen.number - old) as u64;
+                            gaps[bin].1 += 1;
+                        }
+                    }
+                }
+            }
+            let sent: u64 = line.bytes[140..].iter().sum::<u64>() / 260;
+            let each: Vec<String> = gaps
+                .iter()
+                .map(|(sum, count)| if *count == 0 { "    -".into() } else { format!("{:5.1}", *sum as f64 / *count as f64) })
+                .collect();
+            println!("{n:>7} {half:>6} {bytes:>6} | {sent:>7} {:>5.1} | {}", datagrams as f64 / 260.0, each.join(" "));
         }
     }
 }

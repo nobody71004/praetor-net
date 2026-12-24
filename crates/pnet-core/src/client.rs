@@ -173,6 +173,8 @@ pub struct Client {
     bad_rejects: u8,
     last_ping_ms: u64,
     ping_sent_ms: u64,
+    /// Datagrams that came since the last one went out.
+    unconfirmed: u32,
     rel_tx: ReliableTx,
     rel_rx: ReliableRx,
     session_token: String,
@@ -318,6 +320,7 @@ impl Client {
             bad_rejects: 0,
             last_ping_ms: 0,
             ping_sent_ms: 0,
+            unconfirmed: 0,
             rel_tx: ReliableTx::default(),
             rel_rx: ReliableRx::default(),
             session_token: String::new(),
@@ -400,6 +403,11 @@ impl Client {
     /// (`CellDecoder::input_spacing_ms`). Zero: as often as the caller likes.
     pub fn input_spacing_ms(&self) -> u32 {
         self.state11.as_ref().map_or(0, CellDecoder::input_spacing_ms)
+    }
+
+    /// Datagrams of the server that nothing sent since has confirmed (`Pace`).
+    pub fn unconfirmed(&self) -> u32 {
+        self.unconfirmed
     }
 
     /// The protocol 10 decoder, for its counters and the latest state.
@@ -527,7 +535,9 @@ impl Client {
             self.frags
                 .retain(|_, set| now_ms.saturating_sub(set.started_ms) < 2000);
         }
-        if self.welcomed && now_ms.saturating_sub(self.last_ping_ms) >= 1000 {
+        // A full server has less time for questions.
+        let ping_every = if self.input_spacing_ms() > 100 { 3000 } else { 1000 };
+        if self.welcomed && now_ms.saturating_sub(self.last_ping_ms) >= ping_every {
             self.last_ping_ms = now_ms;
             self.send_ping(now_ms);
         }
@@ -681,6 +691,7 @@ impl Client {
         let Some((header, len)) = rx.open(data) else {
             return;
         };
+        self.unconfirmed = self.unconfirmed.saturating_add(1);
         let ty = header.ty;
         let body = &data[HDR..HDR + len];
         match ty {
@@ -1102,6 +1113,7 @@ impl Client {
             .map_err(|error| io::Error::new(io::ErrorKind::Other, error.to_string()))?;
         let n = self.socket.send_to(packet, self.server)?;
         self.bytes_out += n as u64;
+        self.unconfirmed = 0;
         Ok(n)
     }
 

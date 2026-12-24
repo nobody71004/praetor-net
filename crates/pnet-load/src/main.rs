@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
@@ -34,6 +34,7 @@ use ready::Ready;
 use roam::{RoamBot, RoamConfig};
 
 mod fighter;
+mod mapper;
 mod taxi;
 
 #[derive(Parser)]
@@ -86,9 +87,18 @@ struct Cli {
     /// Longest join ramp --steady waits for.
     #[arg(long, default_value_t = 90)]
     ramp_seconds: u64,
+    /// Clients that join in a second; 0: all at once. On one machine with the
+    /// server the clients' share of so many handshakes is work that real ones do
+    /// at home.
+    #[arg(long, default_value_t = 0)]
+    join_rate: usize,
     /// Input samples per second per client.
     #[arg(long, default_value_t = 10)]
     rate: u64,
+    /// The same for those outside the --crowd (--rate if not given). For runs
+    /// with more clients than this machine can play at the full rate.
+    #[arg(long)]
+    far_rate: Option<u64>,
     /// Metres allowed between the last sent position and the server echo.
     #[arg(long, default_value_t = 3.0)]
     sync_radius: f32,
@@ -154,6 +164,10 @@ struct Cli {
     /// Height of the swarm with --plane xy (the ground there).
     #[arg(long, default_value_t = 0.0)]
     height: f32,
+    /// With --roam: metres the ground rises for each metre to +x and +y, "X,Y",
+    /// from --height at --center.
+    #[arg(long, default_value = "0,0", allow_hyphen_values = true)]
+    slope: String,
     /// Spread the bots over the map: MINX,MINY,MAXX,MAXY (with --plane xy).
     /// The first --crowd bots still stand on the grid at --center.
     #[arg(long, allow_hyphen_values = true)]
@@ -180,6 +194,18 @@ struct Cli {
     /// seconds, and every answer and every hit taken is printed.
     #[arg(long, value_name = "X,Y", allow_hyphen_values = true)]
     fighter: Option<String>,
+    /// Six bots at X,Y that use the map kit, for a test with one real game
+    /// (`mapper.rs`): every kind of marker on the map, a car whose driver sets
+    /// a destination for its passenger, and a passenger for a real driver.
+    #[arg(long, value_name = "X,Y", allow_hyphen_values = true)]
+    mapper: Option<String>,
+    /// With --mapper: metres between the markers.
+    #[arg(long, default_value_t = 60.0)]
+    mapper_spacing: f32,
+    /// With --mapper: the end of the bots' names, so that two sets of them can
+    /// play the real players for each other.
+    #[arg(long, default_value = "")]
+    mapper_tag: String,
     /// Stress movement (`roam.rs`): bots run between waypoints over the whole
     /// --area (the --crowd bots around --center) instead of circling their
     /// spot, so they keep crossing zone borders. Needs --protocol game.
@@ -188,6 +214,10 @@ struct Cli {
     /// With --roam: this share of the bots (0..1) claims a car and drives.
     #[arg(long, default_value_t = 0.0)]
     drivers: f32,
+    /// With --roam: this share of the bots (0..1) carries a pistol and walks
+    /// with it pointed at --center on half of its ways.
+    #[arg(long, default_value_t = 0.0)]
+    aimers: f32,
     /// With --roam: model key (hex) of the bots' cars. Default: the Ganado.
     #[arg(long, default_value = "65A46D35B8A9CFAD")]
     car_model: String,
@@ -201,6 +231,12 @@ struct Cli {
     /// With --dip: farthest a bot dips across the border, in metres (min 10).
     #[arg(long, default_value_t = 80.0)]
     dip_radius: f32,
+    /// With --roam: how far from --center the --crowd bots walk, in metres.
+    #[arg(long, default_value_t = roam::CROWD_RADIUS_M)]
+    crowd_radius: f32,
+    /// With --roam: nobody of the --crowd takes a car, whatever --drivers says.
+    #[arg(long)]
+    crowd_on_foot: bool,
 }
 
 /// "127.0.0.1-8" or "127.0.0.1,127.0.0.2".
@@ -877,17 +913,20 @@ fn parse_models(text: Option<&str>) -> Result<Vec<u64>> {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    if let Some(text) = cli.taxi.as_ref().or(cli.fighter.as_ref()) {
+    if let Some(text) = cli.taxi.as_ref().or(cli.fighter.as_ref()).or(cli.mapper.as_ref()) {
         let at: Vec<f32> = text
             .split(',')
             .map(|part| part.trim().parse::<f32>())
             .collect::<std::result::Result<_, _>>()
             .with_context(|| format!("bad place {text}"))?;
         let [x, y] = at[..] else {
-            bail!("--taxi and --fighter need X,Y");
+            bail!("--taxi, --fighter and --mapper need X,Y");
         };
         let model = u64::from_str_radix(cli.car_model.trim_start_matches("0x"), 16).context("bad --car-model")?;
         let server = cli.server.split(',').next().unwrap_or("").trim().parse().context("bad --server")?;
+        if cli.mapper.is_some() {
+            return mapper::run(server, &cli.public_key, [x, y], cli.height, model, cli.mapper_spacing, &cli.mapper_tag, cli.seconds);
+        }
         if cli.taxi.is_none() {
             return fighter::run(server, &cli.public_key, [x, y], cli.height, &parse_models(cli.model.as_deref())?, cli.seconds);
         }
@@ -945,9 +984,16 @@ fn main() -> Result<()> {
     if !(0.0..=1.0).contains(&cli.drivers) || (cli.drivers > 0.0 && !cli.roam) {
         bail!("--drivers is a share 0..1 and needs --roam");
     }
+    if !(0.0..=1.0).contains(&cli.aimers) || (cli.aimers > 0.0 && !cli.roam) {
+        bail!("--aimers is a share 0..1 and needs --roam");
+    }
     if cli.roam && !plane_xy {
         bail!("--roam needs --plane xy");
     }
+    let slope = match cli.slope.split(',').map(|v| v.trim().parse::<f32>()).collect::<Result<Vec<_>, _>>() {
+        Ok(v) if v.len() == 2 && v.iter().all(|v| v.is_finite() && v.abs() <= 1.0) => [v[0], v[1]],
+        _ => bail!("--slope needs X,Y with rises of at most 1, got {}", cli.slope),
+    };
     let dip = match &cli.dip {
         None => None,
         Some(text) => {
@@ -1042,6 +1088,9 @@ fn main() -> Result<()> {
         wire: cli.wire,
         decode_every: cli.decode_every.max(1),
         rate: cli.rate,
+        far_rate: cli.far_rate.unwrap_or(cli.rate),
+        join_rate: cli.join_rate,
+        threads,
         base,
         rem,
         sync_radius: cli.sync_radius,
@@ -1061,10 +1110,15 @@ fn main() -> Result<()> {
             area,
             center,
             height: cli.height,
+            slope,
             car_model,
             drivers: cli.drivers,
+            aimers: cli.aimers,
             dip,
             dip_radius: cli.dip_radius,
+            crowd_radius: cli.crowd_radius.clamp(5.0, 2_000.0),
+            crowd_on_foot: cli.crowd_on_foot,
+            least_ms: 750 / cli.rate.max(1) as u64,
         }),
     });
 
@@ -1403,6 +1457,9 @@ struct Config {
     wire: u16,
     decode_every: usize,
     rate: u64,
+    far_rate: u64,
+    join_rate: usize,
+    threads: usize,
     base: usize,
     rem: usize,
     sync_radius: f32,
@@ -1525,6 +1582,76 @@ const SILENT_MS: u64 = 12_000;
 const JOINING_MS: u64 = 30_000;
 const REJOIN_AFTER_MS: u64 = 1_000;
 
+/// A bot that is on its way in.
+fn open_bot(cfg: &Config, global: usize) -> Result<Bot> {
+    let client = open_client(cfg, global)?;
+    // The constructor sends the init just before it returns.
+    let handshake_started = Instant::now();
+    let v9 = cfg.is_v9(global);
+    // A map run's crowd is a square; the classic grid has 100 per row.
+    let per_row = if cfg.area.is_some() {
+        ((cfg.crowd_bots.max(1) as f64).sqrt().ceil() as usize).max(1)
+    } else {
+        100
+    };
+    let col = (global % per_row) as f32;
+    let row = (global / per_row) as f32;
+    let center = if let (Some(area), true) = (cfg.area, global >= cfg.crowd_bots) {
+        area_point(global, area)
+    } else if cfg.area.is_some() {
+        let rows = cfg.crowd_bots.max(1).div_ceil(per_row) as f32;
+        [
+            cfg.center[0] + (col - (per_row as f32 - 1.0) / 2.0) * cfg.spacing,
+            cfg.center[1] + (row - (rows - 1.0) / 2.0) * cfg.spacing,
+        ]
+    } else if cfg.plane_xy {
+        // Centred on --center: 100 per row, as many rows as needed.
+        let rows = cfg.clients.div_ceil(100) as f32;
+        [
+            cfg.center[0] + (col - 49.5) * cfg.spacing,
+            cfg.center[1] + (row - (rows - 1.0) / 2.0) * cfg.spacing,
+        ]
+    } else {
+        [(col - 50.0) * cfg.spacing, (row - 40.0) * cfg.spacing]
+    };
+    // A run over an area places its bots itself; the other scenes come from `plan_motions`.
+    let motion = if cfg.area.is_some() {
+        Motion::Classic { center, radius: cfg.wander, phase: global as f32 * 0.37 }
+    } else {
+        cfg.motion(global)
+    };
+    Ok(Bot {
+        client,
+        next: None,
+        v9,
+        crowd: cfg.crowd.then(|| CrowdBot::new(global)),
+        roam: cfg.roam.as_ref().map(|roam| {
+            RoamBot::new(global, center, cfg.area.is_none() || global < cfg.crowd_bots, roam)
+        }),
+        mark: Mark::default(),
+        carried: Mark::default(),
+        last_state_ms: 0,
+        last_count: 0,
+        longest_gap_ms: 0,
+        seq: 0,
+        motion,
+        transfers: 0,
+        transfer_failures: 0,
+        snapshots_before: 0,
+        inputs_before: 0,
+        next_send_ms: (global as u64 % 100) * 10,
+        ever_synced: false,
+        ever_peer: false,
+        handshake_started,
+        handshake_ms: None,
+        global,
+        alive_ms: 0,
+        rejoin_ms: None,
+        rejoins: 0,
+        lost: Vec::new(),
+    })
+}
+
 fn run_thread(
     cfg: Arc<Config>,
     barrier: Arc<Barrier>,
@@ -1535,87 +1662,34 @@ fn run_thread(
     let count = cfg.base + usize::from(index < cfg.rem);
     let first = index * cfg.base + index.min(cfg.rem);
     let mut bots = Vec::with_capacity(count);
-    for i in 0..count {
-        let global = cfg.index_offset + first + i;
-        let motion = cfg.motion(global);
-        match open_client(&cfg, global) {
-            Ok(client) => {
-                // The constructor sends the init just before it returns.
-                let handshake_started = Instant::now();
-                let v9 = cfg.is_v9(global);
-                // A map run's crowd is a square; the classic grid has 100 per row.
-                let per_row = if cfg.area.is_some() {
-                    ((cfg.crowd_bots.max(1) as f64).sqrt().ceil() as usize).max(1)
-                } else {
-                    100
-                };
-                let col = (global % per_row) as f32;
-                let row = (global / per_row) as f32;
-                let center = if let (Some(area), true) = (cfg.area, global >= cfg.crowd_bots) {
-                    area_point(global, area)
-                } else if cfg.area.is_some() {
-                    let rows = cfg.crowd_bots.max(1).div_ceil(per_row) as f32;
-                    [
-                        cfg.center[0] + (col - (per_row as f32 - 1.0) / 2.0) * cfg.spacing,
-                        cfg.center[1] + (row - (rows - 1.0) / 2.0) * cfg.spacing,
-                    ]
-                } else if cfg.plane_xy {
-                    // Centred on --center: 100 per row, as many rows as needed.
-                    let rows = cfg.clients.div_ceil(100) as f32;
-                    [
-                        cfg.center[0] + (col - 49.5) * cfg.spacing,
-                        cfg.center[1] + (row - (rows - 1.0) / 2.0) * cfg.spacing,
-                    ]
-                } else {
-                    [(col - 50.0) * cfg.spacing, (row - 40.0) * cfg.spacing]
-                };
-                // A run over an area places its bots itself; the other scenes come from `plan_motions`.
-                let motion = if cfg.area.is_some() {
-                    Motion::Classic { center, radius: cfg.wander, phase: global as f32 * 0.37 }
-                } else {
-                    motion
-                };
-                bots.push(Bot {
-                    client,
-                    next: None,
-                    v9,
-                    crowd: cfg.crowd.then(|| CrowdBot::new(global)),
-                    roam: cfg.roam.as_ref().map(|roam| {
-                        RoamBot::new(global, center, cfg.area.is_none() || global < cfg.crowd_bots, roam)
-                    }),
-                    mark: Mark::default(),
-                    carried: Mark::default(),
-                    last_state_ms: 0,
-                    last_count: 0,
-                    longest_gap_ms: 0,
-                    seq: 0,
-                    motion,
-                    transfers: 0,
-                    transfer_failures: 0,
-                    snapshots_before: 0,
-                    inputs_before: 0,
-                    next_send_ms: (global as u64 % 100) * 10,
-                    ever_synced: false,
-                    ever_peer: false,
-                    handshake_started,
-                    handshake_ms: None,
-                    global,
-                    alive_ms: 0,
-                    rejoin_ms: None,
-                    rejoins: 0,
-                    lost: Vec::new(),
-                });
-                result.created += 1;
+    // With --join-rate the bots of all threads together come at that rate.
+    let due_ms = |i: usize| match cfg.join_rate {
+        0 => 0,
+        rate => (i * cfg.threads * 1_000 / rate) as u64,
+    };
+    let mut opened = 0;
+    let mut open_due = |now: u64, bots: &mut Vec<Bot>, result: &mut ThreadResult| {
+        while opened < count && due_ms(opened) <= now {
+            match open_bot(&cfg, cfg.index_offset + first + opened) {
+                Ok(mut bot) => {
+                    bot.alive_ms = now;
+                    bot.last_state_ms = now;
+                    bot.next_send_ms += now;
+                    bots.push(bot);
+                    result.created += 1;
+                }
+                Err(_) => result.errors += 1,
             }
-            Err(_) => result.errors += 1,
+            opened += 1;
         }
-    }
+    };
+    open_due(0, &mut bots, &mut result);
     let mut ready = Ready::new(&bots.iter().map(|bot| &bot.client.socket).collect::<Vec<_>>());
     let mut round = 0usize;
     let mut fresh: Vec<usize> = Vec::new();
     barrier.wait();
     let start = Instant::now();
-    let period_ms = (1000 / cfg.rate.max(1)).max(1);
+    let periods_ms = [cfg.rate, cfg.far_rate].map(|rate| (1_000 / rate.max(1)).max(1));
     let mut last_live = 0u64;
     let mut last_snapshots = 0u64;
     let mut last_inputs = 0u64;
@@ -1626,9 +1700,12 @@ fn run_thread(
     let mut last_ready = 0u64;
     let (mut last_driving, mut last_walking, mut last_travelled, mut last_refused) = (0u64, 0u64, 0u64, 0u64);
     let mut phase = PHASE_RAMP;
+    let unix_start_ms =
+        SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |at| at.as_secs_f64() * 1_000.0) - start.elapsed().as_secs_f64() * 1_000.0;
 
     loop {
         let now = start.elapsed().as_millis() as u64;
+        let unix_ms = unix_start_ms + now as f64;
         let current = live.phase.load(Ordering::SeqCst);
         if phase == PHASE_RAMP && current != PHASE_RAMP {
             phase = PHASE_MEASURE;
@@ -1645,6 +1722,10 @@ fn run_thread(
         if current == PHASE_DONE {
             break;
         }
+        fresh.extend(bots.len()..{
+            open_due(now, &mut bots, &mut result);
+            bots.len()
+        });
         for at in fresh.drain(..) {
             let bot: &Bot = &bots[at];
             ready.add(at, &bot.client.socket);
@@ -1764,14 +1845,13 @@ fn run_thread(
                         .min(u32::MAX as u128) as u32,
                 );
             }
+            let period_ms = periods_ms[usize::from(cfg.area.is_some() && bot.global >= cfg.crowd_bots)];
             if let (Some(roam), Some(roam_cfg)) = (bot.roam.as_mut(), cfg.roam.as_ref()) {
                 for event in &events {
                     roam.on_event(event);
                 }
                 if bot.client.welcomed && now >= bot.next_send_ms {
-                    roam.drive(&mut bot.client, now, roam_cfg);
-                    // As the game client does (server/src/pnetbridge.rs).
-                    let period_ms = period_ms.max(bot.client.input_spacing_ms() as u64);
+                    roam.drive(&mut bot.client, now, unix_ms, roam_cfg);
                     bot.next_send_ms = if now > bot.next_send_ms + period_ms * 4 {
                         now + period_ms
                     } else {

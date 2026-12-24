@@ -14,17 +14,20 @@
 //!   0.8-2.5 km legs. A driver whose claim the server refuses five times walks
 //!   instead.
 //!
-//! Turns are rate-limited (a car cannot spin on the spot), so what a game
-//! client shows is smooth driving and running, and the zone cluster sees a
-//! steady stream of border crossings with cars and their drivers.
+//! Turns are rate-limited (a car cannot spin on the spot), and nobody is at
+//! full speed or at a stop from one moment to the next, so what a game client
+//! shows is smooth driving and running, and the zone cluster sees a steady
+//! stream of border crossings with cars and their drivers.
 
 use std::f32::consts::{PI, TAU};
 
 use pnet_core::client::{Client, ClientEvent};
 use pnet_core::game_protocol as game;
+use pnet_core::pace::{self, Need, Pace};
 use pnet_core::proto::KIND_APP8;
 
-/// Pedestrians of the crowd stay this close to the centre.
+/// Pedestrians of the crowd stay this close to the centre, unless
+/// `--crowd-radius` says more or less.
 pub const CROWD_RADIUS_M: f32 = 90.0;
 /// Crowd drivers stay this close to the centre.
 pub const CROWD_DRIVE_RADIUS_M: f32 = 220.0;
@@ -32,20 +35,46 @@ pub const CROWD_DRIVE_RADIUS_M: f32 = 220.0;
 const SETTLE_MS: u64 = 2_000;
 const CLAIM_RETRY_MS: u64 = 3_000;
 const MAX_CLAIM_TRIES: u32 = 5;
+/// How fast a person and a car get faster or slower, m/s².
+const FOOT_GRIP: f32 = 12.0;
+const CAR_GRIP: f32 = 7.0;
 /// One claim per bot, so the claim number is always this.
 const CLAIM_ID: u32 = 1;
+/// The pistol's number on the wire (`mod/eagle-eye-gns.hpp`).
+const PISTOL_ID: u32 = 1;
 
 pub struct RoamConfig {
     pub area: Option<[f32; 4]>,
     pub center: [f32; 2],
+    /// A person's height at `center`, and what the ground gains for each metre
+    /// to +x and to +y (`--slope`): an apron of 200 m is not level.
     pub height: f32,
+    pub slope: [f32; 2],
     pub car_model: u64,
     pub drivers: f32,
+    /// This share of the bots carries a pistol, and on half of its ways walks
+    /// with it pointed at `center`, whatever way it goes.
+    pub aimers: f32,
     /// Point on a zone border, X,Y: the crowd bots dip across the nearest
     /// border line (x = X or y = Y) and back home, again and again.
     pub dip: Option<[f32; 2]>,
     /// Farthest a bot dips across the border, in metres.
     pub dip_radius: f32,
+    /// The crowd's people stay this close to `center`.
+    pub crowd_radius: f32,
+    /// Nobody of the crowd takes a car.
+    pub crowd_on_foot: bool,
+    /// Least time between two states of one kind (`--rate`).
+    pub least_ms: u64,
+}
+
+/// The game counts a person's place at his hips and a car's at its middle.
+const CAR_BELOW_PERSON_M: f32 = 0.45;
+
+impl RoamConfig {
+    fn height_at(&self, x: f32, y: f32) -> f32 {
+        self.height + (x - self.center[0]) * self.slope[0] + (y - self.center[1]) * self.slope[1]
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -61,6 +90,9 @@ pub enum Mode {
 pub struct RoamBot {
     pub crowd: bool,
     pub driver: bool,
+    /// Has a pistol, and points it at the centre on this way.
+    armed: bool,
+    aiming: bool,
     pub mode: Mode,
     pos: [f32; 2],
     /// Start spot: the home a --dip bot comes back to.
@@ -70,7 +102,9 @@ pub struct RoamBot {
     /// Direction of travel, radians from +X (`heading` turns it into the
     /// game's yaw).
     yaw: f32,
+    /// The speed of this leg, and how fast he is right now.
     speed: f32,
+    going: f32,
     target: [f32; 2],
     leg_started_ms: u64,
     leg_budget_ms: u64,
@@ -80,6 +114,7 @@ pub struct RoamBot {
     rng: u64,
     seq: u32,
     vehicle_seq: u32,
+    pace: Pace,
     pub vehicle_id: u64,
     claim_tries: u32,
     next_claim_ms: u64,
@@ -133,13 +168,16 @@ impl RoamBot {
         let roll = (splitmix(&mut rng) >> 40) as f32 / (1u64 << 24) as f32;
         Self {
             crowd,
-            driver: roll < cfg.drivers,
+            driver: roll < cfg.drivers && !(crowd && cfg.crowd_on_foot),
+            armed: roll >= cfg.drivers && roll < cfg.drivers + cfg.aimers,
+            aiming: false,
             mode: Mode::Settling,
             pos: start,
             home: start,
             dipping: false,
             yaw: (splitmix(&mut rng) >> 40) as f32 / (1u64 << 24) as f32 * TAU,
             speed: 0.0,
+            going: 0.0,
             target: start,
             leg_started_ms: 0,
             leg_budget_ms: 0,
@@ -149,6 +187,7 @@ impl RoamBot {
             rng,
             seq: 0,
             vehicle_seq: 0,
+            pace: Pace::default(),
             vehicle_id: 0,
             claim_tries: 0,
             next_claim_ms: 0,
@@ -169,6 +208,7 @@ impl RoamBot {
         self.welcomed_ms = None;
         self.last_ms = 0;
         self.speed = 0.0;
+        self.going = 0.0;
         self.vehicle_id = 0;
         self.claim_tries = 0;
         self.gave_up = false;
@@ -178,8 +218,9 @@ impl RoamBot {
         (splitmix(&mut self.rng) >> 40) as f32 / (1u64 << 24) as f32
     }
 
+    /// How fast he is right now, m/s.
     pub fn speed(&self) -> f32 {
-        self.speed
+        self.going
     }
 
     /// The server's answers to this bot's claim.
@@ -214,6 +255,7 @@ impl RoamBot {
                 self.vehicle_id = 0;
                 self.mode = Mode::Claiming;
                 self.speed = 0.0;
+                self.going = 0.0;
                 self.claim_tries = 0;
             }
             _ => {}
@@ -261,7 +303,7 @@ impl RoamBot {
                 self.foot_speed()
             };
         } else if self.crowd {
-            let reach = if driving { CROWD_DRIVE_RADIUS_M } else { CROWD_RADIUS_M };
+            let reach = if driving { CROWD_DRIVE_RADIUS_M } else { cfg.crowd_radius };
             let angle = self.unit() * TAU;
             let r = reach * self.unit().sqrt();
             target = [cfg.center[0] + angle.cos() * r, cfg.center[1] + angle.sin() * r];
@@ -277,8 +319,10 @@ impl RoamBot {
             let mut t = [self.pos[0] + angle.cos() * d, self.pos[1] + angle.sin() * d];
             if let Some(area) = cfg.area {
                 // Reflect off the area's edges instead of piling up on them.
+                // A car needs room to turn before the edge.
                 for axis in 0..2 {
-                    let (min, max) = (area[axis] + 20.0, area[axis + 2] - 20.0);
+                    let margin = if driving { 60.0f32 } else { 20.0 }.min((area[axis + 2] - area[axis]) * 0.2);
+                    let (min, max) = (area[axis] + margin, area[axis + 2] - margin);
                     if t[axis] < min {
                         t[axis] = (2.0 * min - t[axis]).min(max);
                     } else if t[axis] > max {
@@ -293,6 +337,8 @@ impl RoamBot {
                 self.foot_speed()
             };
         }
+        self.aiming = self.armed && self.unit() < 0.5;
+        let speed = if self.aiming { speed.min(1.0 + self.unit()) } else { speed };
         let dx = target[0] - self.pos[0];
         let dy = target[1] - self.pos[1];
         budget_s = (dx.hypot(dy) / speed.max(0.5)) * 2.5 + 10.0;
@@ -317,7 +363,8 @@ impl RoamBot {
 
     /// Advance the bot to `now` and send what is due: movement every input
     /// period, claims while a driver has no car.
-    pub fn drive(&mut self, client: &mut Client, now: u64, cfg: &RoamConfig) {
+    /// `unix_ms` is `now` by the wall clock, which numbers what it sends.
+    pub fn drive(&mut self, client: &mut Client, now: u64, unix_ms: f64, cfg: &RoamConfig) {
         let welcomed = *self.welcomed_ms.get_or_insert(now);
         let dt = if self.last_ms == 0 {
             0.0
@@ -349,7 +396,11 @@ impl RoamBot {
                 let claim = game::ClientMessage::Event(game::ClientEvent::ClaimVehicle {
                     claim: CLAIM_ID,
                     model: cfg.car_model,
-                    position: game::Vec3::new(self.pos[0], self.pos[1], cfg.height),
+                    position: game::Vec3::new(
+                        self.pos[0],
+                        self.pos[1],
+                        cfg.height_at(self.pos[0], self.pos[1]) - CAR_BELOW_PERSON_M,
+                    ),
                     rotation: upright(heading(self.yaw)),
                     seat: 0,
                     npc: 0,
@@ -360,62 +411,67 @@ impl RoamBot {
             }
         }
 
-        let mut velocity = [0.0f32, 0.0];
-        if matches!(self.mode, Mode::Walking | Mode::Driving) && now >= self.idle_until_ms {
-            let dx = self.target[0] - self.pos[0];
-            let dy = self.target[1] - self.pos[1];
-            let distance = dx.hypot(dy);
-            let driving = self.mode == Mode::Driving;
+        let velocity = if matches!(self.mode, Mode::Walking | Mode::Driving) {
+            self.travel(cfg, now, dt)
+        } else {
+            [0.0, 0.0]
+        };
+        self.send(client, now, unix_ms, cfg, velocity);
+    }
+
+    /// `dt` seconds of his way. The velocity is what the step really was.
+    fn travel(&mut self, cfg: &RoamConfig, now: u64, dt: f32) -> [f32; 2] {
+        let driving = self.mode == Mode::Driving;
+        let mut want = 0.0;
+        if now >= self.idle_until_ms {
             let dip_crowd = self.crowd && cfg.dip.is_some();
-            // Cars normally turn toward the next waypoint 15 m early; a dip
-            // car must reach the far side of the border, or it never crosses.
-            let arrive = if dip_crowd {
-                1.0
-            } else if driving {
-                15.0
-            } else {
-                1.0
-            };
+            // Cars normally turn toward the next waypoint 22 m early (their
+            // smallest circle is 20 m); a dip car must reach the far side of
+            // the border, or it never crosses.
+            let arrive = if driving && !dip_crowd { 22.0 } else { 1.0 };
+            let distance = (self.target[0] - self.pos[0]).hypot(self.target[1] - self.pos[1]);
             if distance <= arrive || now.saturating_sub(self.leg_started_ms) > self.leg_budget_ms {
                 if !driving && !dip_crowd && self.unit() < 0.25 {
                     // Stop and stand a moment (idle animation for watchers).
                     self.idle_until_ms = now + 800 + (self.unit() * 3_200.0) as u64;
-                    self.speed = 0.0;
                 }
                 self.pick_target(cfg, now);
-                if now < self.idle_until_ms {
-                    self.speed = 0.0;
-                }
-            } else {
+            }
+            if now >= self.idle_until_ms {
                 // Turn toward the waypoint at a limited rate: cars carve
                 // curves, people turn quickly.
-                let want = dy.atan2(dx);
                 let turn_rate = if driving {
-                    (9.0 / self.speed.max(1.0)).clamp(0.35, 1.2)
+                    (9.0 / self.going.max(1.0)).clamp(0.35, 1.2)
                 } else {
-                    5.0
+                    (20.0 / self.going.max(1.0)).clamp(2.0, 5.0)
                 };
-                let diff = wrap_angle(want - self.yaw);
+                let diff = wrap_angle((self.target[1] - self.pos[1]).atan2(self.target[0] - self.pos[0]) - self.yaw);
                 self.yaw = wrap_angle(self.yaw + diff.clamp(-turn_rate * dt, turn_rate * dt));
-                // Slow down for a sharp turn, as a driver would.
-                let along = if driving { diff.cos().max(0.35) } else { 1.0 };
-                let step = (self.speed * along * dt).min(distance);
-                self.pos[0] += self.yaw.cos() * step;
-                self.pos[1] += self.yaw.sin() * step;
-                self.travelled_m += step as f64;
-                if dt > 0.0 {
-                    velocity = [self.yaw.cos() * step / dt, self.yaw.sin() * step / dt];
-                }
+                // Slow down for a sharp turn, as anybody would.
+                want = self.speed * diff.cos().max(0.35);
             }
         }
+        let grip = if driving { CAR_GRIP } else { FOOT_GRIP } * dt;
+        self.going += (want - self.going).clamp(-grip, grip);
+        let before = self.pos;
+        self.pos[0] += self.yaw.cos() * self.going * dt;
+        self.pos[1] += self.yaw.sin() * self.going * dt;
         if let Some(area) = cfg.area {
             self.pos[0] = self.pos[0].clamp(area[0], area[2]);
             self.pos[1] = self.pos[1].clamp(area[1], area[3]);
         }
-        self.send(client, cfg, velocity);
+        let moved = [self.pos[0] - before[0], self.pos[1] - before[1]];
+        self.travelled_m += moved[0].hypot(moved[1]) as f64;
+        if dt > 0.0 {
+            [moved[0] / dt, moved[1] / dt]
+        } else {
+            [0.0, 0.0]
+        }
     }
 
-    fn send(&mut self, client: &mut Client, cfg: &RoamConfig, velocity: [f32; 2]) {
+    /// What the game client tells, as often as it tells it
+    /// (`server/src/pnetbridge.rs`).
+    fn send(&mut self, client: &mut Client, now: u64, unix_ms: f64, cfg: &RoamConfig, velocity: [f32; 2]) {
         let driving = self.mode == Mode::Driving && self.vehicle_id != 0;
         let speed = velocity[0].hypot(velocity[1]);
         let flags = if driving {
@@ -429,28 +485,51 @@ impl RoamBot {
         } else {
             game::FLAG_ON_FOOT
         };
-        let position = game::Vec3::new(self.pos[0], self.pos[1], cfg.height);
+        let (flags, yaw) = if self.aiming {
+            let to = [cfg.center[0] - self.pos[0], cfg.center[1] - self.pos[1]];
+            (flags | game::FLAG_AIMING, heading(to[1].atan2(to[0])))
+        } else {
+            (flags, heading(self.yaw))
+        };
         let velocity3 = game::Vec3::new(velocity[0], velocity[1], 0.0);
-        self.seq = self.seq.wrapping_add(1);
-        client.send_game_player(&game::PlayerInput {
-            seq: self.seq,
-            position,
+        // Numbered by the moment it was taken, and moved to exactly that moment.
+        let at = |stamp: u32| {
+            let rest = (pace::stamp_rest_ms(unix_ms, stamp) / 1_000.0) as f32;
+            let (x, y) = (self.pos[0] + velocity[0] * rest, self.pos[1] + velocity[1] * rest);
+            game::Vec3::new(x, y, cfg.height_at(x, y))
+        };
+        let need = Need {
+            now_ms: now,
+            least_ms: cfg.least_ms,
+            asked_ms: client.input_spacing_ms() as u64,
+            unconfirmed: client.unconfirmed(),
+        };
+        let seq = pace::stamp(unix_ms, self.seq);
+        let player = game::PlayerInput {
+            seq,
+            position: at(seq),
             velocity: velocity3,
-            yaw: heading(self.yaw),
+            yaw,
             pitch: 0.0,
             health: 200.0,
             armor: 0.0,
-            weapon: 0,
+            weapon: if self.armed { PISTOL_ID } else { 0 },
             flags,
             vehicle_id: if driving { self.vehicle_id } else { 0 },
             seat: 0,
             character_hash: 0,
             model: 0,
-        });
+        };
+        if self.pace.player(&player, need) {
+            self.seq = seq;
+            client.send_game_player(&player);
+        }
         if driving {
-            self.vehicle_seq = self.vehicle_seq.wrapping_add(1);
-            let vehicle = game::ClientMessage::Vehicle(game::VehicleInput {
-                seq: self.vehicle_seq,
+            let seq = pace::stamp(unix_ms, self.vehicle_seq);
+            let mut position = at(seq);
+            position.z -= CAR_BELOW_PERSON_M;
+            let vehicle = game::VehicleInput {
+                seq,
                 vehicle_id: self.vehicle_id,
                 position,
                 rotation: upright(heading(self.yaw)),
@@ -460,8 +539,12 @@ impl RoamBot {
                 honk: false,
                 engine: true,
                 flags: 1,
-            });
-            if let Ok(body) = game::encode(&vehicle) {
+            };
+            if !self.pace.vehicle(&vehicle, need) {
+                return;
+            }
+            self.vehicle_seq = seq;
+            if let Ok(body) = game::encode(&game::ClientMessage::Vehicle(vehicle)) {
                 client.send_raw_data(KIND_APP8, &body);
                 self.vehicle_inputs += 1;
             }
@@ -478,10 +561,15 @@ mod tests {
             area: Some([-6000.0, -6000.0, 6000.0, 8000.0]),
             center: [-322.8, 45.6],
             height: 3.4,
+            slope: [0.0, 0.0],
             car_model: 0x65A4_6D35_B8A9_CFAD,
             drivers,
+            aimers: 0.0,
             dip: None,
             dip_radius: 80.0,
+            crowd_radius: CROWD_RADIUS_M,
+            crowd_on_foot: false,
+            least_ms: 25,
         }
     }
 
@@ -492,6 +580,14 @@ mod tests {
             let h = heading(angle);
             assert!((-h.sin() - angle.cos()).abs() < 1e-5 && (h.cos() - angle.sin()).abs() < 1e-5);
         }
+    }
+
+    #[test]
+    fn the_ground_rises_with_the_slope() {
+        let mut cfg = cfg(0.0);
+        cfg.slope = [-0.001, -0.003];
+        assert!((cfg.height_at(-322.8, 45.6) - 3.4).abs() < 1e-6);
+        assert!((cfg.height_at(-222.8, -54.4) - 3.6).abs() < 1e-4);
     }
 
     #[test]
@@ -521,30 +617,13 @@ mod tests {
             // 10 Hz for 10 minutes, without a client: move only.
             let now = 1 + step * 100;
             for bot in [&mut crowd, &mut far] {
-                let dt = 0.1;
-                bot.last_ms = now;
-                if now >= bot.idle_until_ms {
-                    let dx = bot.target[0] - bot.pos[0];
-                    let dy = bot.target[1] - bot.pos[1];
-                    let d = dx.hypot(dy);
-                    if d <= 1.0 || now.saturating_sub(bot.leg_started_ms) > bot.leg_budget_ms {
-                        bot.pick_target(&cfg, now);
-                    } else {
-                        let want = dy.atan2(dx);
-                        let diff = wrap_angle(want - bot.yaw);
-                        bot.yaw = wrap_angle(bot.yaw + diff.clamp(-5.0 * dt, 5.0 * dt));
-                        let s = (bot.speed * dt).min(d);
-                        bot.pos[0] += bot.yaw.cos() * s;
-                        bot.pos[1] += bot.yaw.sin() * s;
-                        bot.travelled_m += s as f64;
-                    }
-                }
+                bot.travel(&cfg, now, 0.1);
             }
             let dx = crowd.pos[0] - cfg.center[0];
             let dy = crowd.pos[1] - cfg.center[1];
             max_from_centre = max_from_centre.max(dx.hypot(dy));
         }
-        assert!(max_from_centre <= CROWD_RADIUS_M + 1.0, "{max_from_centre}");
+        assert!(max_from_centre <= CROWD_RADIUS_M + 3.0, "{max_from_centre}");
         assert!(crowd.travelled_m > 1_000.0, "{}", crowd.travelled_m);
         assert!(far.travelled_m > 1_000.0, "{}", far.travelled_m);
         assert!(crowd.legs > 10 && far.legs > 2);
@@ -569,24 +648,7 @@ mod tests {
         let mut max_y = bot.pos[1];
         let mut max_x_off = 0.0f32;
         for step in 1..=6_000u64 {
-            let now = 1 + step * 100;
-            let dt = 0.1;
-            bot.last_ms = now;
-            if now >= bot.idle_until_ms {
-                let dx = bot.target[0] - bot.pos[0];
-                let dy = bot.target[1] - bot.pos[1];
-                let d = dx.hypot(dy);
-                if d <= 1.0 || now.saturating_sub(bot.leg_started_ms) > bot.leg_budget_ms {
-                    bot.pick_target(&cfg, now);
-                } else {
-                    let want = dy.atan2(dx);
-                    let diff = wrap_angle(want - bot.yaw);
-                    bot.yaw = wrap_angle(bot.yaw + diff.clamp(-5.0 * dt, 5.0 * dt));
-                    let s = (bot.speed * dt).min(d);
-                    bot.pos[0] += bot.yaw.cos() * s;
-                    bot.pos[1] += bot.yaw.sin() * s;
-                }
-            }
+            bot.travel(&cfg, 1 + step * 100, 0.1);
             let now_above = bot.pos[1] > border_y;
             if now_above != above {
                 crossings += 1;
@@ -601,8 +663,8 @@ mod tests {
         assert!(crossings >= 6, "crossings {crossings}");
         assert!(min_y >= border_y - 80.0 - 2.0, "min_y {min_y}");
         assert!(min_y < border_y - 4.0, "min_y {min_y}");
-        assert!(max_y <= home[1] + 2.0, "max_y {max_y}");
-        assert!(max_x_off <= 12.0, "max_x_off {max_x_off}");
+        assert!(max_y <= home[1] + 4.0, "max_y {max_y}");
+        assert!(max_x_off <= 14.0, "max_x_off {max_x_off}");
         assert!(bot.legs > 10);
     }
 
@@ -622,26 +684,7 @@ mod tests {
         let mut above = bot.pos[1] > border_y;
         let mut crossings = 0u32;
         for step in 1..=6_000u64 {
-            let now = 1 + step * 100;
-            let dt = 0.1;
-            bot.last_ms = now;
-            if now >= bot.idle_until_ms {
-                let dx = bot.target[0] - bot.pos[0];
-                let dy = bot.target[1] - bot.pos[1];
-                let d = dx.hypot(dy);
-                if d <= 1.0 || now.saturating_sub(bot.leg_started_ms) > bot.leg_budget_ms {
-                    bot.pick_target(&cfg, now);
-                } else {
-                    let want = dy.atan2(dx);
-                    let diff = wrap_angle(want - bot.yaw);
-                    let turn_rate = (9.0 / bot.speed.max(1.0)).clamp(0.35, 1.2);
-                    bot.yaw = wrap_angle(bot.yaw + diff.clamp(-turn_rate * dt, turn_rate * dt));
-                    let along = diff.cos().max(0.35);
-                    let s = (bot.speed * along * dt).min(d);
-                    bot.pos[0] += bot.yaw.cos() * s;
-                    bot.pos[1] += bot.yaw.sin() * s;
-                }
-            }
+            bot.travel(&cfg, 1 + step * 100, 0.1);
             let now_above = bot.pos[1] > border_y;
             if now_above != above {
                 crossings += 1;
@@ -650,5 +693,30 @@ mod tests {
         }
         assert!(crossings >= 4, "crossings {crossings}");
         assert!(bot.legs > 6, "legs {}", bot.legs);
+    }
+
+    /// Nobody is thrown from one speed to another, at a waypoint, at a stop
+    /// or at the edge of the area: what a game shows of it can be measured
+    /// against that (`mod/tests/sync_e2e.cpp`).
+    #[test]
+    fn nobody_jumps_from_one_speed_to_another() {
+        let mut cfg = cfg(1.0);
+        cfg.area = Some([-1_000.0, -1_000.0, 1_000.0, 1_000.0]);
+        for (index, mode) in [(5, Mode::Walking), (6, Mode::Driving), (7, Mode::Driving), (8, Mode::Walking)] {
+            for crowd in [false, true] {
+                let mut bot = RoamBot::new(index, [900.0, 900.0], crowd, &cfg);
+                bot.mode = mode;
+                bot.pick_target(&cfg, 1);
+                let (mut last, mut worst, mut fastest) = ([0.0f32; 2], 0.0f32, 0.0f32);
+                for step in 1..=20 * 600u64 {
+                    let now = bot.travel(&cfg, 1 + step * 50, 0.05);
+                    worst = worst.max((now[0] - last[0]).hypot(now[1] - last[1]) / 0.05);
+                    fastest = fastest.max(now[0].hypot(now[1]));
+                    last = now;
+                }
+                assert!(worst < 26.0, "bot {index}, crowd {crowd}: {worst} m/s²");
+                assert!(fastest > 1.0 && bot.legs > 2, "{fastest} m/s, {} legs", bot.legs);
+            }
+        }
     }
 }

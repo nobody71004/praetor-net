@@ -4,28 +4,36 @@
 //! 15 threads, 20 passes a second, per server. A gateway with eight UDP fronts
 //! started and tore down 2,400 threads a second, each with its own stack
 //! mapping, while the machine was full. `Pool` keeps its threads: a pass hands
-//! them one job, runs it on the calling thread as well, and returns when every
-//! thread is done with it.
+//! them one job and runs it on the calling thread as well.
+//!
+//! A pass is over when the caller has nothing left to do and those who helped
+//! are done. It does not wait for a thread that the system has not let run
+//! yet. Until 0.3 it did: on a machine with more to do than processors every
+//! pass took as long as the last of its threads needed to wake up, some 100 ms,
+//! however little there was to send, and 60,000 players got one snapshot in
+//! two seconds instead of five a second (24 December 2026).
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 
-/// The job of one round. The pointer is only used between `run` handing it
-/// out and every thread reporting back, while `run` keeps the closure alive.
+/// The job of one round. A thread takes the pointer under the lock while the
+/// round is open and counts as inside until it is done; `run` closes the round
+/// and keeps the closure alive until nobody is inside.
 #[derive(Clone, Copy)]
 struct Job(*const (dyn Fn() + Sync));
 
 // SAFETY: the closure is `Sync`, and `run` does not return (or unwind) before
-// every thread has stopped using the pointer.
+// every thread that took the pointer has stopped using it.
 unsafe impl Send for Job {}
 
 #[derive(Default)]
 struct State {
     round: u64,
+    /// While the round is open.
     job: Option<Job>,
-    /// Threads that have not finished the current round.
-    running: usize,
+    /// Threads that took this round's job and have not finished it.
+    inside: usize,
     panicked: bool,
     stop: bool,
 }
@@ -67,16 +75,18 @@ impl Pool {
         Self { shared, threads }
     }
 
-    /// Run `work` on every helper and on the calling thread at once, and
-    /// return when all of them have finished it. Panics if a helper panicked.
+    /// Run `work` on the calling thread, and at the same time on every helper
+    /// that comes before the caller is done with it. `work` takes its tasks
+    /// from a common list, so whoever comes too late has missed nothing.
+    /// Returns when all who began have finished. Panics if a helper panicked.
     pub fn run(&self, work: &(dyn Fn() + Sync)) {
         if self.threads.is_empty() {
             work();
             return;
         }
-        // SAFETY: only the lifetime is erased. `Wait` below blocks until every
-        // helper has finished this round, also when `work` panics here, so no
-        // helper uses the pointer after this function returns.
+        // SAFETY: only the lifetime is erased. `Wait` below closes the round and
+        // blocks until every helper inside has finished, also when `work` panics
+        // here, so no helper uses the pointer after this function returns.
         let job = Job(unsafe {
             std::mem::transmute::<&(dyn Fn() + Sync), &'static (dyn Fn() + Sync)>(work)
         });
@@ -84,7 +94,6 @@ impl Pool {
             let mut state = self.shared.lock();
             state.job = Some(job);
             state.round = state.round.wrapping_add(1);
-            state.running = self.threads.len();
             state.panicked = false;
         }
         self.shared.wake.notify_all();
@@ -93,14 +102,14 @@ impl Pool {
         impl Drop for Wait<'_> {
             fn drop(&mut self) {
                 let mut state = self.0.lock();
-                while state.running > 0 {
+                state.job = None;
+                while state.inside > 0 {
                     state = self
                         .0
                         .idle
                         .wait(state)
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                 }
-                state.job = None;
             }
         }
         let wait = Wait(&self.shared);
@@ -127,19 +136,21 @@ fn helper(shared: &Shared) {
                 return;
             }
             seen = state.round;
-            state.job
+            // Too late for this one.
+            let Some(job) = state.job else {
+                continue;
+            };
+            state.inside += 1;
+            job
         };
-        let ok = match job {
-            // SAFETY: see `Job`: `run` waits for this round to finish.
-            Some(job) => catch_unwind(AssertUnwindSafe(|| unsafe { (*job.0)() })).is_ok(),
-            None => true,
-        };
+        // SAFETY: see `Job`: `run` waits for everybody inside.
+        let ok = catch_unwind(AssertUnwindSafe(|| unsafe { (*job.0)() })).is_ok();
         let mut state = shared.lock();
         if !ok {
             state.panicked = true;
         }
-        state.running -= 1;
-        if state.running == 0 {
+        state.inside -= 1;
+        if state.inside == 0 {
             shared.idle.notify_all();
         }
     }
@@ -160,16 +171,51 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    /// Runs `work` where the caller waits until all four threads are in.
+    fn all_in(pool: &Pool, work: &(dyn Fn(bool) + Sync)) {
+        let caller = thread::current().id();
+        let inside = AtomicUsize::new(0);
+        pool.run(&|| {
+            inside.fetch_add(1, Ordering::SeqCst);
+            while inside.load(Ordering::SeqCst) < pool.threads.len() + 1 {
+                thread::yield_now();
+            }
+            work(thread::current().id() == caller);
+        });
+    }
+
     #[test]
-    fn every_thread_runs_every_round() {
+    fn every_thread_helps_when_there_is_enough_to_do() {
         let pool = Pool::new(3, "test-pool");
         let count = AtomicUsize::new(0);
         for round in 1..=50 {
-            pool.run(&|| {
+            all_in(&pool, &|_| {
                 count.fetch_add(1, Ordering::Relaxed);
             });
             // The caller and three helpers, all finished when run returns.
             assert_eq!(count.load(Ordering::Relaxed), round * 4);
+        }
+    }
+
+    /// The machine has no time for the helpers: the pass is as long as its work.
+    #[test]
+    fn nobody_waits_for_a_helper_that_has_not_come() {
+        let pool = Pool::new(2, "test-pool");
+        let shared = pool.shared.clone();
+        let caller = thread::current().id();
+        for _ in 0..2_000 {
+            let late = AtomicUsize::new(0);
+            pool.run(&|| {
+                if thread::current().id() != caller {
+                    late.fetch_add(1, Ordering::SeqCst);
+                    thread::sleep(std::time::Duration::from_micros(50));
+                    late.fetch_sub(1, Ordering::SeqCst);
+                }
+            });
+            // Whoever came is done; whoever did not come does not come any more.
+            assert_eq!(late.load(Ordering::SeqCst), 0);
+            let state = shared.lock();
+            assert!(state.inside == 0 && state.job.is_none());
         }
     }
 
@@ -190,17 +236,12 @@ mod tests {
     #[test]
     fn a_helper_panic_reaches_the_caller_and_the_pool_survives() {
         let pool = Pool::new(2, "test-pool");
-        let caller = thread::current().id();
         let result = catch_unwind(AssertUnwindSafe(|| {
-            pool.run(&|| {
-                if thread::current().id() != caller {
-                    panic!("helper fails");
-                }
-            })
+            all_in(&pool, &|caller| assert!(caller, "helper fails"));
         }));
         assert!(result.is_err());
         let count = AtomicUsize::new(0);
-        pool.run(&|| {
+        all_in(&pool, &|_| {
             count.fetch_add(1, Ordering::Relaxed);
         });
         assert_eq!(count.load(Ordering::Relaxed), 3);

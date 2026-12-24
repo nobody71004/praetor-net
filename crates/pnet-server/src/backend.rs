@@ -12,10 +12,11 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use pnet_core::game_backend::{AppFrame, GameBackend, JoinTicket, Near};
 use pnet_core::proto10::StateFrame;
-use pnet_core::proto11::CellFrame;
+use pnet_core::proto11::{moved_window_ms, CellFrame};
 use tracing::{info, warn};
 
 use crate::auth::{AuthError, Identity, SessionCache};
+use crate::extensions::mapkit::Spot;
 use crate::extensions::{AdminPlayer, ExtConfig, Extensions, Out, World, WorldPlayer};
 use crate::mods::ModManifest;
 use crate::protocol::{
@@ -56,6 +57,18 @@ pub struct PraetorBackend {
 
 /// The core as the extensions see it.
 struct CoreWorld<'a>(&'a mut Core);
+
+fn spot_of(id: u64, p: &crate::state::Player) -> Spot {
+    Spot {
+        id,
+        position: p.position,
+        velocity: p.velocity,
+        yaw: p.yaw,
+        vehicle: p.vehicle_id,
+        seat: p.seat,
+        dead: p.health <= 0.0,
+    }
+}
 
 impl World for CoreWorld<'_> {
     fn players(&self) -> Vec<WorldPlayer> {
@@ -100,6 +113,18 @@ impl World for CoreWorld<'_> {
                     flags: guest.flags,
                 })
             })
+    }
+
+    fn spots(&self, each: &mut dyn FnMut(Spot)) {
+        for (id, p) in self.0.snapshot_source().players {
+            each(spot_of(*id, p));
+        }
+    }
+
+    fn spot(&self, id: u64) -> Option<Spot> {
+        let source = self.0.snapshot_source();
+        let p = source.players.get(&id)?;
+        Some(spot_of(id, p))
     }
 
     fn discard_vehicle(&mut self, player: u64, vehicle: u64) -> Result<(), &'static str> {
@@ -549,11 +574,20 @@ impl GameBackend for PraetorBackend {
     }
 
     fn leave(&self, player_id: u64) -> Vec<AppFrame> {
+        self.leave_many(&[player_id])
+    }
+
+    fn leave_many(&self, player_ids: &[u64]) -> Vec<AppFrame> {
         let mut core = self.core.lock();
-        core.leave(player_id);
+        core.leave_many(player_ids);
         let mut frames = drain_events(&mut core);
-        let outs = self.ext.lock().on_leave(&mut CoreWorld(&mut core), player_id);
-        frames.extend(out_frames(&core, outs));
+        let mut ext = self.ext.lock();
+        for player_id in player_ids {
+            let outs = ext.on_leave(&mut CoreWorld(&mut core), *player_id);
+            if !outs.is_empty() {
+                frames.extend(out_frames(&core, outs));
+            }
+        }
         frames
     }
 
@@ -665,7 +699,8 @@ impl GameBackend for PraetorBackend {
     fn cell_frame(&self) -> Option<Arc<CellFrame>> {
         let raw = self.core.lock().raw_state();
         let mut before = self.cells.lock();
-        let frame = Arc::new(CellFrame::from_raw(raw, 1, before.as_deref(), 75));
+        // One process has no load stages: 20 snapshots a second or more.
+        let frame = Arc::new(CellFrame::from_raw(raw, 1, before.as_deref(), moved_window_ms(50, 25)));
         *before = Some(frame.clone());
         Some(frame)
     }
@@ -941,6 +976,7 @@ mod tests {
             pvp: true,
             looks_by_interest: false,
             audit_log: None,
+            map: Default::default(),
         });
         backend.start_resources();
         let alpha = backend.join(0, "Alpha", "").expect("alpha");

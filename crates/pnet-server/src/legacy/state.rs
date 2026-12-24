@@ -339,6 +339,13 @@ fn ac_strike(
     }
 }
 
+/// Whether a client's state is not newer than the last one that counted; none
+/// counted yet when that is 0. Clients since 0.4.0 number their states by a
+/// clock that goes round after 99 days.
+fn stale(seq: u32, last: u32) -> bool {
+    last != 0 && seq.wrapping_sub(last) as i32 <= 0
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Vehicle {
     pub id: u64,
@@ -1859,11 +1866,22 @@ impl Core {
     }
 
     pub fn leave(&mut self, player_id: u64) {
-        let had_player = self.players.contains_key(&player_id);
-        self.leave_inner(player_id);
-        if had_player {
-            // Hand the departing player's NPCs to whoever is nearest now.
-            self.maintain_npcs_at(Some(player_id), now_ms());
+        self.leave_many(&[player_id]);
+    }
+
+    /// Several players leave together. What each of them costs does not depend
+    /// on how many are here: on 24 December 2026 every one took a look at all
+    /// 15,000 of a zone (2.5 ms), and when the players of a server that had
+    /// been out of breath for a moment came back all at once, the zones did
+    /// nothing else for minutes.
+    pub fn leave_many(&mut self, players: &[u64]) {
+        let left: HashSet<u64> = players.iter().copied().filter(|id| self.players.contains_key(id)).collect();
+        for player_id in players {
+            self.leave_inner(*player_id);
+        }
+        // Their NPCs go to whoever is nearest now.
+        if !left.is_empty() && self.npcs.forget(&left) {
+            self.maintain_npcs_at(Some(0), now_ms());
         }
     }
 
@@ -1982,7 +2000,7 @@ impl Core {
         let Some(player) = self.players.get_mut(&player_id) else {
             return false;
         };
-        if input.seq <= player.seq {
+        if stale(input.seq, player.seq) {
             return false;
         }
         if input.pitch.abs() > 90.0 {
@@ -2134,8 +2152,12 @@ impl Core {
         } else {
             input.velocity
         };
-        let kick = if speed_h > horizontal * VELOCITY_VIOLATION_SCALE + 5.0
-            || speed_v > vertical * VELOCITY_VIOLATION_SCALE + 5.0
+        // Whoever a fast car or an explosion throws through the air is faster than anybody can run, for several
+        // packets in a row. Everybody else gets the clamped velocity, so it is no strike against him.
+        let thrown = input.flags & (FLAG_RAGDOLL | FLAG_DEAD | FLAG_FALLING) != 0;
+        let kick = if !thrown
+            && (speed_h > horizontal * VELOCITY_VIOLATION_SCALE + 5.0
+                || speed_v > vertical * VELOCITY_VIOLATION_SCALE + 5.0)
         {
             self.stats.rejected_velocity += 1;
             ac_strike(
@@ -2213,7 +2235,7 @@ impl Core {
         let Some(vehicle) = self.vehicles.get_mut(&input.vehicle_id) else {
             return false;
         };
-        if vehicle.driver != player_id || input.seq <= vehicle.seq {
+        if vehicle.driver != player_id || stale(input.seq, vehicle.seq) {
             return false;
         }
         if !input.position.is_finite()
@@ -2393,6 +2415,12 @@ impl Core {
         }
         vehicle.occupants[seat as usize] = player_id;
         if seat == 0 {
+            if vehicle.last_driver != player_id {
+                // They number their states by themselves. Before 0.4.0 the car
+                // stood still for everybody until the new driver had sent more
+                // of them than the one before: minutes, after a long drive.
+                vehicle.seq = 0;
+            }
             vehicle.driver = player_id;
             vehicle.last_driver = player_id;
             vehicle.last_input_doors = 0;
@@ -3740,6 +3768,51 @@ mod tests {
             .collect()
     }
 
+    /// The players of a zone time out together. Every one of them took a look
+    /// at all the others (24 December 2026: 2.5 ms each with 15,000 of them).
+    #[test]
+    fn thousands_leave_together_and_their_npcs_go_on() {
+        let mut core = Core::new("test", 0);
+        let ids = add_players(&mut core, 6_000);
+        let at = now_ms();
+        let mut claimed = 0;
+        for (i, id) in ids.iter().enumerate().take(600) {
+            let claim = NpcClaim {
+                key: 1,
+                kind: NPC_KIND_PED,
+                model: 0x1111 + i as u64,
+                position: Vec3::new((i % 25) as f32 * 20.0 + 5.0, 0.0, (i / 25) as f32 * 20.0),
+                yaw: 0.0,
+                vehicle_key: 0,
+                seat: 0,
+            };
+            claimed += core.npc_claim_at(*id, &[claim], at).iter().filter(|reply| reply.id != 0).count();
+        }
+        assert!(claimed > 20, "{claimed}");
+        core.take_events();
+        let (stays, leave) = ids.split_first().unwrap();
+        let began = std::time::Instant::now();
+        core.leave_many(leave);
+        assert!(began.elapsed().as_millis() < 1_500, "{:?}", began.elapsed());
+        assert_eq!(core.player_count(), 1);
+        // Those near the one who stays are his now; nobody is near the others.
+        let (mut his, mut gone) = (0, 0);
+        for event in core.take_events() {
+            match event {
+                WorldEvent::NpcOwner { ids, owner } => {
+                    assert_eq!(owner, *stays);
+                    his += ids.len();
+                }
+                WorldEvent::NpcRemoved { ids, .. } => gone += ids.len(),
+                _ => {}
+            }
+        }
+        assert!(his > 0 && core.npc_count() < claimed, "{his} his, {gone} gone, {} of {claimed} left", core.npc_count());
+        // Nobody left owns one: a second time costs and changes nothing.
+        core.leave_many(leave);
+        assert!(core.take_events().is_empty());
+    }
+
     #[test]
     fn joins_are_capped_at_max_players() {
         let mut core = Core::new("test", 0);
@@ -4110,6 +4183,33 @@ mod tests {
         let velocity = core.snapshot_for(id).unwrap().players[0].velocity;
         assert!(velocity.x <= MAX_FOOT_SPEED);
         assert!(velocity.z <= MAX_FOOT_VERTICAL_SPEED);
+    }
+
+    /// Run over at full speed: he flies faster than the envelope for a second.
+    /// That clamps what the others see, and is no reason to kick him.
+    #[test]
+    fn anti_cheat_does_not_kick_who_was_run_over() {
+        let mut core = Core::new("test", 0);
+        core.set_ac(3, 10_000);
+        let (id, _) = core.join("Pedestrian").unwrap();
+        let mut thrown = |core: &mut Core, seq: u32, flags: u32| {
+            let mut input = test_input(seq, 0.0, 0.0, 0.0);
+            input.velocity = Vec3::new(45.0, 0.0, 12.0);
+            input.flags = flags;
+            core.apply_player_input_at(id, input, 1_000 + 33 * u64::from(seq));
+        };
+        for seq in 1..=30 {
+            thrown(&mut core, seq, if seq < 15 { FLAG_RAGDOLL } else { FLAG_DEAD });
+        }
+        assert_eq!(core.stats().rejected_velocity, 0);
+        assert_eq!(core.stats().kicked, 0);
+        assert!(core.take_kicks().is_empty());
+        let velocity = core.snapshot_for(id).unwrap().players[0].velocity;
+        assert!(velocity.x < MAX_FOOT_SPEED + 0.1);
+        for seq in 31..=34 {
+            thrown(&mut core, seq, 0);
+        }
+        assert_eq!(core.take_kicks().len(), 1);
     }
 
     #[test]
@@ -4505,6 +4605,40 @@ mod tests {
             ));
         }
         assert_eq!(core.stats().rejected_movement, 0);
+    }
+
+    /// A drives for a long time and gets out, B takes the wheel: the car goes on
+    /// with B's first state, whatever number it has.
+    #[test]
+    fn a_car_follows_its_new_driver_at_once() {
+        let mut core = Core::new("test", 0);
+        let (a, _) = core.join("A").unwrap();
+        let (b, _) = core.join("B").unwrap();
+        for id in [a, b] {
+            assert!(core.apply_player_input_at(id, test_input(1, 0.0, 0.0, 0.0), 1_000));
+        }
+        let car = claim(&mut core, a, 3, 0.5, 0.0, 0, 1_100);
+        assert!(core.apply_vehicle_input_at(a, vehicle_input(18_000, car, 0.5, 0.2, 0.0, 1.0), 1_200));
+        assert!(!core.apply_vehicle_input_at(a, vehicle_input(17_999, car, 0.5, 0.3, 0.0, 1.0), 1_230), "an old one");
+        core.client_event_at(a, ClientEvent::ExitVehicle, 1_300);
+        core.client_event_at(b, ClientEvent::EnterVehicle { vehicle_id: car, seat: 0 }, 1_400);
+        assert!(core.apply_vehicle_input_at(b, vehicle_input(1, car, 0.5, 0.6, 0.0, 1.0), 1_500));
+        assert!(!core.apply_vehicle_input_at(a, vehicle_input(18_001, car, 0.5, 0.7, 0.0, 1.0), 1_530), "he is out");
+        let shown = core.snapshot_for(a).unwrap().vehicles.into_iter().find(|v| v.id == car).unwrap();
+        assert_eq!((shown.driver, shown.position.y), (b, 0.6));
+    }
+
+    /// Clients number their states by a clock (0.4.0): any number may be the
+    /// first, and the clock goes round.
+    #[test]
+    fn the_numbers_of_a_clock_go_round() {
+        let mut core = Core::new("test", 0);
+        let (id, _) = core.join("Clock").unwrap();
+        assert!(core.apply_player_input_at(id, test_input(u32::MAX - 5, 0.0, 0.0, 0.0), 1_000));
+        assert!(!core.apply_player_input_at(id, test_input(u32::MAX - 6, 0.0, 0.0, 0.0), 1_020));
+        assert!(core.apply_player_input_at(id, test_input(11, 0.1, 0.0, 0.0), 1_033));
+        assert!(!core.apply_player_input_at(id, test_input(u32::MAX, 0.1, 0.0, 0.0), 1_040));
+        assert!(core.apply_player_input_at(id, test_input(28, 0.2, 0.0, 0.0), 1_066));
     }
 
     #[test]

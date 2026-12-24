@@ -11,6 +11,8 @@
 //! 2. When the snapshots of the gateway need too much of their time, the stage
 //!    rises: far players come less often, then everyone gets fewer snapshots a
 //!    second (`pnet_core::throttle::STAGES`). Nobody is left out at any stage.
+//!    A stage that would save nothing is passed over: where nobody has much
+//!    around him, a smaller view costs as much as a large one.
 //! 3. The stage falls again when the one below should fit. That is an estimate,
 //!    so it is a try: a stage that does not hold is left alone for a while,
 //!    each time for twice as long, and a full server does not swing.
@@ -28,6 +30,12 @@ const LATE_MS: u32 = 40;
 
 /// Share of its time a part may need before the stage rises.
 const RISE_AT: f32 = 0.80;
+/// Passes that take longer than this many times their time are not a matter of
+/// one stage more: the stage is the first at which they should take `AIM`.
+const FAR_OVER: f32 = 1.5;
+const AIM: f32 = 0.7;
+/// Players do not all come within one second, whatever the first one looks like.
+const GROWTH_MOST: f32 = 4.0;
 /// The stage falls when the next lower one is expected to need less than this.
 const FALL_AT: f32 = 0.75;
 /// Below this the crowd is gone: no waiting, whatever happened before.
@@ -45,14 +53,16 @@ const HELD: u32 = 30;
 const RETRY: u32 = 10;
 const RETRY_MAX: u32 = 320;
 
-/// The world is merged once per snapshot, or every second one when a stage
-/// sends them further apart (`Beat::slowest`).
+/// The longest time between two merges of the world, in snapshot passes: as
+/// long as a player waits for his next snapshot, but not more than six passes
+/// (100 ms at 30 snapshots a second), or those of a full server would be old
+/// before they leave (`Beat::slowest`).
 pub(super) fn beat(stage: usize) -> u32 {
-    STAGES[stage].every.clamp(1, 2)
+    STAGES[stage].every.min(6)
 }
 
 /// One second of the cluster.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct Second {
     /// Share of its time that the busiest front works: reading packets and
     /// running snapshot passes.
@@ -61,7 +71,32 @@ pub(super) struct Second {
     pub late: f32,
     /// Merging the zones and encoding the world, as a share of its beat.
     pub merge: f32,
+    /// Work of one snapshot on average, as a share of what the stage allows.
+    pub filled: f32,
+    /// Players now for every one of a second ago: with so many times the work
+    /// the next second begins.
+    pub growth: f32,
+    /// Snapshots sent, as a share of those that everybody should have got.
+    /// Sessions whose clients are silent get none and cost nothing, until the
+    /// clients are back.
+    pub served: f32,
 }
+
+impl Default for Second {
+    fn default() -> Self {
+        Self {
+            pass: 0.0,
+            late: 0.0,
+            merge: 0.0,
+            filled: 1.0,
+            growth: 1.0,
+            served: 1.0,
+        }
+    }
+}
+
+/// From this on somebody could have used more.
+const FILLED: f32 = 0.9;
 
 #[derive(Debug, Default)]
 pub(super) struct Stages {
@@ -91,8 +126,9 @@ impl Stages {
             let helps = beat(stage) < beat(STAGES.len() - 1);
             if helps { self.merging / beat(stage) as f32 } else { 0.0 }
         };
+        let pass = now.pass * now.growth.clamp(1.0, GROWTH_MOST);
         // One pass in three late: over the limit, whatever they cost.
-        let need = now.pass.max(now.late * 2.7).max(merge_at(self.stage));
+        let need = pass.max(now.late * 2.7).max(merge_at(self.stage));
         self.wait = self.wait.saturating_sub(1);
         if let Some(since) = &mut self.since_fall {
             *since += 1;
@@ -105,9 +141,9 @@ impl Stages {
             self.above += 1;
             self.below = 0;
             // Far over: do not wait for the second opinion.
-            if self.above >= RISE_AFTER || need > 1.5 {
+            if self.above >= RISE_AFTER || need > FAR_OVER {
                 self.above = 0;
-                self.stage = (self.stage + 1).min(STAGES.len() - 1);
+                self.stage = self.leaner(now.filled, pass);
                 if self.since_fall.take().is_some() {
                     self.retry = (self.retry * 2).clamp(RETRY, RETRY_MAX);
                     self.wait = self.retry;
@@ -119,8 +155,12 @@ impl Stages {
         if self.stage == 0 {
             return 0;
         }
-        let dearer = STAGES[self.stage - 1].cost() / STAGES[self.stage].cost();
-        let then = (now.pass * dearer).max(merge_at(self.stage - 1));
+        // What one snapshot takes now is all that anybody wants, unless it is
+        // all that he may have.
+        let spent = STAGES[self.stage].allowance() * now.filled.min(1.0);
+        let wanted = if now.filled < FILLED { spent } else { f32::MAX };
+        let dearer = STAGES[self.stage - 1].cost_of(wanted) / STAGES[self.stage].cost_of(wanted);
+        let then = (pass / now.served.clamp(0.05, 1.0) * dearer).max(merge_at(self.stage - 1));
         if then < FALL_AT && now.late < 0.1 && (self.wait == 0 || then < PLENTY) {
             self.below += 1;
             if self.below >= FALL_AFTER {
@@ -132,6 +172,20 @@ impl Stages {
             self.below = 0;
         }
         self.stage
+    }
+
+    /// The next stage that costs less than this one, or far enough less when
+    /// the passes take many times what they may. One stage a second was too
+    /// slow for that: 60,000 players came within half a minute on 24 December
+    /// 2026, a pass took fifty times its time, and by the time the last stage
+    /// was reached thousands had heard nothing for so long that they had given
+    /// up and were joining again.
+    fn leaner(&self, filled: f32, pass: f32) -> usize {
+        let last = STAGES.len() - 1;
+        let spent = STAGES[self.stage].allowance() * filled.min(1.0);
+        let less = if pass > FAR_OVER { AIM / pass } else { 0.98 };
+        let now = STAGES[self.stage].cost_of(spent);
+        (self.stage + 1..last).find(|stage| STAGES[*stage].cost_of(spent) < now * less).unwrap_or(last)
     }
 }
 
@@ -165,6 +219,48 @@ mod tests {
         }
     }
 
+    /// The clients of a server that stood still for a moment do not answer: their
+    /// sessions get nothing, and the passes cost nothing. The clients are about
+    /// to come back.
+    #[test]
+    fn silent_sessions_are_not_room() {
+        let mut stages = Stages::default();
+        let full = stages.second(pass(50.0));
+        for _ in 0..30 {
+            assert_eq!(stages.second(Second { served: 0.05, ..pass(0.05) }), full);
+        }
+        // They are gone for good.
+        for _ in 0..FALL_AFTER * STAGES.len() as u32 {
+            stages.second(pass(0.01));
+        }
+        assert_eq!(stages.stage(), 0);
+    }
+
+    /// Everybody is alone on a road: a smaller view would save nothing, so the
+    /// first thing that a full server does is to send less often.
+    #[test]
+    fn a_stage_that_saves_nothing_is_passed_over() {
+        let mut stages = Stages::default();
+        let alone = |stage: usize| 1_300.0 / STAGES[stage].allowance();
+        let second = |stages: &mut Stages, pass: f32| {
+            let filled = alone(stages.stage());
+            stages.second(Second { pass, filled, ..Second::default() })
+        };
+        for _ in 0..RISE_AFTER {
+            second(&mut stages, 0.9);
+        }
+        assert_eq!(STAGES[stages.stage()].name, "busy");
+        // It takes all of them back when there is time, however far that is.
+        for _ in 0..(FALL_AFTER * 5) {
+            second(&mut stages, 0.45);
+        }
+        assert_eq!(stages.stage(), 0);
+        // Half of the time at 30 a second is not too much for any of them.
+        for _ in 0..100 {
+            assert_eq!(second(&mut stages, 0.5), 0);
+        }
+    }
+
     #[test]
     fn the_stage_rises_before_the_server_is_late_and_falls_when_there_is_room() {
         let mut stages = Stages::default();
@@ -175,18 +271,27 @@ mod tests {
             assert_eq!(stages.second(pass(0.9)), 0, "a bad second is not a trend");
         }
         assert_eq!(stages.second(pass(0.9)), 1);
-        // At once when it is far over.
-        assert_eq!(stages.second(pass(2.0)), 2);
+        // At once when it is far over, and as many stages as it takes.
+        let far = stages.second(pass(2.0));
+        assert!(STAGES[far].cost() * 2.0 / STAGES[1].cost() < AIM && STAGES[far - 1].cost() * 2.0 / STAGES[1].cost() >= AIM, "{far}");
         // The stage below would need more than there is: it stays.
         for _ in 0..50 {
-            assert_eq!(stages.second(pass(0.5)), 2);
+            assert_eq!(stages.second(pass(FALL_AT * STAGES[far].cost() / STAGES[far - 1].cost() * 1.02)), far);
         }
         let mut seconds = 0;
         while stages.stage() > 0 {
             stages.second(pass(0.1));
             seconds += 1;
         }
-        assert_eq!(seconds, 2 * FALL_AFTER);
+        assert_eq!(seconds, far as u32 * FALL_AFTER);
+        assert_eq!(stages.second(pass(50.0)), STAGES.len() - 1, "a flood of players");
+        // Thousands are coming: what is enough now is not in a second.
+        let mut stages = Stages::default();
+        assert_eq!(stages.second(pass(0.6)), 0);
+        assert!(stages.second(Second { growth: 3.0, ..pass(0.6) }) > 1);
+        // Late for another reason than its own work: one stage.
+        let mut stages = Stages::default();
+        assert_eq!(stages.second(Second { pass: 0.5, late: 1.0, ..Second::default() }), 1);
         // It never passes the last stage.
         for _ in 0..50 {
             stages.second(pass(5.0));
@@ -251,20 +356,25 @@ mod tests {
     #[test]
     fn hiccups_of_the_machine_do_not_lower_the_rate() {
         let mut stages = Stages::default();
-        let mut sent = 0;
+        let mut sent = 0.0;
         for second in 0..600u32 {
             let stage = stages.stage();
-            let busy = 0.25 * STAGES[stage].cost() / STAGES[2].cost();
-            let merge = 0.18 * 2.0 / beat(stage) as f32;
+            let ten = STAGES.iter().position(|stage| stage.hz(30) == 10.0).unwrap();
+            // One datagram for everybody, whatever the stage: they are all over the map.
+            let filled = STAGES[ten].allowance() / STAGES[stage].allowance();
+            let busy = 0.25 * STAGES[ten].every as f32 / STAGES[stage].every as f32;
+            let merge = 0.18 * beat(ten) as f32 / beat(stage) as f32;
             let bad = second % 10 < 2;
             stages.second(Second {
                 pass: if bad { (busy * 1.9).max(0.87) } else { busy },
                 late: if bad { 0.13 } else { 0.0 },
                 merge: if bad { 1.3 } else { merge },
+                filled,
+                ..Second::default()
             });
-            sent += 20 / STAGES[stages.stage()].every;
+            sent += STAGES[stages.stage()].hz(30);
         }
-        assert!(sent as f32 / 600.0 > 19.0, "{} a second", sent as f32 / 600.0);
+        assert!(sent / 600.0 > 19.0, "{} a second", sent / 600.0);
     }
 
     /// Merges that really take too long: they get rarer, once, and that is all.
@@ -272,10 +382,11 @@ mod tests {
     fn long_merges_lower_the_rate_only_as_far_as_it_helps() {
         let mut stages = Stages::default();
         for _ in 0..300 {
-            let merge = 1.4 / beat(stages.stage()) as f32;
-            stages.second(Second { pass: 0.1, late: 0.0, merge });
+            // 70 ms each.
+            let merge = 4.2 / beat(stages.stage()) as f32;
+            stages.second(Second { pass: 0.1, merge, ..Second::default() });
         }
-        assert_eq!(stages.stage(), 2);
+        assert_eq!(STAGES[stages.stage()].hz(30), 10.0);
     }
 
     #[test]

@@ -41,8 +41,14 @@ impl Ready {
         }
     }
 
-    /// This bot has a new socket. The system forgets a closed one by itself.
+    /// This bot is new or has a new socket. The system forgets a closed one by
+    /// itself.
     pub fn add(&mut self, index: usize, socket: &UdpSocket) {
+        if index >= self.flags.len() {
+            self.flags.resize(index + 1, cfg!(not(target_os = "linux")));
+            #[cfg(target_os = "linux")]
+            self.events.resize(index + 1, libc::epoll_event { events: 0, u64: 0 });
+        }
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::AsRawFd;

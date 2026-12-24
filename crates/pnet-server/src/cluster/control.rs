@@ -8,6 +8,7 @@
 
 use super::*;
 use crate::admin::{log_cursor, Overview, Realm};
+use crate::extensions::mapkit::{MapConfig, Spot};
 use crate::extensions::{rights, AdminPlayer, NPC_ENGAGE_EVENT, VEHICLE_DAMAGE_EVENT, VEHICLE_REMOVE_EVENT};
 use crate::protocol::{ClientEvent, WorldEvent, WorldSnapshot};
 use crate::lines::LogLine;
@@ -101,6 +102,7 @@ pub(super) struct ControlConfig {
     /// Comma-separated player names with the admin menu.
     pub admins: String,
     pub audit_log: Option<PathBuf>,
+    pub map: MapConfig,
 }
 
 enum Job {
@@ -276,6 +278,18 @@ pub(super) fn zone_script_event(name: &[u8]) -> bool {
         || name == NPC_ENGAGE_EVENT.as_bytes()
 }
 
+fn spot_of(player: &PlayerState) -> Spot {
+    Spot {
+        id: player.id,
+        position: proto_vec(player.position),
+        velocity: proto_vec(player.velocity),
+        yaw: player.yaw,
+        vehicle: player.vehicle_id,
+        seat: player.seat,
+        dead: player.health <= 0.0,
+    }
+}
+
 /// All zones as one world for the extensions.
 struct ClusterWorld(Arc<ClusterBackend>);
 
@@ -323,6 +337,18 @@ impl World for ClusterWorld {
                 flags: 0,
             }),
         }
+    }
+
+    fn spots(&self, each: &mut dyn FnMut(Spot)) {
+        if let Some(view) = self.0.merged_view() {
+            for player in &view.raw.players {
+                each(spot_of(player));
+            }
+        }
+    }
+
+    fn spot(&self, id: u64) -> Option<Spot> {
+        self.0.merged_view()?.player(id).map(spot_of)
     }
 
     fn kick(&mut self, player: u64, reason: &str) {
@@ -663,6 +689,7 @@ pub(super) fn spawn_control(backend: std::sync::Weak<ClusterBackend>) -> Option<
                     pvp: config.pvp,
                     looks_by_interest: true,
                     audit_log: config.audit_log,
+                    map: config.map,
                 });
                 let mut world = ClusterWorld(shared.clone());
                 let outs = ext.start_resources(&mut world);

@@ -23,6 +23,10 @@ use crate::protocol::{
     MAX_SCRIPT_EVENT_NAME, MAX_SCRIPT_PAYLOAD, RESOURCE_CHUNK_BYTES,
 };
 
+#[path = "mapkit.rs"]
+pub mod mapkit;
+use mapkit::{MapCall, MapKit, MapNews, Spot, MAP_EVENT};
+
 /// The admin menu's request event (Eagle Eye, admins only). Its payload is a
 /// JSON array `[request_id, "op", ...args]`; the answer goes only to the
 /// sender as `ADMIN_REPLY_EVENT`: `{"id":N,"ok":true,"data":...}` or
@@ -118,6 +122,22 @@ pub trait World {
     /// `player` for one of them.
     fn players(&self) -> Vec<WorldPlayer>;
     fn player(&self, id: u64) -> Option<WorldPlayer>;
+    /// Where everybody is and what they sit in, for the map: no names, no
+    /// rights, so it is cheap for a full server too.
+    fn spots(&self, each: &mut dyn FnMut(Spot)) {
+        for player in self.players() {
+            each(Spot { id: player.id, position: player.position, ..Spot::default() });
+        }
+    }
+    fn spot(&self, id: u64) -> Option<Spot> {
+        let mut found = None;
+        self.spots(&mut |spot| {
+            if spot.id == id {
+                found = Some(spot);
+            }
+        });
+        found
+    }
     fn kick(&mut self, player: u64, reason: &str);
     /// The player's own game deleted a vehicle it had claimed.
     fn discard_vehicle(&mut self, _player: u64, _vehicle: u64) -> Result<(), &'static str> {
@@ -249,6 +269,8 @@ pub struct ExtConfig {
     pub looks_by_interest: bool,
     /// What admins do in the game is written here too.
     pub audit_log: Option<PathBuf>,
+    /// Markers of players and who sees them.
+    pub map: mapkit::MapConfig,
 }
 
 impl Default for ExtConfig {
@@ -260,6 +282,7 @@ impl Default for ExtConfig {
             pvp: true,
             looks_by_interest: false,
             audit_log: None,
+            map: mapkit::MapConfig::default(),
         }
     }
 }
@@ -452,6 +475,7 @@ struct ServerHost<'a> {
     commands_changed: bool,
     out: &'a mut Vec<Out>,
     kicks: &'a mut Vec<(u64, String)>,
+    maps: &'a mut Vec<MapCall>,
     kvp: &'a mut KeyValues,
     appearances: &'a HashMap<u64, Appearance>,
 }
@@ -506,6 +530,8 @@ struct Reply {
     ran: bool,
     outs: Vec<Out>,
     kicks: Vec<(u64, String)>,
+    /// What the scripts want on the map.
+    maps: Vec<MapCall>,
     /// Sent when they may have changed.
     commands: Option<BTreeMap<String, CommandInfo>>,
     resources: Option<Vec<String>>,
@@ -535,6 +561,7 @@ struct Scripts {
     /// What posted jobs want sent or kicked, until the next `collect`.
     outs: Vec<Out>,
     kicks: Vec<(u64, String)>,
+    maps: Vec<MapCall>,
     refused: u64,
     refused_logged: Option<Instant>,
 }
@@ -564,6 +591,7 @@ impl Scripts {
             tick_job: None,
             outs: Vec::new(),
             kicks: Vec::new(),
+            maps: Vec::new(),
             refused: 0,
             refused_logged: None,
         }
@@ -646,6 +674,7 @@ impl Scripts {
                     self.note(&mut reply);
                     reply.outs = std::mem::take(&mut self.outs).into_iter().chain(reply.outs).collect();
                     self.kicks.append(&mut reply.kicks);
+                    self.maps.append(&mut reply.maps);
                     self.kick(world);
                     return reply;
                 }
@@ -687,6 +716,7 @@ impl Scripts {
                 self.note(&mut reply);
                 self.outs.append(&mut reply.outs);
                 self.kicks.append(&mut reply.kicks);
+                self.maps.append(&mut reply.maps);
             }
         }
     }
@@ -761,6 +791,7 @@ fn script_thread(rx: mpsc::Receiver<ToScripts>, link: WorldLink, data_dir: Optio
                 commands_changed: false,
                 out: &mut reply.outs,
                 kicks: &mut reply.kicks,
+                maps: &mut reply.maps,
                 kvp: &mut kvp,
                 appearances: &appearances,
             };
@@ -769,12 +800,14 @@ fn script_thread(rx: mpsc::Receiver<ToScripts>, link: WorldLink, data_dir: Optio
                 Request::Stop(name) => {
                     runtime.stop(&mut host, &name);
                     host.close_ui(&name);
+                    host.maps.push(MapCall::Remove { resource: name, id: None });
                 }
                 Request::StopAll => {
                     let names = runtime.resource_names();
                     runtime.stop_all(&mut host);
                     for name in names {
                         host.close_ui(&name);
+                        host.maps.push(MapCall::Remove { resource: name, id: None });
                     }
                 }
                 Request::Emit(event, args) => reply.keep = runtime.emit(&mut host, &event, &args),
@@ -811,6 +844,7 @@ pub const SERVER_FUNCTIONS: &[&str] = &[
     "kvpSet",
     "kvpDelete",
     "__ui",
+    "__map",
 ];
 
 /// The script event that carries a panel to a game, and what the player did in
@@ -1022,6 +1056,47 @@ impl Host for ServerHost<'_> {
                 self.send_ui(resource, target, &call);
                 Ok(Value::Null)
             }
+            // `map.marker`, `marker:set`, `marker:remove`, `map.clear` and
+            // `map.destination` (docs/MAP.md): op, then its arguments.
+            "__map" => match arg_text(args, 0).as_str() {
+                "add" => {
+                    let def = mapkit::check_marker(args.get(1).unwrap_or(&Value::Null), true)?;
+                    let id = mapkit::next_id();
+                    self.maps.push(MapCall::Add { id, resource: resource.to_string(), def });
+                    Ok(Value::from(id))
+                }
+                "set" => {
+                    let id = arg_u64(args, 1).ok_or("map: marker:set needs its id")? as u32;
+                    let def = mapkit::check_marker(args.get(2).unwrap_or(&Value::Null), false)?;
+                    self.maps.push(MapCall::Change { id, resource: resource.to_string(), def });
+                    Ok(Value::Null)
+                }
+                "remove" => {
+                    let id = arg_u64(args, 1).ok_or("map: which marker?")? as u32;
+                    self.maps.push(MapCall::Remove { resource: resource.to_string(), id: Some(id) });
+                    Ok(Value::Null)
+                }
+                "clear" => {
+                    self.maps.push(MapCall::Remove { resource: resource.to_string(), id: None });
+                    Ok(Value::Null)
+                }
+                "destination" => {
+                    let player = arg_u64(args, 1).ok_or("map.destination expects (player, x, y, z) or (player)")?;
+                    let at = match args.get(2) {
+                        None | Some(Value::Null) => None,
+                        Some(_) => {
+                            let part = |i: usize| args.get(i).and_then(Value::as_f64).filter(|v| v.is_finite()).map(|v| v as f32);
+                            match (part(2), part(3)) {
+                                (Some(x), Some(y)) => Some(Vec3::new(x, y, part(4).unwrap_or(0.0))),
+                                _ => return Err("map.destination expects (player, x, y, z) or (player)".into()),
+                            }
+                        }
+                    };
+                    self.maps.push(MapCall::Destination { player, at, by: resource.to_string() });
+                    Ok(Value::Null)
+                }
+                other => Err(format!("map: no {other:?}")),
+            },
             "kvpDelete" => {
                 self.kvp.set(resource, &arg_text(args, 0), Value::Null);
                 Ok(Value::Null)
@@ -1067,6 +1142,7 @@ pub struct Extensions {
     limits: Limits,
     scripts: Scripts,
     resources: Vec<LoadedResource>,
+    map: MapKit,
     pub stats: ExtStats,
 }
 
@@ -1085,6 +1161,7 @@ pub struct ExtStats {
     /// bad arguments, over the rate limit).
     pub admin_requests: u64,
     pub admin_refused: u64,
+    pub map: mapkit::MapStats,
 }
 
 impl Extensions {
@@ -1097,7 +1174,13 @@ impl Extensions {
             .unwrap_or_default();
         info!(target: "ext", "{} stored appearance(s); player damage {}", stored.len(), if config.pvp { "on" } else { "off" });
         let scripts = Scripts::new(config.resource_data_dir.clone());
+        info!(
+            target: "ext",
+            "map: players' markers {:?}, {} each; players on the map {}",
+            config.map.markers, config.map.each, if config.map.players { "on" } else { "off" }
+        );
         Self {
+            map: MapKit::new(config.map.clone()),
             config,
             appearances: HashMap::new(),
             stored,
@@ -1266,6 +1349,7 @@ impl Extensions {
         let name = self.names.remove(&player).unwrap_or_default();
         self.appearances.remove(&player);
         self.limits.forget(player);
+        self.map.left(player);
         self.scripts.tell(ToScripts::Left(player));
         self.scripts
             .post(Request::Emit("playerDropped".into(), vec![Value::from(player), Value::from(name)]));
@@ -1300,6 +1384,10 @@ impl Extensions {
             }
             ClientMessage::ScriptEvent { name, payload } if name == ADMIN_EVENT => {
                 self.admin_request(world, player, payload, &mut out);
+                true
+            }
+            ClientMessage::ScriptEvent { name, payload } if name == MAP_EVENT => {
+                self.map.request(world, player, payload, &mut out);
                 true
             }
             ClientMessage::ScriptEvent { name, payload } => {
@@ -2094,7 +2182,27 @@ impl Extensions {
     /// their timers and ticks; saves appearances and script data every few
     /// seconds when something changed.
     pub fn tick(&mut self, world: &mut dyn World) -> Vec<Out> {
-        let out = self.scripts.collect(world);
+        let mut out = self.scripts.collect(world);
+        for call in std::mem::take(&mut self.scripts.maps) {
+            self.map.script(call, &mut out);
+        }
+        self.map.tick(world, &mut out);
+        for news in self.map.take_news() {
+            let (event, args) = match news {
+                MapNews::Placed(player, marker) => ("markerPlaced", vec![Value::from(player), marker]),
+                MapNews::Removed(player, id) => ("markerRemoved", vec![Value::from(player), Value::from(id)]),
+                MapNews::Destination(player, vehicle, at) => (
+                    "destinationSet",
+                    vec![
+                        Value::from(player),
+                        Value::from(vehicle),
+                        at.map_or(Value::Null, |at| serde_json::json!({"x": at.x, "y": at.y, "z": at.z})),
+                    ],
+                ),
+            };
+            self.scripts.post(Request::Emit(event.into(), args));
+        }
+        self.stats.map = self.map.stats();
         self.scripts.post_tick();
         if self.last_save.elapsed() >= SAVE_EVERY {
             self.last_save = Instant::now();

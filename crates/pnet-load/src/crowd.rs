@@ -247,7 +247,7 @@ impl CrowdBot {
                 claim: self.index as u32 + 1,
                 model: CAR_MODEL,
                 position: pose.position,
-                rotation: upright(pose.yaw),
+                rotation: crate::upright(pose.yaw),
                 seat: 0,
                 npc: 0,
             });
@@ -340,7 +340,7 @@ impl CrowdBot {
                 seq: self.vehicle_seq,
                 vehicle_id: self.vehicle_id,
                 position: pose.position,
-                rotation: upright(pose.yaw),
+                rotation: crate::upright(pose.yaw),
                 velocity: pose.velocity,
                 health: 1000.0,
                 doors: 0,
@@ -350,15 +350,6 @@ impl CrowdBot {
             });
             client.send_raw_data(KIND_APP8, &encode(&vehicle));
         }
-    }
-}
-
-fn upright(yaw: f32) -> game::Quat {
-    game::Quat {
-        x: 0.0,
-        y: 0.0,
-        z: (yaw / 2.0).sin(),
-        w: (yaw / 2.0).cos(),
     }
 }
 

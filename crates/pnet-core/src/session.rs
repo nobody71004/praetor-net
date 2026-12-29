@@ -89,6 +89,8 @@ pub struct Session {
     pub state10: Option<Box<StateEncoder>>,
     /// Set when the client joined with the protocol 11 state wire.
     pub state11: Option<crate::proto11::CellSession>,
+    /// For the states he sends packed.
+    pub moves: crate::moves::MovesReader,
     /// Pending source-address validation. The old address stays authoritative
     /// until the challenge is answered.
     pub path_candidate: Option<PathCandidate>,
@@ -156,6 +158,7 @@ impl Session {
             force_keyframe: false,
             state10: None,
             state11: None,
+            moves: Default::default(),
             path_candidate: None,
             priority_enabled: false,
             interest: None,

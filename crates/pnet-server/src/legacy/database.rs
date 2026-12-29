@@ -14,6 +14,7 @@ use anyhow::{bail, Context, Result};
 use mysql::prelude::*;
 use mysql::{Opts, Pool};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 #[cfg(test)]
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::info;
@@ -184,6 +185,19 @@ pub struct CharacterSave {
     pub saved_ms: u64,
 }
 
+/// What became of a character that was to be saved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Saved {
+    /// The database holds these values: written now, or the same ones already.
+    Stored,
+    /// It holds a newer state of this character, which another server or zone wrote.
+    Newer,
+    /// Another character has the name (of this account, or of none). Nothing was kept.
+    NameTaken(Option<u64>),
+    /// Nothing was kept, and neither of these is why.
+    Refused,
+}
+
 /// The 13 selected columns. A struct is used because mysql implements
 /// `FromRow` for tuples only up to 12 values. Field order matches the SELECT.
 #[derive(mysql::prelude::FromRow)]
@@ -347,10 +361,28 @@ impl Database {
     /// legacy row that happens to hold the same name, and from replacing newer
     /// values that another server wrote. `last_seen_ms` is set last: every line
     /// above it compares with the old value.
-    pub fn save(&self, save: &CharacterSave) -> Result<bool> {
+    pub fn save(&self, save: &CharacterSave) -> Result<Saved> {
         let mut conn = self.pool.get_conn()?;
         conn.exec_drop(upsert_characters(1), character_values(std::slice::from_ref(save)))?;
-        Ok(conn.affected_rows() > 0)
+        if conn.affected_rows() > 0 {
+            return Ok(Saved::Stored);
+        }
+        // No row was changed. The database says the same for a row that holds
+        // exactly these values already: the zones of a cluster save what they
+        // have just loaded, all in the same moment.
+        let stored: Option<u64> =
+            conn.exec_first("SELECT last_seen_ms FROM characters WHERE account_id = ?", (save.account_id,))?;
+        match stored {
+            Some(at) if at > save.saved_ms => return Ok(Saved::Newer),
+            Some(at) if at == save.saved_ms => return Ok(Saved::Stored),
+            _ => {}
+        }
+        let holder: Option<Option<u64>> =
+            conn.exec_first("SELECT account_id FROM characters WHERE name_key = ?", (save.name.trim().to_lowercase(),))?;
+        Ok(match holder {
+            Some(account) if account != Some(save.account_id) => Saved::NameTaken(account),
+            _ => Saved::Refused,
+        })
     }
 
     /// Many characters in one transaction: one commit (one disk flush) for a
@@ -386,6 +418,16 @@ impl Database {
             (),
         )?;
         Ok(rows.into_iter().map(CharacterDbRow::into_row).collect())
+    }
+
+    /// The accounts that the owners of the account service have closed. None: this database is older than that service.
+    pub fn suspended_accounts(&self) -> Result<Option<HashSet<u64>>> {
+        let mut conn = self.pool.get_conn()?;
+        match conn.query("SELECT id FROM accounts WHERE suspended_ms > 0") {
+            Ok(rows) => Ok(Some(rows.into_iter().collect())),
+            Err(mysql::Error::MySqlError(error)) if error.code == 1054 => Ok(None),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Characters that some server wrote in the last `seconds`, by the clock of
@@ -859,7 +901,7 @@ mod tests {
                 saved_ms: now_ms(),
             })
             .expect("save test character");
-        assert!(saved);
+        assert_eq!(saved, Saved::Stored);
 
         let rows = database.load_all_characters().expect("load characters");
         let reloaded = rows
@@ -876,7 +918,7 @@ mod tests {
 
         // A missing row is recreated by the next save from memory.
         database.delete_character_for_test(account.id);
-        assert!(database
+        let recreated = database
             .save(&CharacterSave {
                 account_id: account.id,
                 name: name.clone(),
@@ -890,7 +932,8 @@ mod tests {
                 armor: 30.0,
                 saved_ms: now_ms(),
             })
-            .expect("recreate test character"));
+            .expect("recreate test character");
+        assert_eq!(recreated, Saved::Stored);
         let rows = database.load_all_characters().expect("load characters");
         let recreated = rows
             .iter()
@@ -939,10 +982,12 @@ mod tests {
             armor: 0.0,
             saved_ms: 2_000,
         };
-        database.save(&save).expect("first save");
+        assert_eq!(database.save(&save).expect("first save"), Saved::Stored);
+        // The zones of a cluster load a character together and save it together: the same values once more are no loss.
+        assert_eq!(database.save(&save).expect("the same once more"), Saved::Stored);
         save.balance = 900;
         save.saved_ms = 1_000;
-        database.save(&save).expect("a late save of older values");
+        assert_eq!(database.save(&save).expect("a late save of older values"), Saved::Newer);
         let row = |database: &Database| {
             database
                 .load_character_for_account(account.id)
@@ -952,7 +997,11 @@ mod tests {
         assert_eq!((row(&database).balance, row(&database).last_seen_ms), (500, 2_000));
         save.balance = 700;
         save.saved_ms = 3_000;
-        database.save(&save).expect("a newer save");
+        assert_eq!(database.save(&save).expect("a newer save"), Saved::Stored);
+        let mut thief = save.clone();
+        thief.account_id = account.id + 500_000;
+        thief.saved_ms = 9_000;
+        assert_eq!(database.save(&thief).expect("the name of another account"), Saved::NameTaken(Some(account.id)));
         assert_eq!((row(&database).balance, row(&database).last_seen_ms), (700, 3_000));
         // Read by the time of writing, not by the age of the values.
         assert!(database

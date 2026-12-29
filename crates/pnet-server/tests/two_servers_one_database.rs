@@ -212,7 +212,8 @@ fn an_account_moves_between_two_servers_with_its_money() {
     let two = Shard::start(&dir, "Two", &database);
 
     // The sign-up goes to the first server only, after both have started.
-    let stamp = std::process::id();
+    // Not the process number: the database stays, and the numbers come round.
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() % 10_000_000;
     let login = format!("two{stamp}");
     let player = format!("Two{stamp}");
     let answer = one.http(

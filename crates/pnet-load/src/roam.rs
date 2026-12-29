@@ -20,6 +20,9 @@
 //! stream of border crossings with cars and their drivers.
 
 use std::f32::consts::{PI, TAU};
+use std::fs::File;
+use std::io::{LineWriter, Write};
+use std::sync::Mutex;
 
 use pnet_core::client::{Client, ClientEvent};
 use pnet_core::game_protocol as game;
@@ -66,6 +69,20 @@ pub struct RoamConfig {
     pub crowd_on_foot: bool,
     /// Least time between two states of one kind (`--rate`).
     pub least_ms: u64,
+    /// Every state that a bot sends, a line each (`--trace`): what really
+    /// happened, for a test that looks at what somebody else's game shows.
+    pub trace: Option<Mutex<LineWriter<File>>>,
+}
+
+impl RoamConfig {
+    /// `kind id milliseconds x y z vx vy`: when by the clock of this machine.
+    fn note(&self, kind: char, id: u64, stamp: u32, at: game::Vec3, velocity: [f32; 2]) {
+        if let Some(trace) = &self.trace {
+            let ms = pace::STAMP_EPOCH_MS + f64::from(stamp) * pace::STAMP_UNIT_MS;
+            let mut out = trace.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let _ = writeln!(out, "{kind} {id} {ms:.0} {:.4} {:.4} {:.4} {:.4} {:.4}", at.x, at.y, at.z, velocity[0], velocity[1]);
+        }
+    }
 }
 
 /// The game counts a person's place at his hips and a car's at its middle.
@@ -150,15 +167,6 @@ fn wrap_angle(mut a: f32) -> f32 {
 /// is the heading `angle - 90°`.
 fn heading(angle: f32) -> f32 {
     wrap_angle(angle - PI / 2.0)
-}
-
-fn upright(yaw: f32) -> game::Quat {
-    game::Quat {
-        x: 0.0,
-        y: 0.0,
-        z: (yaw / 2.0).sin(),
-        w: (yaw / 2.0).cos(),
-    }
 }
 
 impl RoamBot {
@@ -401,7 +409,7 @@ impl RoamBot {
                         self.pos[1],
                         cfg.height_at(self.pos[0], self.pos[1]) - CAR_BELOW_PERSON_M,
                     ),
-                    rotation: upright(heading(self.yaw)),
+                    rotation: crate::upright(heading(self.yaw)),
                     seat: 0,
                     npc: 0,
                 });
@@ -522,6 +530,7 @@ impl RoamBot {
         };
         if self.pace.player(&player, need) {
             self.seq = seq;
+            cfg.note('p', client.player_id, seq, player.position, velocity);
             client.send_game_player(&player);
         }
         if driving {
@@ -532,7 +541,7 @@ impl RoamBot {
                 seq,
                 vehicle_id: self.vehicle_id,
                 position,
-                rotation: upright(heading(self.yaw)),
+                rotation: crate::upright(heading(self.yaw)),
                 velocity: velocity3,
                 health: 1000.0,
                 doors: 0,
@@ -544,6 +553,7 @@ impl RoamBot {
                 return;
             }
             self.vehicle_seq = seq;
+            cfg.note('v', vehicle.vehicle_id, seq, vehicle.position, velocity);
             if let Ok(body) = game::encode(&game::ClientMessage::Vehicle(vehicle)) {
                 client.send_raw_data(KIND_APP8, &body);
                 self.vehicle_inputs += 1;
@@ -570,6 +580,7 @@ mod tests {
             crowd_radius: CROWD_RADIUS_M,
             crowd_on_foot: false,
             least_ms: 25,
+            trace: None,
         }
     }
 

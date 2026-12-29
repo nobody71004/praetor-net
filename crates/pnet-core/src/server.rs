@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::game_backend::{AppFrame, GameBackend, JOIN_PENDING};
 use crate::inbox::{Inbox, Packet};
+use crate::moves;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -292,6 +293,8 @@ pub struct HeartbeatConfig {
     /// Base64 of server.pub, so a launcher can pin this shard without a
     /// hand-copied key file.
     pub public_key: String,
+    /// Whether players sign in with their account: "none", "optional" or "required".
+    pub sign_in: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
@@ -1221,6 +1224,7 @@ impl Server {
             }
             if now >= self.next_house_ms {
                 self.housekeeping(now);
+                self.cfg.throttle.by_itself(self.live_sessions);
                 self.next_house_ms = now + 1000;
             }
             if now >= self.next_status_ms {
@@ -2000,6 +2004,22 @@ impl Server {
                                     }
                                 }
                             }
+                        }
+                        moves::KIND_MOVES12 => {
+                            // The messages in it go the way they always went.
+                            if self.backend.is_none() {
+                                return;
+                            }
+                            let Some(messages) = session.moves.read(&body[1..]) else {
+                                session.violations += 1;
+                                self.counters.violations += 1;
+                                return;
+                            };
+                            session.inputs += 1;
+                            self.counters.inputs += 1;
+                            ready.extend(messages.iter().filter_map(|message| {
+                                Some((proto::KIND_APP8, proto8::encode(message).ok()?))
+                            }));
                         }
                         proto::KIND_APP8 => {
                             // Voice and other protocol-8 app messages may arrive
@@ -3218,8 +3238,12 @@ impl Server {
                 player_radius: self.cfg.state_limits.player_radius,
                 vehicle_radius: self.cfg.state_limits.vehicle_radius,
                 bytes: stage.view_bytes as usize,
+                thin: stage.thin(),
+                ..CellView::default()
             },
             every: stage.every,
+            // A stage with fewer of them than usual is held by the turns.
+            hz: stage.hz(self.cfg.snapshot_hz).max(f64::from(self.cfg.snapshot_hz)),
             interval: stage.interval_ms(self.cfg.snapshot_hz),
             number: self.pass_number,
             turns,
@@ -3540,6 +3564,8 @@ struct Pass<'a> {
     cells: Option<&'a CellFrame>,
     view: CellView,
     every: u32,
+    /// Snapshots a second for a line that carries them all.
+    hz: f64,
     interval: u64,
     /// The last turn that this pass covers, how many it covers, and whether one
     /// of them is for the protocols before 11.
@@ -3561,6 +3587,7 @@ fn send_chunk(pass: &Pass, sessions: &mut [(u32, &mut Session)], worker: &mut Wo
         cells,
         view,
         every,
+        hz,
         interval,
         number,
         turns,
@@ -3710,6 +3737,7 @@ fn send_chunk(pass: &Pass, sessions: &mut [(u32, &mut Session)], worker: &mut Wo
                 };
                 let mut result = Ok(0usize);
                 let mut sent = None;
+                session.flow.set_base_hz(hz);
                 if state.is_turn(frame, number, turns, session.player_id, every) && session.flow.try_snapshot(now) {
                     let player = session.player_id;
                     let view = CellView {
@@ -4106,6 +4134,7 @@ fn heartbeat_once(heartbeat: &HeartbeatConfig, players: u32, max_players: u32) -
         "maxPlayers": max_players,
         "transport": heartbeat.transport,
         "pnetPublicKey": heartbeat.public_key,
+        "signIn": heartbeat.sign_in,
     })
     .to_string();
     let endpoint = format!("{url}/v1/servers/heartbeat");
@@ -4378,6 +4407,7 @@ mod tests {
             String::from_utf8_lossy(&request).to_string()
         });
         let heartbeat = HeartbeatConfig {
+            sign_in: "optional".into(),
             master_url: format!("http://{address}/leonidamp"),
             token: String::new(),
             address: Some("203.0.113.7:49251".into()),

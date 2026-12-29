@@ -4,6 +4,10 @@
 //! round, stops, stays `HOLD` more, gets out and walks off for good. Every
 //! change of the seats, as the server reports them, is printed with its time:
 //! what the passenger's game does after that has to settle.
+//!
+//! With `--mirror` it stays where it is, and its car wears what the car of the
+//! same model wears that the player drives, preset and parts:
+//! his game has to make the copy of this car the same as his own.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -31,22 +35,13 @@ enum Step {
     Gone,
 }
 
-fn upright(yaw: f32) -> game::Quat {
-    let (sin, cos) = (yaw / 2.0).sin_cos();
-    game::Quat {
-        x: 0.0,
-        y: 0.0,
-        z: sin,
-        w: cos,
-    }
-}
-
 pub fn run(
     server: std::net::SocketAddr,
     public_key: &Path,
     at: [f32; 2],
     height: f32,
     model: u64,
+    mirror: bool,
     seconds: u64,
 ) -> Result<()> {
     let key = pnet_core::crypto::load_public(public_key)?;
@@ -60,6 +55,15 @@ pub fn run(
     let mut seats = String::from("nobody");
     let mut last = Instant::now();
     let mut welcomed = false;
+    let mut asked = Instant::now();
+    let mut wears = String::new();
+    let script_event = |name: &str, payload: String| {
+        game::encode(&game::ClientMessage::ScriptEvent {
+            name: name.into(),
+            payload,
+        })
+        .unwrap_or_default()
+    };
     while start.elapsed() < Duration::from_secs(seconds) {
         for event in client.tick(start.elapsed().as_millis() as u64) {
             match event {
@@ -73,7 +77,19 @@ pub fn run(
                     anyhow::bail!("the taxi lost its server: {reason}");
                 }
                 ClientEvent::App { kind, data } if kind == KIND_APP8 => {
-                    if let Some(game::ServerMessage::Event(event)) = pnet_core::proto8::decode_server(&data) {
+                    let message = pnet_core::proto8::decode_server(&data);
+                    if let Some(game::ServerMessage::ScriptEvent { name, payload }) = &message {
+                        let look = serde_json::from_str::<(u64, String)>(payload).ok().filter(|(vehicle, look)| *vehicle != car && !look.is_empty());
+                        if let Some((vehicle, look)) = look.filter(|_| mirror && name == "leonida:vehicle:look" && car != 0) {
+                            if look != wears {
+                                let (head, parts) = look.split_at(look.len().min(18));
+                                say(format!("vehicle {vehicle} wears {head} and {} parts: mine too", parts.len() / 4));
+                                client.send_raw_reliable(KIND_APP8, &script_event("leonida:vehicle:look", format!("[{car},\"{look}\"]")));
+                                wears = look;
+                            }
+                        }
+                    }
+                    if let Some(game::ServerMessage::Event(event)) = message {
                         match event {
                             game::WorldEvent::VehicleClaimed { vehicle_id, .. } => {
                                 car = vehicle_id;
@@ -90,6 +106,14 @@ pub fn run(
                 }
                 ClientEvent::State { state, .. } if car != 0 => {
                     let snapshot = state.to_snapshot();
+                    if mirror && asked.elapsed() > Duration::from_secs(1) {
+                        asked = Instant::now();
+                        let others: Vec<String> =
+                            snapshot.vehicles.iter().filter(|v| v.id != car && v.model == model).take(40).map(|v| v.id.to_string()).collect();
+                        if !others.is_empty() {
+                            client.send_raw_reliable(KIND_APP8, &script_event("leonida:vehicle:looks", format!("[{}]", others.join(","))));
+                        }
+                    }
                     let Some(vehicle) = snapshot.vehicles.iter().find(|v| v.id == car) else {
                         continue;
                     };
@@ -105,7 +129,7 @@ pub fn run(
                         seats = now;
                     }
                     let passenger = vehicle.occupants.iter().any(|o| o.player != client.player_id);
-                    if step == Step::Wait && passenger {
+                    if step == Step::Wait && passenger && !mirror {
                         say("a passenger is in; driving a round".into());
                         (step, since) = (Step::Drive, Instant::now());
                     }
@@ -127,7 +151,7 @@ pub fn run(
                         claim: 1,
                         model,
                         position: game::Vec3::new(pos[0], pos[1], height),
-                        rotation: upright(yaw),
+                        rotation: crate::upright(yaw),
                         seat: 0,
                         npc: 0,
                     });
@@ -184,7 +208,7 @@ pub fn run(
                     seq: vehicle_seq,
                     vehicle_id: car,
                     position,
-                    rotation: upright(yaw),
+                    rotation: crate::upright(yaw),
                     velocity,
                     health: 1000.0,
                     doors: 0,

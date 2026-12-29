@@ -9,11 +9,11 @@ use crate::database::{CharacterRow, Database};
 use crate::lines::LogLine;
 use crate::protocol::{Vec3, VehicleSnapshot, WorldSnapshot};
 use crate::roster::{self, Access};
-use crate::state::{AdminEntry, CompanionChatEntry, Core, PlayerAdminView};
+use crate::state::{AdminEntry, CompanionChatEntry, Core, NamePolicy, PlayerAdminView};
 use parking_lot::Mutex;
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{create_dir_all, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
@@ -61,7 +61,9 @@ pub fn start_realm(
     auth_db: Option<Database>,
     session_cache: Option<Arc<Mutex<auth::SessionCache>>>,
 ) -> std::io::Result<thread::JoinHandle<()>> {
-    let server = Server::http(format!("{}:{}", config.bind, config.port))
+    // A connection keeps a thread while it is open; the pages that wait for news hold theirs for a while.
+    let threads = tiny_http::PoolConfig { max_threads: 512, max_queue: 1024, ..Default::default() };
+    let server = Server::http_with_pool(format!("{}:{}", config.bind, config.port), threads)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::AddrInUse, e.to_string()))?;
     tracing::info!(
         "admin API listening on http://{}:{} (loopback/bearer-token)",
@@ -88,6 +90,9 @@ pub fn start_realm(
         }
     }))
 }
+
+/// Names of each kind that `/v1/joins` lists.
+const NAMES_SHOWN: usize = 500;
 
 /// Numbers for `/v1/health` and `/v1/status`.
 #[derive(Default)]
@@ -125,6 +130,10 @@ pub trait Realm: Send + Sync {
     fn ban(&self, player_id: u64) -> Result<bool, String>;
     fn allow(&self, name: &str) -> bool;
     fn block(&self, name: &str) -> bool;
+    /// Takes a ban or a block back.
+    fn lift(&self, name: &str) -> bool;
+    /// Who is let in and who is not.
+    fn policy(&self) -> NamePolicy;
     fn set_allowlist(&self, on: bool);
     fn spawn_vehicle(&self, model: u64, at: Vec3) -> Option<VehicleSnapshot>;
     fn grant(&self, player_id: u64, amount: i64) -> bool;
@@ -222,6 +231,14 @@ impl Realm for LocalRealm {
 
     fn block(&self, name: &str) -> bool {
         self.core.lock().admin_block(name)
+    }
+
+    fn lift(&self, name: &str) -> bool {
+        self.core.lock().admin_lift(name)
+    }
+
+    fn policy(&self) -> NamePolicy {
+        self.core.lock().policy().clone()
     }
 
     fn set_allowlist(&self, on: bool) {
@@ -592,6 +609,20 @@ mod tests {
     }
 
     #[test]
+    fn a_cookie_only_counts_on_our_own_pages() {
+        let cookies = Some("theme=dark; __Host-lmp=abc; x=y");
+        let of = |authorization, cookies, ours, site| session_of(authorization, cookies, ours, site);
+        assert_eq!(of(None, cookies, Some("web"), Some("same-origin")).as_deref(), Some("abc"));
+        assert_eq!(of(None, cookies, Some("web"), None).as_deref(), Some("abc"));
+        assert_eq!(of(Some("Bearer t"), cookies, None, Some("cross-site")).as_deref(), Some("t"));
+        assert_eq!(of(None, cookies, None, Some("same-origin")), None);
+        assert_eq!(of(None, cookies, Some(""), None), None);
+        assert_eq!(of(None, cookies, Some("web"), Some("cross-site")), None);
+        assert_eq!(of(None, Some("other=abc; __Host-lmp="), Some("web"), None), None);
+        assert_eq!(of(Some("Basic x"), None, Some("web"), None), None);
+    }
+
+    #[test]
     fn owner_matches_the_account_username_only() {
         let owners = vec!["Undisclosedstoner710".to_string()];
         assert!(is_owner(&identity("undisclosedstoner710", "Someone Else"), &owners));
@@ -747,14 +778,21 @@ fn admin_route(
     if *method == Method::Get {
         match path {
             "/v1/joins" => {
-                let now = realm.overview();
+                let policy = realm.policy();
+                let some = |names: &BTreeSet<String>| names.iter().take(NAMES_SHOWN).cloned().collect::<Vec<_>>();
                 return (
                     200,
                     json!({
                         "ok": true,
-                        "allowlist_only": now.allowlist_only,
-                        "allowed": now.allowed,
-                        "blocked": now.blocked,
+                        "allowlist_only": policy.allowlist_only,
+                        "allowed": policy.allowed.len(),
+                        "blocked": policy.blocked.len(),
+                        "banned": policy.banned.len(),
+                        "names": {
+                            "allowed": some(&policy.allowed),
+                            "blocked": some(&policy.blocked),
+                            "banned": some(&policy.banned),
+                        },
                     }),
                 );
             }
@@ -886,6 +924,14 @@ fn admin_route(
             } else {
                 (400, json!({ "ok": false, "error": "the server refused that name" }))
             };
+        }
+        if path == "/v1/joins/lift" {
+            let Some(name) = value.get("name").and_then(Value::as_str) else {
+                return (400, json!({ "ok": false, "error": "name required" }));
+            };
+            let lifted = realm.lift(name);
+            note("join_lift", name.to_string(), &reason_from(value));
+            return (200, json!({ "ok": true, "name": name, "lifted": lifted }));
         }
         if path == "/v1/joins/allowlist-mode" {
             let enabled = value
@@ -1612,13 +1658,32 @@ fn player_action_id(path: &str, action: &str) -> Option<u64> {
         .and_then(|id| id.parse::<u64>().ok())
 }
 
+/// The session behind a request: a bearer token, or the cookie of a page of leonidamp.org (docs/ACCOUNTS.md). A browser adds
+/// that cookie to every request, also to one that a foreign page causes, so it only counts together with a header that a
+/// foreign page cannot send.
 fn bearer_token(request: &Request) -> Option<String> {
-    request
-        .headers()
-        .iter()
-        .find(|header| header.field.equiv("Authorization"))
-        .and_then(|header| header.value.as_str().strip_prefix("Bearer "))
-        .map(|token| token.trim().to_string())
+    let header = |name: &'static str| {
+        request
+            .headers()
+            .iter()
+            .find(|header| header.field.equiv(name))
+            .map(|header| header.value.as_str().trim())
+    };
+    session_of(header("Authorization"), header("Cookie"), header("X-LeonidaMP"), header("Sec-Fetch-Site"))
+}
+
+fn session_of(authorization: Option<&str>, cookies: Option<&str>, ours: Option<&str>, fetch_site: Option<&str>) -> Option<String> {
+    if let Some(token) = authorization.and_then(|value| value.strip_prefix("Bearer ")) {
+        return Some(token.trim().to_string()).filter(|token| !token.is_empty());
+    }
+    if ours.is_none_or(str::is_empty) || !fetch_site.is_none_or(|site| matches!(site, "same-origin" | "none")) {
+        return None;
+    }
+    cookies?
+        .split(';')
+        .filter_map(|cookie| cookie.trim().split_once('='))
+        .find(|(name, _)| matches!(*name, "__Host-lmp" | "lmp"))
+        .map(|(_, token)| token.to_string())
         .filter(|token| !token.is_empty())
 }
 

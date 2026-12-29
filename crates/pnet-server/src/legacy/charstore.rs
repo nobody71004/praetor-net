@@ -13,12 +13,12 @@
 //! and up to a thousand characters in one transaction. One writer with one
 //! commit per character took minutes for one round of saves.
 
-use crate::database::{CharacterSave, Database};
+use crate::database::{CharacterSave, Database, Saved};
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 const RETRY: Duration = Duration::from_secs(2);
 const WRITERS: usize = 4;
@@ -58,12 +58,21 @@ fn lock_pending(queue: &Queue) -> std::sync::MutexGuard<'_, Pending> {
 fn write(database: &Database, mut batch: Vec<CharacterSave>) -> Vec<CharacterSave> {
     if batch.len() <= SMALL {
         batch.retain(|save| match database.save(save) {
-            Ok(true) => false,
-            Ok(false) => {
+            Ok(Saved::Stored) => false,
+            Ok(Saved::Newer) => {
+                debug!("character {} (account {}): the database has a newer state", save.name, save.account_id);
+                false
+            }
+            Ok(Saved::NameTaken(holder)) => {
+                let whose = holder.map_or("a character without an account".to_string(), |id| format!("account {id}"));
                 warn!(
-                    "character save for {} (account {}) wrote no row; another row owns the name or is newer",
+                    "character save for {} (account {}) kept nothing: {whose} has the name",
                     save.name, save.account_id
                 );
+                false
+            }
+            Ok(Saved::Refused) => {
+                warn!("character save for {} (account {}) kept nothing", save.name, save.account_id);
                 false
             }
             Err(error) => {

@@ -1,0 +1,22 @@
+[package]
+name = "tiny_http"
+version = "0.12.4"
+authors = ["pierre.krieger1708@gmail.com", "Corey Farwell <coreyf@rwell.org>", "Danny Heijl <danny.heijl@telenet.be>"]
+description = "Low level HTTP server library: tiny-http 0.12 with the corrections of the maintained copy tiny_http_dh 0.12.4"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/dheijl/tiny-http-dh"
+edition = "2024"
+rust-version = "1.88"
+publish = false
+
+[features]
+default = ["log"]
+ssl-rustls = ["rustls", "zeroize"]
+
+[dependencies]
+ascii = "1.1"
+chunked_transfer = "1"
+httpdate = "1.0.3"
+log = { version = "0.4", optional = true }
+rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
+zeroize = { version = "1", optional = true }

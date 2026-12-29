@@ -85,9 +85,9 @@ pub const RESOURCE_CHUNK_BYTES: usize = 700;
 pub const MAX_CLIENT_SCRIPT_BYTES: usize = 1024 * 1024;
 
 /// Voice is 48 kHz mono, 20 ms per frame. The game adapter sends PCM to the
-/// local bridge; the bridge codes Opus for the GNS wire.
-pub const VOICE_SAMPLE_RATE: u32 = 48_000;
-pub const VOICE_FRAME_SAMPLES: usize = 960;
+/// local bridge; the bridge codes Opus for the wire.
+#[cfg(test)]
+const VOICE_FRAME_SAMPLES: usize = 960;
 pub const VOICE_MAX_PACKET_BYTES: usize = 512;
 pub const DEFAULT_VOICE_RANGE_METRES: f32 = 60.0;
 
@@ -665,10 +665,12 @@ pub fn fnv1a64(parts: &[&[u8]]) -> u64 {
     hash
 }
 
+#[cfg(test)]
 pub fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>, bincode::Error> {
     bincode::serialize(value)
 }
 
+#[cfg(test)]
 pub fn decode<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> Result<T, bincode::Error> {
     bincode::deserialize(bytes)
 }

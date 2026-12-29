@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
 use crate::protocol::{
-    fnv1a64, Appearance, ClientEvent, ClientMessage, DamageReport, ServerMessage, Vec3, VehicleSnapshot,
+    fnv1a64, Appearance, ClientEvent, ClientMessage, DamageReport, Quat, ServerMessage, Vec3, VehicleSnapshot,
     WorldEvent, WorldSnapshot, FLAG_DEAD, MAX_APPEARANCE_ITEMS, MAX_CLIENT_SCRIPT_BYTES, MAX_RESOURCE_NAME,
     MAX_SCRIPT_EVENT_NAME, MAX_SCRIPT_PAYLOAD, RESOURCE_CHUNK_BYTES,
 };
@@ -26,6 +26,9 @@ use crate::protocol::{
 #[path = "mapkit.rs"]
 pub mod mapkit;
 use mapkit::{MapCall, MapKit, MapNews, Spot, MAP_EVENT};
+#[path = "carlooks.rs"]
+pub mod carlooks;
+use carlooks::{CarLooks, VEHICLE_LOOKS_EVENT, VEHICLE_LOOK_EVENT};
 
 /// The admin menu's request event (Eagle Eye, admins only). Its payload is a
 /// JSON array `[request_id, "op", ...args]`; the answer goes only to the
@@ -38,6 +41,8 @@ pub const ADMIN_EVENT: &str = "leonida:admin";
 pub const ADMIN_REPLY_EVENT: &str = "leonida:admin:reply";
 /// `{"rights": bits, "changed": bool}` to one player: see `rights`.
 pub const ADMIN_RIGHTS_EVENT: &str = "leonida:admin:rights";
+/// To a player an admin takes to himself: `{"x":..,"y":..,"z":..,"by":"name"}`.
+pub const ADMIN_BRING_EVENT: &str = "leonida:admin:bring";
 /// Rows per page of the admin player list (an answer must fit 760 bytes).
 pub const ADMIN_PAGE: usize = 8;
 /// Rows per page of the admin vehicle list.
@@ -77,16 +82,25 @@ pub mod rights {
     /// The right an operation of the admin menu needs. `None`: any admin.
     pub fn needed(op: &str) -> Option<u16> {
         Some(match op {
-            "kick" | "ban" => PLAYERS,
+            "where" => TOOLS,
+            "kick" | "ban" | "bring" => PLAYERS,
             "allow" | "block" | "allowlist" => JOINS,
             "grant" => MONEY,
-            "spawn_vehicle" | "remove_vehicle" => VEHICLES,
-            "set_time" | "set_weather" => WORLD,
+            "spawn_vehicle" | "remove_vehicle" | "tidy_vehicles" => VEHICLES,
+            "set_time" | "set_weather" | "hold_time" | "hold_weather" => WORLD,
             "resource" => RESOURCES,
             "restart" | "stop" => POWER,
             _ => return None,
         })
     }
+}
+
+/// What an admin holds of the world: a clock that stands, a weather that stays
+/// (`hold_time`, `hold_weather`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WorldHold {
+    pub clock: bool,
+    pub weather: bool,
 }
 
 /// What the extensions see of one player in the server's core.
@@ -117,6 +131,18 @@ pub struct AdminPlayer {
 }
 
 /// The server core, as the extensions use it.
+/// Where a vehicle that nobody drives is now, by the game that moves it
+/// (`VEHICLE_MOVED_EVENT`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EmptyMove {
+    pub vehicle: u64,
+    /// The number of this state, as the states of a driver have one.
+    pub seq: u32,
+    pub position: Vec3,
+    pub rotation: Quat,
+    pub velocity: Vec3,
+}
+
 pub trait World {
     /// A copy of everybody. It costs a millisecond on a full server, so use
     /// `player` for one of them.
@@ -147,6 +173,10 @@ pub trait World {
     fn vehicle_damage(&mut self, _player: u64, _vehicle: u64, _flags: u32, _health: f32) -> Result<(), &'static str> {
         Err("vehicles are not handled here")
     }
+    /// The player's own game moves a vehicle that nobody drives.
+    fn vehicle_moved(&mut self, _player: u64, _moved: &EmptyMove) -> Result<(), &'static str> {
+        Err("vehicles are not handled here")
+    }
     /// The player fights, aims at or ran into these shared NPCs: they move to
     /// its game. Returns how many moved.
     fn npc_engage(&mut self, _player: u64, _ids: &[u32]) -> Result<usize, &'static str> {
@@ -175,6 +205,9 @@ pub trait World {
         false
     }
     /// Allowlist / blocklist by player name.
+    /// This player's game will say in a moment that he stands here: an admin
+    /// takes him there.
+    fn admin_expect_at(&mut self, _player: u64, _at: Vec3) {}
     fn admin_allow(&mut self, _name: &str) -> bool {
         false
     }
@@ -196,6 +229,12 @@ pub trait World {
     fn admin_set_weather(&mut self, _weather: u8) -> bool {
         false
     }
+    fn admin_held(&self) -> WorldHold {
+        WorldHold::default()
+    }
+    fn admin_hold(&mut self, _hold: WorldHold) -> bool {
+        false
+    }
     /// Every vehicle on the server.
     fn admin_vehicles(&self) -> Vec<VehicleSnapshot> {
         Vec::new()
@@ -204,6 +243,23 @@ pub trait World {
     /// admin removes it).
     fn admin_spawn_vehicle(&mut self, _model: u64, _at: Vec3) -> Option<VehicleSnapshot> {
         None
+    }
+    /// Put a vehicle of this admin's at a place, for everybody; `yaw` in
+    /// degrees. Unless `keep`, their empty ones from before go.
+    fn admin_spawn_vehicle_here(
+        &mut self,
+        _by: u64,
+        _model: u64,
+        _at: Vec3,
+        _yaw: f32,
+        _keep: bool,
+    ) -> Option<VehicleSnapshot> {
+        None
+    }
+    /// Take this admin's empty vehicles from `admin_spawn_vehicle_here` away;
+    /// how many that were.
+    fn admin_tidy_vehicles(&mut self, _by: u64) -> usize {
+        0
     }
     /// Take any vehicle off the server; its occupants end up on foot.
     fn admin_remove_vehicle(&mut self, _vehicle: u64) -> bool {
@@ -239,6 +295,12 @@ pub const VEHICLE_REMOVE_EVENT: &str = "leonida:vehicle:remove";
 /// with nobody at the wheel: `[vehicle id, damage bits, health]`. While it
 /// drives, the same goes with its position. The server answers it itself.
 pub const VEHICLE_DAMAGE_EVENT: &str = "leonida:vehicle:damage";
+/// Sent by the game client (0.13.0) that moves a vehicle nobody drives: its
+/// player's own car pushes it, or it rolls on after he jumped out. `[vehicle
+/// id, number, x, y, z, qx, qy, qz, qw, vx, vy, vz]` up to 15 times a second,
+/// the last one without speed. Older servers pass it to the scripts, which
+/// ignore it.
+pub const VEHICLE_MOVED_EVENT: &str = "leonida:vehicle:moved";
 /// Sent by the game client (0.10.3) when its player fights, aims at or runs
 /// into NPCs another player's game runs: `[npc id, ...]` (at most 16). The
 /// server moves them to that player's game, so the hits land and the NPC
@@ -322,6 +384,10 @@ const APPEARANCE_BUCKET: f32 = 4.0;
 const APPEARANCE_REFILL_PER_SEC: f32 = 0.4;
 const SCRIPT_EVENT_BUCKET: f32 = 60.0;
 const SCRIPT_EVENT_REFILL_PER_SEC: f32 = 40.0;
+/// A pushed car says where it is up to 15 times a second, and it may push a
+/// second one.
+const EMPTY_MOVE_BUCKET: f32 = 60.0;
+const EMPTY_MOVE_REFILL_PER_SEC: f32 = 32.0;
 const SAVE_EVERY: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug)]
@@ -358,6 +424,8 @@ struct Limits {
     melee: HashMap<u64, Bucket>,
     appearance: HashMap<u64, Bucket>,
     script: HashMap<u64, Bucket>,
+    moves: HashMap<u64, Bucket>,
+    cars: HashMap<u64, Bucket>,
     admin: HashMap<u64, Bucket>,
 }
 
@@ -371,6 +439,8 @@ impl Limits {
         self.melee.remove(&player);
         self.appearance.remove(&player);
         self.script.remove(&player);
+        self.moves.remove(&player);
+        self.cars.remove(&player);
         self.admin.remove(&player);
     }
 }
@@ -1143,6 +1213,7 @@ pub struct Extensions {
     scripts: Scripts,
     resources: Vec<LoadedResource>,
     map: MapKit,
+    cars: CarLooks,
     pub stats: ExtStats,
 }
 
@@ -1181,6 +1252,7 @@ impl Extensions {
         );
         Self {
             map: MapKit::new(config.map.clone()),
+            cars: CarLooks::default(),
             config,
             appearances: HashMap::new(),
             stored,
@@ -1376,6 +1448,23 @@ impl Extensions {
             }
             ClientMessage::ScriptEvent { name, payload } if name == VEHICLE_DAMAGE_EVENT => {
                 self.vehicle_damage(world, player, payload);
+                true
+            }
+            ClientMessage::ScriptEvent { name, payload } if name == VEHICLE_LOOK_EVENT || name == VEHICLE_LOOKS_EVENT => {
+                let allowed = Limits::allow(&mut self.limits.cars, player, 30.0, 6.0);
+                let fine = allowed
+                    && if name == VEHICLE_LOOK_EVENT {
+                        self.cars.tell(world, player, payload, &mut out)
+                    } else {
+                        self.cars.ask(player, payload, &mut out)
+                    };
+                if !fine {
+                    self.stats.script_events_rejected += 1;
+                }
+                true
+            }
+            ClientMessage::ScriptEvent { name, payload } if name == VEHICLE_MOVED_EVENT => {
+                self.vehicle_moved(world, player, payload);
                 true
             }
             ClientMessage::ScriptEvent { name, payload } if name == NPC_ENGAGE_EVENT => {
@@ -1590,6 +1679,31 @@ impl Extensions {
         }
     }
 
+    /// The world decides whether this player's game may move the vehicle. Not
+    /// counted against the scripts' event budget.
+    fn vehicle_moved(&mut self, world: &mut dyn World, player: u64, payload: &str) {
+        type Told = (u64, u32, f32, f32, f32, f32, f32, f32, f32, f32, f32, f32);
+        let allowed = payload.len() <= 240
+            && Limits::allow(&mut self.limits.moves, player, EMPTY_MOVE_BUCKET, EMPTY_MOVE_REFILL_PER_SEC);
+        let outcome = match serde_json::from_str::<Told>(payload) {
+            Ok((vehicle, seq, x, y, z, qx, qy, qz, qw, vx, vy, vz)) if allowed => {
+                let moved = EmptyMove {
+                    vehicle,
+                    seq,
+                    position: Vec3::new(x, y, z),
+                    rotation: Quat { x: qx, y: qy, z: qz, w: qw },
+                    velocity: Vec3::new(vx, vy, vz),
+                };
+                world.vehicle_moved(player, &moved)
+            }
+            _ => Err("not a vehicle's place, or too many of them"),
+        };
+        if let Err(reason) = outcome {
+            self.stats.script_events_rejected += 1;
+            debug!(target: "ext", "player {player}: vehicle moved {payload:?} refused: {reason}");
+        }
+    }
+
     /// The world decides which of these NPCs may move to this player's game.
     /// Not counted against the scripts' event budget: a fight sends a few a
     /// second, and the registry has its own limit.
@@ -1780,12 +1894,15 @@ impl Extensions {
         out: &mut Vec<Out>,
     ) -> Result<Value, String> {
         let world_json = |world: &dyn World| -> Value {
+            let held = world.admin_held();
             let world = world.admin_world();
             serde_json::json!({
                 "day": world.day,
                 "clock": world.clock_seconds,
                 "weather": world.weather,
                 "revision": world.revision,
+                "clock_held": held.clock,
+                "weather_held": held.weather,
             })
         };
         match op {
@@ -1822,7 +1939,9 @@ impl Extensions {
                             p.admin,
                             p.health.round() as i64,
                             p.vehicle,
-                            p.seat
+                            p.seat,
+                            p.armor.round() as i64,
+                            p.balance
                         ])
                     })
                     .collect();
@@ -1835,6 +1954,29 @@ impl Extensions {
                 };
                 world.kick(target, "kicked by a server administrator");
                 Ok(serde_json::json!({"kicked": target, "name": clean_text(&victim.name, 24)}))
+            }
+            "where" => {
+                let target = arg_u64(args, 0).ok_or("where expects (player id)")?;
+                let found = world.player(target).ok_or("that player is not online")?;
+                let at = found.position;
+                Ok(serde_json::json!({"id": target, "name": clean_text(&found.name, 24), "x": at.x, "y": at.y, "z": at.z}))
+            }
+            "bring" => {
+                let target = arg_u64(args, 0).ok_or("bring expects (player id)")?;
+                if target == player {
+                    return Err("you are here already".into());
+                }
+                let here = world.player(player).ok_or("your player is not in the world")?;
+                let guest = world.player(target).ok_or("that player is not online")?;
+                // Beside the admin, not inside him.
+                let to = Vec3::new(here.position.x + 1.5, here.position.y, here.position.z + 0.3);
+                world.admin_expect_at(target, to);
+                let payload = serde_json::json!({"x": to.x, "y": to.y, "z": to.z, "by": clean_text(&here.name, 24)});
+                out.push(Out::To(target, ServerMessage::ScriptEvent {
+                    name: ADMIN_BRING_EVENT.into(),
+                    payload: payload.to_string(),
+                }));
+                Ok(serde_json::json!({"brought": target, "name": clean_text(&guest.name, 24)}))
             }
             "ban" => {
                 let target = arg_u64(args, 0).ok_or("ban expects (player id)")?;
@@ -1905,6 +2047,22 @@ impl Extensions {
                 }
                 Ok(world_json(&*world))
             }
+            "hold_time" | "hold_weather" => {
+                let on = args
+                    .first()
+                    .and_then(Value::as_bool)
+                    .ok_or("it expects (true or false)")?;
+                let mut hold = world.admin_held();
+                if op == "hold_time" {
+                    hold.clock = on;
+                } else {
+                    hold.weather = on;
+                }
+                if !world.admin_hold(hold) {
+                    return Err("this server cannot hold its clock or weather".into());
+                }
+                Ok(world_json(&*world))
+            }
             "vehicles" => {
                 let offset = arg_u64(args, 0).unwrap_or(0) as usize;
                 let mut all = world.admin_vehicles();
@@ -1936,18 +2094,35 @@ impl Extensions {
                 if model == 0 {
                     return Err("spawn_vehicle expects (model key in hex or decimal)".into());
                 }
-                let at = world
-                    .player(player)
-                    .map(|p| p.position)
-                    .ok_or("your player is not in the world")?;
-                let vehicle = world
-                    .admin_spawn_vehicle(model, at)
-                    .ok_or("the server refused the spawn (vehicle limit or missing spawn)")?;
+                let refused = "the server refused the spawn (vehicle limit or missing spawn)";
+                let vehicle = if args.len() >= 4 {
+                    // The F4 menu says where: in front of the admin, on the road.
+                    let number = |i: usize| args.get(i).and_then(Value::as_f64).unwrap_or(f64::NAN) as f32;
+                    let at = Vec3::new(number(1), number(2), number(3));
+                    let yaw = args.get(4).and_then(Value::as_f64).unwrap_or(0.0) as f32;
+                    let keep = args.get(5).and_then(Value::as_bool).unwrap_or(false);
+                    let look = args.get(6).and_then(Value::as_str).unwrap_or("");
+                    if !at.is_finite() || !yaw.is_finite() || !(look.is_empty() || carlooks::is_look(look)) {
+                        return Err("spawn_vehicle expects (model, x, y, z, heading, keep the ones before, look)".into());
+                    }
+                    let made = world.admin_spawn_vehicle_here(player, model, at, yaw, keep).ok_or(refused)?;
+                    if !look.is_empty() {
+                        self.cars.made(made.id, look);
+                    }
+                    made
+                } else {
+                    let at = world
+                        .player(player)
+                        .map(|p| p.position)
+                        .ok_or("your player is not in the world")?;
+                    world.admin_spawn_vehicle(model, at).ok_or(refused)?
+                };
                 Ok(serde_json::json!({
                     "vehicle": vehicle.id,
                     "model": format!("{:016x}", vehicle.model),
                 }))
             }
+            "tidy_vehicles" => Ok(serde_json::json!({"removed": world.admin_tidy_vehicles(player)})),
             "remove_vehicle" => {
                 let id = arg_u64(args, 0).ok_or("remove_vehicle expects (vehicle id)")?;
                 if !world.admin_remove_vehicle(id) {
@@ -1956,40 +2131,33 @@ impl Extensions {
                 Ok(serde_json::json!({"removed": id}))
             }
             "resources" => {
+                // As many names from `offset` on as fit into one answer, with the
+                // ones of them that run. `next`: where to go on, 0 at the end.
+                let offset = arg_u64(args, 0).unwrap_or(0) as usize;
                 let running = self.scripts.resources.clone();
-                let available = self.available_resources();
-                let total_available = available.len();
-                let mut data = serde_json::json!({
-                    "running": running,
-                    "available": available,
-                    "total_available": total_available,
-                });
-                // Two lists of up to 32-character names must stay inside one
-                // reply: drop the tail of the longer list until it fits.
-                while data.to_string().len() > 560 {
-                    let trimmed = {
-                        let Some(running) = data.get_mut("running").and_then(Value::as_array_mut) else {
-                            break;
-                        };
-                        if running.len() > 1 {
-                            running.pop();
-                            true
-                        } else if let Some(available) = data.get_mut("available").and_then(Value::as_array_mut) {
-                            if available.len() > 1 {
-                                available.pop();
-                                true
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
-                        }
-                    };
-                    if !trimmed {
+                let mut names = running.clone();
+                names.extend(self.available_resources().into_iter().filter(|name| !running.contains(name)));
+                names.sort();
+                let total = names.len();
+                let mut here: Vec<&String> = Vec::new();
+                let mut length = 0;
+                for name in names.iter().skip(offset) {
+                    // A running one is named in both lists.
+                    length += (name.len() + 3) * if running.contains(name) { 2 } else { 1 };
+                    if length > 430 && !here.is_empty() {
                         break;
                     }
+                    here.push(name);
                 }
-                Ok(data)
+                let next = offset + here.len();
+                Ok(serde_json::json!({
+                    "running": here.iter().filter(|name| running.contains(name)).collect::<Vec<_>>(),
+                    "available": here,
+                    "offset": offset,
+                    "next": if next < total { next } else { 0 },
+                    "total_available": total,
+                    "total_running": running.len(),
+                }))
             }
             "restart" => {
                 if world.admin_restart() {
@@ -2187,6 +2355,7 @@ impl Extensions {
             self.map.script(call, &mut out);
         }
         self.map.tick(world, &mut out);
+        self.cars.tick(world, &mut out);
         for news in self.map.take_news() {
             let (event, args) = match news {
                 MapNews::Placed(player, marker) => ("markerPlaced", vec![Value::from(player), marker]),

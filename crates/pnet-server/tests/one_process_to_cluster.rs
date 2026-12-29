@@ -3,7 +3,7 @@
 //! account database: accounts, sign-ins, money, admins and bans stay.
 //!
 //! Skipped unless a test database is set:
-//! `LEONIDAMP_TEST_DATABASE_URL=mysql://user:pass@127.0.0.1:3306/leonidamp_test`.
+//! `PRAETOR_TEST_DATABASE_URL=mysql://user:pass@127.0.0.1:3306/leonidamp_test`.
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
@@ -87,8 +87,8 @@ impl Shard {
             .arg(&secret)
             .args(["--progression", "progression.json", "--moderation", "moderation.json"])
             .args(["--appearance-store", "appearances.json", "--audit-log", "audit.log", "--quiet"])
-            .env("LEONIDAMP_DATABASE_URL", database)
-            .env("LEONIDAMP_SERVER_TOKEN", ADMIN_TOKEN)
+            .env("PRAETOR_DATABASE_URL", database)
+            .env("PRAETOR_SERVER_TOKEN", ADMIN_TOKEN)
             .stdout(Stdio::from(out.try_clone().unwrap()))
             .stderr(Stdio::from(out))
             .spawn()
@@ -127,13 +127,6 @@ impl Shard {
         stream.read_to_string(&mut answer).unwrap();
         let text = answer.split_once("\r\n\r\n").expect("http answer").1;
         serde_json::from_str(text).unwrap_or_else(|_| panic!("{method} {path}: {answer}"))
-    }
-
-    fn balance(&self) -> i64 {
-        let players = self.http("GET", "/v1/players", Value::Null);
-        players["players"][0]["balance"]
-            .as_i64()
-            .unwrap_or_else(|| panic!("no player on {}: {players}", self.name))
     }
 
     /// One attempt to join. The server's reason when it says no.
@@ -224,11 +217,12 @@ fn wait<T>(what: &str, limit: Duration, mut ready: impl FnMut() -> Option<T>) ->
 #[test]
 #[cfg(unix)]
 fn one_process_becomes_a_cluster_with_60000_places() {
-    let Ok(database) = std::env::var("LEONIDAMP_TEST_DATABASE_URL") else {
+    let Ok(database) = std::env::var("PRAETOR_TEST_DATABASE_URL") else {
         return;
     };
     let home = std::env::temp_dir().join(format!("pnet-to-cluster-{}", std::process::id()));
-    let stamp = std::process::id();
+    // Not the process number: the database stays, and the numbers come round.
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() % 10_000_000;
     let account = |shard: &Shard, name: &str| {
         let answer = shard.http(
             "POST",
@@ -270,8 +264,9 @@ fn one_process_becomes_a_cluster_with_60000_places() {
     let id = me(&old, &bert)["id"].clone();
     let answer = old.http("POST", &format!("/v1/players/{id}/ban"), json!({"reason": "test"}));
     assert_eq!(answer["ok"], json!(true), "{answer}");
+    let told = wait("Bert to hear of his ban", Duration::from_secs(5), || trouble.kicked.lock().unwrap().clone());
+    assert!(told.to_lowercase().contains("ban"), "{told}");
     trouble.leave();
-    std::thread::sleep(Duration::from_secs(1));
     assert!(old.join(&bert, &bert_token).is_err(), "Bert is banned");
     // The server stops while Anna plays: her money is written on the way out.
     grant(&old, &anna, 250);

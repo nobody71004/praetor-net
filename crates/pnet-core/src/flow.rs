@@ -35,7 +35,9 @@ const TOKEN_CAPACITY: f64 = 2.0;
 const INITIAL_CWND_BYTES: f64 = 32.0 * 1200.0;
 const MIN_CWND_BYTES: f64 = 2.0 * 1200.0;
 const MAX_CWND_BYTES: f64 = 256.0 * 1200.0;
-const MIN_RATE_FRACTION: f64 = 0.25;
+/// Even the worst line gets this many snapshots a second, or a quarter of the
+/// usual ones where there are fewer than 30.
+const MIN_HZ: f64 = 7.5;
 /// Feedback rides on client input, so an ACK can wait one input interval
 /// (100 ms at 10 Hz) and a scheduling pass after the packet arrived.
 const ACK_DELAY_MS: f64 = 150.0;
@@ -133,6 +135,16 @@ impl FlowControl {
             resolved: 0,
             paced_rate: 0,
             paced_window: 0,
+        }
+    }
+
+    /// The server sends another number of snapshots a second from now on
+    /// (`throttle::Stage`). The line keeps its share of them.
+    pub fn set_base_hz(&mut self, base_hz: f64) {
+        let base_hz = base_hz.clamp(1.0, 240.0);
+        if (base_hz - self.base_hz).abs() > 0.01 {
+            self.target_hz *= base_hz / self.base_hz;
+            self.base_hz = base_hz;
         }
     }
 
@@ -308,7 +320,7 @@ impl FlowControl {
         if queue > 0.0 {
             goal -= 6.0 * loss + queue / QUEUE_FULL_MS;
         }
-        goal.clamp(MIN_RATE_FRACTION, 1.0)
+        goal.clamp((MIN_HZ / self.base_hz).min(0.25), 1.0)
     }
 
     pub fn target_hz(&self) -> f64 {
@@ -563,6 +575,26 @@ mod tests {
         assert!(flow.try_snapshot(50));
         assert!(flow.try_snapshot(100));
         assert_eq!(flow.target_hz(), 20.0);
+    }
+
+    #[test]
+    fn the_line_keeps_its_share_when_the_server_sends_more() {
+        let mut flow = FlowControl::new(30, 0);
+        flow.set_base_hz(60.0);
+        let sent = |flow: &mut FlowControl, from: u64| (0..60u64).filter(|n| flow.try_snapshot(from + n * 1_000 / 60)).count();
+        assert_eq!(sent(&mut flow, 1_000), 60);
+        flow.target_hz = 15.0;
+        flow.set_base_hz(30.0);
+        assert_eq!(flow.target_hz(), 7.5);
+        flow.set_base_hz(60.0);
+        assert_eq!(flow.target_hz(), 15.0);
+        // Even the worst line gets the same as before, not twice as much.
+        flow.loss_ewma = 0.9;
+        assert!((flow.goal() * flow.base_hz - MIN_HZ).abs() < 0.01);
+        flow.set_base_hz(30.0);
+        assert!((flow.goal() * flow.base_hz - MIN_HZ).abs() < 0.01);
+        flow.set_base_hz(20.0);
+        assert_eq!(flow.goal(), 0.25);
     }
 
     #[test]

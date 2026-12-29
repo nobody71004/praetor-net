@@ -1,8 +1,17 @@
 # Release status — PRAETOR NET/1
 
-This page records what is built in version 0.4.0, how it is tested, and what is
+This page records what is built in version 0.5.0, how it is tested, and what is
 still open. Every code item below is in this build. Two gates are external: an
 independent audit and human soak runs.
+
+Changes in 0.5.0: a server with room to spare sends 60 snapshots a second, and a state goes out once ([WIRE.md](WIRE.md));
+one datagram for the moves of a player, his car and the NPCs his game runs (kind 26, section 3.7), which is half the
+upload; signed tickets of an account service instead of passwords or sessions on a game server (`pnet_core::ticket`,
+`--accounts-url`, `--require-account`), and bans that go by account; what a car wears, and cars that nobody drives, for
+every client; a leave right after a zone border reaches the other zone; a claim seats its driver as far away as a claim may
+be (30 m); the store says why it kept a character's row. The HTTP server is the maintained copy of `tiny_http`
+(`vendor/tiny_http`), the MySQL client is 28. `pnet-load --partner` drives beside a real player. Clients of 0.4, 0.3, 0.2 and
+0.1 can join. `cargo test --release --workspace`: 573 passed, 0 failed, 9 ignored (they measure cost or print a table).
 
 Changes in 0.4.0: 30 snapshots a second; nine load stages with one budget that crowds can use, which go straight to where
 they fit ([ZONE_SERVERS.md](ZONE_SERVERS.md#load-stages)); a server that survives everybody joining or leaving at once;

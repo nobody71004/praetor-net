@@ -9,7 +9,9 @@
 use super::*;
 use crate::admin::{log_cursor, Overview, Realm};
 use crate::extensions::mapkit::{MapConfig, Spot};
-use crate::extensions::{rights, AdminPlayer, NPC_ENGAGE_EVENT, VEHICLE_DAMAGE_EVENT, VEHICLE_REMOVE_EVENT};
+use crate::extensions::{
+    rights, AdminPlayer, WorldHold, NPC_ENGAGE_EVENT, VEHICLE_DAMAGE_EVENT, VEHICLE_MOVED_EVENT, VEHICLE_REMOVE_EVENT,
+};
 use crate::protocol::{ClientEvent, WorldEvent, WorldSnapshot};
 use crate::lines::LogLine;
 use crate::state::{AdminEntry, CompanionChatEntry, NamePolicy};
@@ -27,7 +29,15 @@ pub(super) enum ZoneOrder {
     Transfer { from: u64, to: u64, amount: i64 },
     SetTime { hour: u32, minute: u32 },
     SetWeather { weather: u8 },
+    /// An admin takes this player there (`Core::expect_at`).
+    ExpectAt { player_id: u64, at: ProtoVec3 },
+    /// What the admins hold: the clock, the weather.
+    Hold(WorldHold),
     SpawnVehicle { model: u64, position: ProtoVec3 },
+    /// For everybody, at a place, of this admin's (`Core::admin_spawn_vehicle`).
+    SpawnVehicleHere { by: u64, model: u64, position: ProtoVec3, yaw: f32, keep: bool },
+    /// The empty ones of this admin's go.
+    TidyVehicles { by: u64 },
     RemoveVehicle { vehicle_id: u64 },
     /// Who may join, and the world of the cluster. Sent again every few
     /// seconds: a zone that restarted knows neither.
@@ -36,6 +46,7 @@ pub(super) enum ZoneOrder {
         world: Option<WorldSnapshot>,
         /// Owners of cars in this zone who are not on the server any more.
         gone: Option<Vec<u64>>,
+        hold: WorldHold,
     },
     Stats,
     /// The newest lines of the zone's log after this one.
@@ -45,6 +56,7 @@ pub(super) enum ZoneOrder {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) enum OrderReply {
     Done(bool),
+    Count(usize),
     Vehicle(Option<crate::protocol::VehicleSnapshot>),
     /// Tick, NPC statistics and anti-cheat counters as JSON.
     Stats { tick: u64, npc: String, anticheat: String },
@@ -64,11 +76,24 @@ pub(super) fn carry_out(core: &Mutex<Core>, order: ZoneOrder) -> OrderReply {
         ZoneOrder::Transfer { from, to, amount } => core.economy_transfer(from, to, amount),
         ZoneOrder::SetTime { hour, minute } => core.set_world_time(hour, minute),
         ZoneOrder::SetWeather { weather } => core.set_world_weather(weather),
+        ZoneOrder::ExpectAt { player_id, at } => core.expect_at(player_id, at, crate::state::now_ms()),
+        ZoneOrder::Hold(hold) => {
+            core.hold_world(hold);
+            true
+        }
         ZoneOrder::SpawnVehicle { model, position } => {
             return OrderReply::Vehicle(core.spawn_vehicle(model, position));
         }
+        ZoneOrder::TidyVehicles { by } => {
+            return OrderReply::Count(core.admin_tidy_vehicles(by, crate::state::now_ms()));
+        }
+        ZoneOrder::SpawnVehicleHere { by, model, position, yaw, keep } => {
+            let at_ms = crate::state::now_ms();
+            return OrderReply::Vehicle(core.admin_spawn_vehicle(by, model, position, yaw, keep, at_ms));
+        }
         ZoneOrder::RemoveVehicle { vehicle_id } => core.admin_remove_vehicle(vehicle_id, crate::state::now_ms()),
-        ZoneOrder::Follow { policy, world, gone } => {
+        ZoneOrder::Follow { policy, world, gone, hold } => {
+            core.hold_world(hold);
             if *core.policy() != policy {
                 core.set_policy(policy);
             }
@@ -136,6 +161,7 @@ pub(super) struct Control {
     next_look: AtomicU64,
     chat: Mutex<ChatLog>,
     policy: Mutex<NamePolicy>,
+    hold: Mutex<WorldHold>,
 }
 
 impl Control {
@@ -164,6 +190,7 @@ impl Control {
                 lines: VecDeque::new(),
             }),
             policy: Mutex::new(policy),
+            hold: Mutex::new(WorldHold::default()),
         })
     }
 
@@ -211,6 +238,10 @@ impl Control {
 
     pub(super) fn policy(&self) -> NamePolicy {
         self.policy.lock().clone()
+    }
+
+    pub(super) fn held(&self) -> WorldHold {
+        *self.hold.lock()
     }
 
     fn change_policy(&self, change: impl FnOnce(&mut NamePolicy)) {
@@ -275,6 +306,7 @@ const IDLE_TICK: Duration = Duration::from_millis(500);
 pub(super) fn zone_script_event(name: &[u8]) -> bool {
     name == VEHICLE_REMOVE_EVENT.as_bytes()
         || name == VEHICLE_DAMAGE_EVENT.as_bytes()
+        || name == VEHICLE_MOVED_EVENT.as_bytes()
         || name == NPC_ENGAGE_EVENT.as_bytes()
 }
 
@@ -387,6 +419,13 @@ impl World for ClusterWorld {
         self.0.ban(player).unwrap_or(false)
     }
 
+    fn admin_expect_at(&mut self, player: u64, at: ProtoVec3) {
+        let order = ZoneOrder::ExpectAt { player_id: player, at };
+        if let Err(error) = self.0.order_for_player(player, order) {
+            warn!("{error}");
+        }
+    }
+
     fn admin_allow(&mut self, name: &str) -> bool {
         self.0.allow_name(name)
     }
@@ -416,6 +455,15 @@ impl World for ClusterWorld {
         self.0.order_world(ZoneOrder::SetWeather { weather })
     }
 
+    fn admin_held(&self) -> WorldHold {
+        self.0.control.held()
+    }
+
+    fn admin_hold(&mut self, hold: WorldHold) -> bool {
+        *self.0.control.hold.lock() = hold;
+        self.0.order_everywhere(ZoneOrder::Hold(hold))
+    }
+
     fn admin_vehicles(&self) -> Vec<crate::protocol::VehicleSnapshot> {
         self.0
             .merged_view()
@@ -424,7 +472,35 @@ impl World for ClusterWorld {
     }
 
     fn admin_spawn_vehicle(&mut self, model: u64, at: ProtoVec3) -> Option<crate::protocol::VehicleSnapshot> {
-        self.0.spawn_vehicle_at(model, at)
+        self.0.spawn_vehicle_at(at, ZoneOrder::SpawnVehicle { model, position: at })
+    }
+
+    fn admin_spawn_vehicle_here(
+        &mut self,
+        by: u64,
+        model: u64,
+        at: ProtoVec3,
+        yaw: f32,
+        keep: bool,
+    ) -> Option<crate::protocol::VehicleSnapshot> {
+        // The ones from before may stand in another part of the map.
+        if !keep {
+            self.admin_tidy_vehicles(by);
+        }
+        let order = ZoneOrder::SpawnVehicleHere { by, model, position: at, yaw, keep: true };
+        self.0.spawn_vehicle_at(at, order)
+    }
+
+    fn admin_tidy_vehicles(&mut self, by: u64) -> usize {
+        let mut removed = 0;
+        for zone in self.0.live_zones() {
+            match self.0.order(zone, ZoneOrder::TidyVehicles { by }) {
+                Ok(OrderReply::Count(count)) => removed += count,
+                Ok(_) => {}
+                Err(error) => warn!("{error}"),
+            }
+        }
+        removed
     }
 
     fn admin_remove_vehicle(&mut self, vehicle: u64) -> bool {
@@ -555,6 +631,7 @@ impl ClusterBackend {
             policy: self.control.policy(),
             world: None,
             gone: None,
+            hold: self.control.held(),
         });
     }
 
@@ -562,9 +639,8 @@ impl ClusterBackend {
         let name = self.names.lock().get(&player_id).cloned();
         let done = self.order_for_player(player_id, ZoneOrder::Ban { player_id })?;
         if let (true, Some(name)) = (done, name) {
-            self.control.change_policy(|policy| {
-                policy.banned.insert(Core::normalized_name(&name));
-            });
+            let account = self.accounts_of.lock().get(&player_id).copied();
+            self.control.change_policy(|policy| policy.ban(&Core::normalized_name(&name), account));
             self.push_policy();
         }
         Ok(done)
@@ -578,6 +654,16 @@ impl ClusterBackend {
             .change_policy(|policy| policy.allow(&Core::normalized_name(&name)));
         self.push_policy();
         true
+    }
+
+    fn lift_name(&self, name: &str) -> bool {
+        let Some(name) = Core::clean_name(name) else {
+            return false;
+        };
+        let mut lifted = false;
+        self.control.change_policy(|policy| lifted = policy.lift(&Core::normalized_name(&name)));
+        self.push_policy();
+        lifted
     }
 
     fn block_name(&self, name: &str) -> bool {
@@ -606,14 +692,14 @@ impl ClusterBackend {
         true
     }
 
-    fn spawn_vehicle_at(&self, model: u64, position: ProtoVec3) -> Option<crate::protocol::VehicleSnapshot> {
+    fn spawn_vehicle_at(&self, position: ProtoVec3, order: ZoneOrder) -> Option<crate::protocol::VehicleSnapshot> {
         let zone = self
             .map
             .read()
             .owner_at(position.x, position.y)
             .filter(|zone| self.zone_healthy(*zone))
             .or_else(|| self.live_zones().first().copied())?;
-        match self.order(zone, ZoneOrder::SpawnVehicle { model, position }) {
+        match self.order(zone, order) {
             Ok(OrderReply::Vehicle(vehicle)) => vehicle,
             Ok(_) => None,
             Err(error) => {
@@ -788,13 +874,19 @@ impl Realm for ClusterRealm {
     fn block(&self, name: &str) -> bool {
         self.now().is_some_and(|now| now.0.block_name(name))
     }
+    fn lift(&self, name: &str) -> bool {
+        self.now().is_some_and(|now| now.0.lift_name(name))
+    }
+    fn policy(&self) -> NamePolicy {
+        self.now().map(|now| now.0.control.policy()).unwrap_or_default()
+    }
     fn set_allowlist(&self, on: bool) {
         if let Some(now) = self.now() {
             ClusterWorld(now.0).admin_set_allowlist(on);
         }
     }
     fn spawn_vehicle(&self, model: u64, at: ProtoVec3) -> Option<crate::protocol::VehicleSnapshot> {
-        self.now()?.0.spawn_vehicle_at(model, at)
+        self.now()?.0.spawn_vehicle_at(at, ZoneOrder::SpawnVehicle { model, position: at })
     }
     fn grant(&self, player_id: u64, amount: i64) -> bool {
         self.now().is_some_and(|now| now.grant(player_id, amount))
@@ -1053,6 +1145,7 @@ mod tests {
         assert_eq!(words(&script("shop:buy")), Words::Control);
         assert_eq!(words(&script(NPC_ENGAGE_EVENT)), Words::Zone);
         assert_eq!(words(&script(VEHICLE_DAMAGE_EVENT)), Words::Zone);
+        assert_eq!(words(&script(VEHICLE_MOVED_EVENT)), Words::Zone);
         assert_eq!(words(&chat("hello")), Words::Chat);
         assert_eq!(words(&chat("/resources")), Words::Control);
     }

@@ -27,7 +27,7 @@ use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -378,6 +378,8 @@ pub struct GatewayArgs {
     /// Comma-separated account usernames that may use the website owner panel.
     #[arg(long, default_value = "")]
     pub owners: String,
+    #[command(flatten)]
+    pub identity: crate::identity::IdentityArgs,
 }
 
 fn parse_map(specs: &[String]) -> Result<ZoneMap> {
@@ -580,16 +582,15 @@ enum ZoneRequest {
 
 impl ZoneRequest {
     /// Gateway connections serve clients; peer connections only move live
-    /// handoff state and forward a leave to the target zone.
+    /// handoff state and pass leaves on to the zone that has the player now.
     fn allowed_for(&self, role: RpcRole) -> bool {
         match self {
             ZoneRequest::Import { .. }
             | ZoneRequest::ImportBatch { .. }
             | ZoneRequest::PlayerMessage { .. } => role == RpcRole::Peer,
-            ZoneRequest::Leave { .. } => true,
+            ZoneRequest::Leave { .. } | ZoneRequest::LeaveBatch { .. } => true,
             ZoneRequest::Join { .. }
             | ZoneRequest::JoinBatch { .. }
-            | ZoneRequest::LeaveBatch { .. }
             | ZoneRequest::Message { .. }
             | ZoneRequest::MessageBatch { .. }
             | ZoneRequest::Welcome { .. }
@@ -1342,6 +1343,8 @@ fn population_prefix() -> &'static [u8] {
 }
 
 const POPULATION_EVENT: &str = "leonida:population";
+/// So long after a change the list goes out once more.
+const POPULATION_AGAIN: Duration = Duration::from_millis(2_500);
 
 /// A zone's own population event counts only that zone's players (0.10.7
 /// games announced "963 players" and "1278 players" on one shard). The
@@ -1927,7 +1930,7 @@ impl ZoneContext {
         self.stats.leaves.fetch_add(player_ids.len() as u64, Ordering::Relaxed);
         // Wait for an in-flight outbound handoff to finish, so the leave sees
         // its committed target and can forward to it when needed.
-        let (frames, targets) = {
+        let (mut frames, targets) = {
             let _handoff = self.handoff.lock();
             let frames = wire_frames(self.backend.leave_many(player_ids));
             let mut targets: BTreeMap<ZoneId, Vec<u64>> = BTreeMap::new();
@@ -1945,13 +1948,22 @@ impl ZoneContext {
             (frames, targets)
         };
         for (target, ids) in targets {
-            let failed = match self.peer_links.get(&target) {
-                Some(link) => link.request(&ZoneRequest::LeaveBatch { player_ids: ids.clone() }).err().map(|error| error.to_string()),
-                None => Some("no such peer".to_string()),
+            // In 0.4.0 the other zone refused this request, and nobody looked at its answer: whoever left right after he had
+            // crossed a border stood there until the gateway noticed that he was nobody's.
+            let answer = match self.peer_links.get(&target) {
+                Some(link) => link.request(&ZoneRequest::LeaveBatch { player_ids: ids.clone() }),
+                None => Err("no such peer".to_string()),
             };
-            if let Some(error) = failed {
-                warn!(zone = %self.zone_id, players = ids.len(), target = %target, "forwarded leave failed: {error}");
-                self.remember_uncertain(&ids, target);
+            match answer {
+                Ok(ZoneReply::Ok { frames: more }) => frames.extend(more),
+                Ok(other) => {
+                    warn!(zone = %self.zone_id, players = ids.len(), target = %target, "forwarded leave refused: {other:?}");
+                    self.remember_uncertain(&ids, target);
+                }
+                Err(error) => {
+                    warn!(zone = %self.zone_id, players = ids.len(), target = %target, "forwarded leave failed: {error}");
+                    self.remember_uncertain(&ids, target);
+                }
             }
         }
         frames
@@ -3844,12 +3856,15 @@ struct ClusterBackend {
     welcomes: Mutex<HashMap<u64, Vec<u8>>>,
     joins: Mutex<HashMap<JoinKey, JoinState>>,
     join_queue: Mutex<Vec<(JoinKey, String, String)>>,
+    /// The account service whose tickets count, and whether everybody needs one. Set once at the start.
+    who: OnceLock<(Option<Arc<crate::identity::Service>>, bool)>,
     join_ready: Condvar,
     /// Joins each zone's join thread has sent and not had answered yet, so
     /// parallel batches still spread by load.
     joins_in_flight: Mutex<HashMap<ZoneId, usize>>,
-    /// (last sent, roster signature) of the cluster-wide population event.
-    population: Mutex<(Option<Instant>, u64)>,
+    /// The cluster-wide population event: when it was sent last, the signature
+    /// of its roster, and the change that goes out once more.
+    population: Mutex<(Option<Instant>, u64, Option<Instant>)>,
     last_report: Mutex<Instant>,
     last_sweep: Mutex<Instant>,
     stats: GatewayStats,
@@ -3959,9 +3974,10 @@ impl ClusterBackend {
             welcomes: Mutex::new(HashMap::new()),
             joins: Mutex::new(HashMap::new()),
             join_queue: Mutex::new(Vec::new()),
+            who: OnceLock::new(),
             join_ready: Condvar::new(),
             joins_in_flight: Mutex::new(HashMap::new()),
-            population: Mutex::new((None, 0)),
+            population: Mutex::new((None, 0, None)),
             last_report: Mutex::new(Instant::now()),
             last_sweep: Mutex::new(Instant::now()),
             stats: GatewayStats::default(),
@@ -4279,6 +4295,8 @@ impl ClusterBackend {
             8_000
         } else if reason == AuthError::InvalidToken.message() {
             3_000
+        } else if reason == crate::identity::KEYS_COMING {
+            10_000
         } else {
             0
         }
@@ -4395,6 +4413,12 @@ impl ClusterBackend {
     }
 
     /// The join thread's answer for one join.
+    /// What a zone gets for the token of a player (`identity::for_zone`).
+    fn token_for_zone(&self, token: &str) -> Result<String, String> {
+        let (service, required) = self.who.get().map_or((None, false), |(service, required)| (service.as_deref(), *required));
+        crate::identity::for_zone(service, required, token)
+    }
+
     fn finish_join(&self, zone: ZoneId, key: JoinKey, outcome: Result<JoinedWire, String>) {
         let requested = match self.joins.lock().get(&key) {
             Some(JoinState::Waiting { requested }) => requested.clone(),
@@ -4816,7 +4840,10 @@ impl ClusterBackend {
     }
 
     /// The cluster's population for every game, when someone joined or left
-    /// (at most once a second, every 5 s above 1,000 players) and every 30 s.
+    /// (at most once a second, every 5 s above 1,000 players), once more a
+    /// little later, and every 30 s. Once more, because whoever has just joined
+    /// is on the list a moment before he gets what everybody gets: until 0.5.0
+    /// he could be without it for half a minute.
     fn population_frame(&self) -> Option<AppFrame> {
         let mut population = self.population.lock();
         let names = self.names.lock();
@@ -4833,25 +4860,25 @@ impl ClusterBackend {
         for id in names.keys() {
             signature = signature.wrapping_add(id.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(17));
         }
-        if signature == population.1
-            && population
-                .0
-                .is_some_and(|at| at.elapsed() < Duration::from_secs(30))
+        let again = signature == population.1;
+        if again
+            && population.0.is_some_and(|at| at.elapsed() < Duration::from_secs(30))
+            && population.2.is_none_or(|at| at.elapsed() < POPULATION_AGAIN)
         {
             return None;
         }
+        population.2 = (!again).then(Instant::now);
+        (population.0, population.1) = (Some(Instant::now()), signature);
         if names.is_empty() {
-            *population = (Some(Instant::now()), signature);
             return None;
         }
         let mut roster: Vec<(u64, String)> =
             names.iter().map(|(id, name)| (*id, name.clone())).collect();
         drop(names);
         roster.sort_unstable_by_key(|(id, _)| *id);
-        if signature != population.1 {
+        if !again {
             info!(players = roster.len(), "cluster population sent to every game");
         }
-        *population = (Some(Instant::now()), signature);
         self.stats.population_sent.fetch_add(1, Ordering::Relaxed);
         bincode::serialize(&ServerMessage::ScriptEvent {
             name: POPULATION_EVENT.into(),
@@ -5279,8 +5306,9 @@ fn spawn_merger(backend: std::sync::Weak<ClusterBackend>, beat: Arc<Beat>) {
                 };
                 drop(states);
                 let stage = shared.plan.throttle.stage();
-                let interval_ms = shared.plan.throttle.now().interval_ms(u32::from(shared.snapshot_hz));
-                let window_ms = moved_window_ms(interval_ms, beat.every_us.load(Ordering::Relaxed) / 1_000);
+                let now_stage = shared.plan.throttle.now();
+                let interval_ms = now_stage.interval_ms(u32::from(shared.snapshot_hz));
+                let window_ms = moved_window_ms(interval_ms, now_stage.thin(), beat.every_us.load(Ordering::Relaxed) / 1_000);
                 let view = MergedView::new(generation, merged).after(cells_before.clone(), window_ms, threads);
                 // Built here, not on a front's packet loop, and only what
                 // somebody on the server uses.
@@ -5380,7 +5408,16 @@ fn join_thread(
         }
         let mut keys: HashMap<u64, JoinKey> = HashMap::with_capacity(batch.len());
         let mut items = Vec::with_capacity(batch.len());
+        let taken = batch.len();
         for (key, name, token) in batch {
+            // The gateway has the key of the server, so it looks at the tickets. The zone gets told who this is.
+            let token = match shared.token_for_zone(&token) {
+                Ok(token) => token,
+                Err(reason) => {
+                    shared.finish_join(zone, key, Err(reason));
+                    continue;
+                }
+            };
             let wire = next_key.fetch_add(1, Ordering::Relaxed);
             items.push(JoinItem {
                 key: wire,
@@ -5391,6 +5428,15 @@ fn join_thread(
             keys.insert(wire, key);
         }
         let count = items.len();
+        if count < taken {
+            if let Some(flying) = shared.joins_in_flight.lock().get_mut(&zone) {
+                *flying = flying.saturating_sub(taken - count);
+            }
+            if count == 0 {
+                shared.join_ready.notify_all();
+                continue;
+            }
+        }
         let started = Instant::now();
         let reply = link.request(&ZoneRequest::JoinBatch { items });
         shared
@@ -5564,6 +5610,7 @@ fn spawn_borders(
                             policy: shared.control.policy(),
                             world: shared.merged_view().map(|view| view.world()),
                             gone: Some(shared.owners_gone(*zone)),
+                            hold: shared.control.held(),
                         };
                         if let Err(error) = link.request(&ZoneRequest::Order { order }) {
                             debug!(zone = %zone, "could not send the policy: {error}");
@@ -5615,6 +5662,12 @@ fn spawn_stages(backend: std::sync::Weak<ClusterBackend>) {
                 filled: taken.sent.work().map_or(1.0, |work| work / STAGES[stages.stage()].allowance()),
                 growth: players as f32 / before.max(1) as f32,
                 served: if due < 1.0 { 1.0 } else { (taken.sent.snapshots as f64 / due) as f32 },
+                line: if shared.plan.uplink_mbit > 0 {
+                    let bits = (taken.sent.bytes + taken.sent.datagrams * 60) as f64 * 8.0 / began.elapsed().as_secs_f64();
+                    (bits / (f64::from(shared.plan.uplink_mbit) * 1e6)) as f32
+                } else {
+                    0.0
+                },
             };
             let before = stages.stage();
             let stage = stages.second(now);
@@ -6001,6 +6054,8 @@ pub(crate) fn run_gateway_with(args: GatewayArgs, mut host: Option<Box<dyn ZoneH
         region: &args.region,
         interval_secs: args.master_interval,
         version: &args.registry_version,
+        identity: &args.identity,
+        database: crate::database_url_from(args.database_url.clone()).is_some(),
     })?;
     ctrlc::set_handler(crate::lifecycle::request_exit).context("install shutdown handler")?;
     let slot: BackendSlot = Arc::new(Mutex::new(None));
@@ -6125,6 +6180,8 @@ pub(crate) fn run_gateway_with(args: GatewayArgs, mut host: Option<Box<dyn ZoneH
         map: args.map.clone().into(),
     };
 
+    let who = crate::identity::Service::start(&args.identity, &crate::server_key(&args.key, args.public_key.as_deref())?)?;
+
     // One pass is one run of the server. A restart from the admin API or the
     // owner panel makes another; a stop waits in `finish_run`.
     loop {
@@ -6155,6 +6212,7 @@ pub(crate) fn run_gateway_with(args: GatewayArgs, mut host: Option<Box<dyn ZoneH
             args.voice_range,
             control,
         );
+        let _ = backend.who.set((who.clone(), args.identity.require_account));
         let shutdown = Arc::new(AtomicBool::new(false));
         let result = run_fronts(&args, &cfg, &front_ports, &front_metrics, &secret, &backend, &slot, shutdown);
         *slot.lock() = None;
@@ -6419,7 +6477,6 @@ mod tests {
         for request in [
             &join,
             &join_batch,
-            &leave_batch,
             &message,
             &welcome,
             &raw,
@@ -6435,6 +6492,8 @@ mod tests {
         }
         assert!(leave.allowed_for(RpcRole::Gateway));
         assert!(leave.allowed_for(RpcRole::Peer));
+        assert!(leave_batch.allowed_for(RpcRole::Gateway));
+        assert!(leave_batch.allowed_for(RpcRole::Peer));
         assert!(import.allowed_for(RpcRole::Peer));
         assert!(!import.allowed_for(RpcRole::Gateway));
         assert!(import_batch.allowed_for(RpcRole::Peer));
@@ -6494,7 +6553,7 @@ mod tests {
         let beat = Beat::new(20);
         assert_eq!(beat.every_us.load(Ordering::Relaxed), 25_000);
         for _ in 0..20 {
-            beat.cost(Duration::from_millis(60), 0);
+            beat.cost(Duration::from_millis(60), 1);
         }
         assert_eq!(beat.every_us.load(Ordering::Relaxed) / 1_000, 49);
         for _ in 0..400 {
@@ -6502,7 +6561,7 @@ mod tests {
         }
         assert!(beat.every_us.load(Ordering::Relaxed) < 26_000);
         // Twice as far apart while everybody gets half as many snapshots.
-        let half = STAGES.iter().position(|stage| stage.every == 2 * STAGES[0].every).unwrap();
+        let half = STAGES.iter().position(|stage| stage.every == 2 * STAGES[1].every).unwrap();
         for _ in 0..12 {
             beat.cost(Duration::from_millis(60), half);
         }
@@ -7020,6 +7079,45 @@ mod tests {
         );
 
         server.join().expect("zone handler server");
+    }
+
+    /// Somebody crosses from zone 1 into zone 2 and leaves the server before the gateway knows: it tells zone 1, and zone 1
+    /// tells zone 2. In 0.4.0 zone 2 refused that, and he stood there until the gateway missed him.
+    #[test]
+    fn a_leave_follows_the_player_into_the_other_zone() {
+        let (gateway_key, peer_key) = ([0x55u8; RPC_KEY_LEN], [0x66u8; RPC_KEY_LEN]);
+        let map = ["1=-1000,-1000,0,1000".to_string(), "2=0,-1000,1000,1000".to_string()];
+        let zone = |id: u16, peers: HashMap<ZoneId, SocketAddr>| {
+            let core = Arc::new(Mutex::new(Core::new(&format!("zone-{id}"), 0)));
+            core.lock().set_zone_id(ZoneId(id));
+            let backend = Arc::new(PraetorBackend::new(core.clone(), None, &[], 60.0));
+            let map = parse_map(&map).expect("parse test map");
+            let ctx = ZoneContext::new(ZoneId(id), map, peers, core.clone(), backend, gateway_key, peer_key);
+            (Arc::new(ctx), core)
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind zone 2");
+        let addr = listener.local_addr().expect("address of zone 2");
+        let (two, core_two) = zone(2, HashMap::new());
+        let served = two.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = stop.clone();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("zone 1 connects");
+            handle_zone_connection(stream, served, stopping);
+        });
+        let (one, _) = zone(1, HashMap::from([(ZoneId(2), addr)]));
+
+        let gone = two.join(0, "Gone", "").expect("join zone 2").player_id;
+        let stays = two.join(1, "Stays", "").expect("join zone 2").player_id;
+        one.last_handoff.lock().insert(gone, ZoneId(2));
+        one.leave(&[gone]);
+        let left: Vec<u64> = core_two.lock().raw_rows().ids.iter().map(|(id, _)| *id).collect();
+        assert_eq!(left, vec![stays], "zone 2 lets him go at once");
+        // Nothing is left to be told to anybody.
+        assert!(one.take_uncertain(gone).is_empty() && one.take_last_handoff(gone).is_none());
+        stop.store(true, Ordering::SeqCst);
+        drop(one);
+        server.join().expect("zone 2 ends");
     }
 
     #[test]

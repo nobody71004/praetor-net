@@ -13,9 +13,11 @@ use parking_lot::Mutex;
 use pnet_core::game_backend::{AppFrame, GameBackend, JoinTicket, Near};
 use pnet_core::proto10::StateFrame;
 use pnet_core::proto11::{moved_window_ms, CellFrame};
+use pnet_core::ticket;
 use tracing::{info, warn};
 
 use crate::auth::{AuthError, Identity, SessionCache};
+use crate::identity;
 use crate::extensions::mapkit::Spot;
 use crate::extensions::{AdminPlayer, ExtConfig, Extensions, Out, World, WorldPlayer};
 use crate::mods::ModManifest;
@@ -37,6 +39,10 @@ pub struct PraetorBackend {
     in_cluster: bool,
     core: Arc<Mutex<Core>>,
     sessions: Option<Arc<Mutex<SessionCache>>>,
+    /// The account service whose tickets count here.
+    who: Option<Arc<identity::Service>>,
+    /// Nobody plays here by name alone.
+    require_account: bool,
     mod_welcome: Vec<String>,
     voice_range: f32,
     last_save_ms: Mutex<u64>,
@@ -46,7 +52,7 @@ pub struct PraetorBackend {
     /// The progression file is being written.
     saving: Arc<AtomicBool>,
     /// The `leonida:population` event last sent: (when, a signature of who is on).
-    population: Mutex<(u64, u64)>,
+    population: Mutex<(u64, u64, Option<u64>)>,
     /// Protocol 9: appearance, player damage, Lua/JavaScript resources. Locked
     /// after the core, never before it.
     ext: Mutex<Extensions>,
@@ -135,6 +141,10 @@ impl World for CoreWorld<'_> {
         self.0.set_vehicle_damage_at(player, vehicle, flags, health, now_ms())
     }
 
+    fn vehicle_moved(&mut self, player: u64, moved: &crate::extensions::EmptyMove) -> Result<(), &'static str> {
+        self.0.move_empty_vehicle_at(player, moved, now_ms())
+    }
+
     fn npc_engage(&mut self, player: u64, ids: &[u32]) -> Result<usize, &'static str> {
         self.0.npc_engage_at(player, ids, now_ms())
     }
@@ -170,6 +180,10 @@ impl World for CoreWorld<'_> {
         self.0.admin_ban(player)
     }
 
+    fn admin_expect_at(&mut self, player: u64, at: Vec3) {
+        self.0.expect_at(player, at, now_ms());
+    }
+
     fn admin_allow(&mut self, name: &str) -> bool {
         self.0.admin_allow(name)
     }
@@ -198,12 +212,36 @@ impl World for CoreWorld<'_> {
         self.0.set_world_weather(weather)
     }
 
+    fn admin_held(&self) -> crate::extensions::WorldHold {
+        self.0.world_held()
+    }
+
+    fn admin_hold(&mut self, hold: crate::extensions::WorldHold) -> bool {
+        self.0.hold_world(hold);
+        true
+    }
+
     fn admin_vehicles(&self) -> Vec<VehicleSnapshot> {
         self.0.vehicle_snapshots()
     }
 
     fn admin_spawn_vehicle(&mut self, model: u64, at: Vec3) -> Option<VehicleSnapshot> {
         self.0.spawn_vehicle(model, at)
+    }
+
+    fn admin_spawn_vehicle_here(
+        &mut self,
+        by: u64,
+        model: u64,
+        at: Vec3,
+        yaw: f32,
+        keep: bool,
+    ) -> Option<VehicleSnapshot> {
+        self.0.admin_spawn_vehicle(by, model, at, yaw, keep, now_ms())
+    }
+
+    fn admin_tidy_vehicles(&mut self, by: u64) -> usize {
+        self.0.admin_tidy_vehicles(by, now_ms())
     }
 
     fn admin_remove_vehicle(&mut self, vehicle: u64) -> bool {
@@ -319,6 +357,8 @@ impl PraetorBackend {
             in_cluster: false,
             core,
             sessions,
+            who: None,
+            require_account: false,
             mod_welcome: mods
                 .iter()
                 .filter_map(|manifest| manifest.welcome.clone())
@@ -332,10 +372,17 @@ impl PraetorBackend {
             save_round: Mutex::new(0),
             moderation: Mutex::new(None),
             saving: Arc::new(AtomicBool::new(false)),
-            population: Mutex::new((0, 0)),
+            population: Mutex::new((0, 0, None)),
             ext: Mutex::new(Extensions::new(ExtConfig::default())),
             pending: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Tickets of this account service count, and whether everybody needs one.
+    pub fn with_identity(mut self, who: Option<Arc<identity::Service>>, required: bool) -> Self {
+        self.who = who;
+        self.require_account = required;
+        self
     }
 
     /// Appearance storage, resources and the damage rules of this shard.
@@ -493,18 +540,26 @@ impl PraetorBackend {
         }
     }
 
+    /// Who sends this join: from a ticket of the account service, from a session in the database (launchers before 0.5.0), or
+    /// nobody, where a name is enough.
     fn account(&self, token: &str) -> Result<Option<Identity>, String> {
-        let Some(cache) = &self.sessions else {
-            return Ok(None);
-        };
-        if token.trim().is_empty() {
-            return Err("sign in to a game account".into());
+        let token = token.trim();
+        if self.in_cluster {
+            if let Some(identity) = identity::vouched(token) {
+                return Ok(Some(identity));
+            }
         }
-        cache
-            .lock()
-            .verify(token)
-            .map(Some)
-            .map_err(|error| error.message())
+        if ticket::is_ticket(token) {
+            if let Some(identity) = self.who.as_ref().map(|who| who.check(token)).transpose()?.flatten() {
+                return Ok(Some(identity));
+            }
+        } else if let (Some(cache), false) = (&self.sessions, token.is_empty()) {
+            return cache.lock().verify(token).map(Some).map_err(|error| error.message());
+        }
+        if self.sessions.is_some() || self.require_account {
+            return Err(identity::SIGN_IN.into());
+        }
+        Ok(None)
     }
 
     /// Several joins with the world locked once (a zone's `JoinBatch`): with
@@ -563,6 +618,8 @@ impl GameBackend for PraetorBackend {
             8_000
         } else if reason == AuthError::InvalidToken.message() {
             3_000
+        } else if reason == identity::KEYS_COMING {
+            10_000
         } else {
             0
         }
@@ -699,8 +756,8 @@ impl GameBackend for PraetorBackend {
     fn cell_frame(&self) -> Option<Arc<CellFrame>> {
         let raw = self.core.lock().raw_state();
         let mut before = self.cells.lock();
-        // One process has no load stages: 20 snapshots a second or more.
-        let frame = Arc::new(CellFrame::from_raw(raw, 1, before.as_deref(), moved_window_ms(50, 25)));
+        // One process has two stages: 60 snapshots a second, and 20 or more.
+        let frame = Arc::new(CellFrame::from_raw(raw, 1, before.as_deref(), moved_window_ms(50, 0, 25)));
         *before = Some(frame.clone());
         Some(frame)
     }
@@ -773,6 +830,8 @@ pub const POPULATION_LIST_BYTES: usize = 700;
 /// At most one `leonida:population` a second, and one at least every 30 s.
 const POPULATION_MIN_MS: u64 = 1_000;
 const POPULATION_REFRESH_MS: u64 = 30_000;
+/// So long after a change the list goes out once more.
+const POPULATION_AGAIN_MS: u64 = 2_500;
 
 fn json_string(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 2);
@@ -814,8 +873,8 @@ pub fn population_payload(roster: &[(u64, String)]) -> String {
 impl PraetorBackend {
     /// Snapshots carry only the players within each game's view radius, so the games could not tell how many people
     /// were on the server (0.10.4 consoles said "1 player" with a friend across the map). Tell every game, as a
-    /// script event: when someone joins or leaves (at most once a second) and every 30 s. Games before 0.10.5 hand it
-    /// to their client scripts, which have no handler for it.
+    /// script event: when someone joins or leaves (at most once a second), once more a little later for whoever was still
+    /// on his way in, and every 30 s. Games before 0.10.5 hand it to their client scripts, which have no handler for it.
     fn population_frame(&self, core: &Core, now: u64) -> Option<AppFrame> {
         let mut last = self.population.lock();
         if now.saturating_sub(last.0) < POPULATION_MIN_MS {
@@ -826,17 +885,20 @@ impl PraetorBackend {
         for (id, _) in &roster {
             signature = (signature ^ id).wrapping_mul(0x0000_0100_0000_01b3);
         }
-        if signature == last.1 && now.saturating_sub(last.0) < POPULATION_REFRESH_MS {
+        let again = signature == last.1;
+        if again
+            && now.saturating_sub(last.0) < POPULATION_REFRESH_MS
+            && last.2.is_none_or(|changed| now.saturating_sub(changed) < POPULATION_AGAIN_MS)
+        {
             return None;
         }
+        *last = (now, signature, (!again).then_some(now));
         if roster.is_empty() {
-            *last = (now, signature);
             return None;
         }
-        if signature != last.1 {
+        if !again {
             info!(players = roster.len(), "population sent to every game");
         }
-        *last = (now, signature);
         encode(ServerMessage::ScriptEvent {
             name: "leonida:population".into(),
             payload: population_payload(&roster),

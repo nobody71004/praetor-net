@@ -203,6 +203,7 @@ how much of its time every part needs, and acts before anything is late (`cluste
 
    | Stage | Bytes of other players, cars and NPCs per snapshot, on average | Snapshots a second |
    |---|---|---|
+   | 0 swift | 3,500 | 60 |
    | 1 lavish | 6,100 | 30 |
    | 2 wide | 3,500 | 30 |
    | 3 open | 1,950 (two datagrams) | 30 |
@@ -213,10 +214,13 @@ how much of its time every part needs, and acts before anything is late (`cluste
    | 8 dense | 920 | 7.5 |
    | 9 full | 920 | 5 |
 
-   (With `--snapshot-hz 30`, the default since 0.4.0; the rates go with it. Before, there were five stages: 20, 20, 10,
-   6.7 and 5 a second.) There are two turns per interval, 60 a second, and each player has one turn in 2, 3, 4, 6, 8 or
-   12: so the steps are small, and at every stage the work is spread evenly. A front makes a snapshot pass for each turn,
-   at the last two stages for two or three together.
+   (With `--snapshot-hz 30`, the default since 0.4.0; the rates go with it.) There are two turns per interval, 60 a
+   second, and each player has one turn in 1, 2, 3, 4, 6, 8 or 12: so the steps are small, and at every stage the work is
+   spread evenly. A front makes a snapshot pass for each turn, at the last two stages for two or three together.
+
+   Stage 0 is new in 0.5.0: a server with room to spare sends every state it has the moment it has it, 60 a second, so
+   others are up to 17 ms nearer to where they are. It costs little, since a state goes out once: a snapshot carries only
+   who has moved since the last one that this player got.
 
    The bytes are an **average over everybody**. Most players have a handful of others around them and need 200 bytes; what
    they leave goes to whoever stands in a crowd, up to 6,100 bytes in one snapshot (1.5 Mbit/s). Once a second the server
@@ -332,8 +336,8 @@ Zone RPC uses two separate 32-byte shared keys:
   `AdminPlayers` and `AdminCharacters`.
 * **Peer role** (`--peer-key`): shared by the zones only. It may call `Import`,
   `ImportBatch` and `PlayerMessage` (a message handed on after its sender) for
-  handoff and the forwarded `Leave` for a handoff target. It cannot join, poll, send messages
-  or read state.
+  handoff, and the forwarded `Leave` and `LeaveBatch` for a handoff target. It cannot join, poll,
+  send messages or read state.
 
 Create both keys once:
 
@@ -506,7 +510,10 @@ and the gateway sends the cluster's (at most once a second, every 5 s above
 **Leaves in batches.** A leave forgets the player on the gateway at once and is
 queued for its zone; the zone's poller sends every queued leave in one
 `LeaveBatch` on its next poll (0.10.7 sent one leave per poll, on the packet
-loop when the zone answered).
+loop when the zone answered). A zone whose player has just crossed into another
+one passes the batch on to it. In 0.4.0 the other zone refused that, and
+whoever left right after a border stood there until the gateway noticed; since
+0.5.0 it is accepted, and an answer other than yes is logged.
 
 **Cheaper snapshots.** A protocol 10 snapshot picks the 64 nearest players
 from a grid of 64 m cells. The grid was a hash map of cells, so a 350 m view
@@ -865,8 +872,9 @@ reliable channel and protocol-10 state wire.
 > there use the `LEONIDAMP_` prefix where this repository uses `PRAETOR_`.
 
 The LeonidaMP VPS can run the cluster on **Shard 2** (UDP 49250) for
-temporary testing. It is **off by default**: Shard 2 normally runs
-`leonidamp-pnet2` (`serve --legacy`), and the official server (`leonidamp-pnet`, UDP
+load tests, without accounts, because bots have none. It is **off by default**:
+Shard 2 normally runs `leonidamp-pnet2`, a cluster of its own with the accounts
+and characters of the official server, and that one (`leonidamp-pnet`, UDP
 49251) is never part of it.
 
 Switch it with the GitHub workflow **Deploy Shard 2 (zone cluster option)**

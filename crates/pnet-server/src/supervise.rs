@@ -465,6 +465,7 @@ pub fn run(args: ServeArgs) -> Result<()> {
         map: args.map,
         admins: args.admins,
         owners: args.owners,
+        identity: args.identity,
     };
     crate::cluster::run_gateway_with(gateway, Some(Box::new(zones)))
 }

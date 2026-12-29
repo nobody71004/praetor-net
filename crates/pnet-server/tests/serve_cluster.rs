@@ -43,6 +43,10 @@ impl Drop for Serve {
 }
 
 fn serve(home: &Path) -> Serve {
+    serve_as(home, &["--zones", "2", "--fronts", if cfg!(target_os = "linux") { "3" } else { "1" }], Stdio::null())
+}
+
+fn serve_as(home: &Path, kind: &[&str], input: Stdio) -> Serve {
     let free = || TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
     let (admin, udp) = (free(), UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap());
     let (public, secret) = crypto::keygen(home).unwrap();
@@ -50,13 +54,15 @@ fn serve(home: &Path) -> Serve {
     let out = std::fs::File::create(&log).unwrap();
     let child = Command::new(env!("CARGO_BIN_EXE_pnet-server"))
         .current_dir(home)
-        .args(["serve", "--zones", "2", "--fronts", if cfg!(target_os = "linux") { "3" } else { "1" }])
+        .arg("serve")
+        .args(kind)
         .args(["--name", "Whole", "--admins", "Boss", "--port"])
         .arg(udp.port().to_string())
         .args(["--admin-port", &admin.port().to_string(), "--key"])
         .arg(&secret)
         .env("PRAETOR_SERVER_TOKEN", TOKEN)
         .env_remove("PRAETOR_DATABASE_URL")
+        .stdin(input)
         .stdout(Stdio::from(out.try_clone().unwrap()))
         .stderr(Stdio::from(out))
         .spawn()
@@ -206,6 +212,23 @@ fn chat(bot: &Bot, wanted: &str) -> bool {
     bot.heard
         .iter()
         .any(|m| matches!(m, ServerMessage::Event(WorldEvent::Chat { text, .. }) if text == wanted))
+}
+
+/// The launcher starts a server like this. When it closes the pipe, or is gone, the server saves and ends.
+#[test]
+fn a_server_ends_with_the_program_that_started_it() {
+    for kind in [["--stop-with-input", "--legacy"], ["--stop-with-input", "--zones=2"]] {
+        let home = std::env::temp_dir().join(format!("pnet-serve-ends-{}{}", std::process::id(), kind[1]));
+        std::fs::create_dir_all(&home).unwrap();
+        let mut server = serve_as(&home, &kind, Stdio::piped());
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(server.child.try_wait().unwrap().is_none(), "it ended while the pipe was open");
+        drop(server.child.stdin.take());
+        let left = wait("the server to end", Duration::from_secs(20), || server.child.try_wait().unwrap());
+        assert!(left.success(), "{left}: {}", server.log());
+        assert!(server.log().contains("the input ended"), "{}", server.log());
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }
 
 #[test]

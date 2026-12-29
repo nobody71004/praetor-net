@@ -90,7 +90,7 @@ and [`SECURITY.md`](SECURITY.md) for reporting.
   valid until it expires. Use a different join key per shard; there is no
   audience field.
 - Use a firewall; open only the UDP game port.
-- Keep `--hs-per-ip` low on a public address (the default is 32; until 0.10.8
+- Keep `--hs-per-ip` low on a public address (the default is 32; until 0.1.0
   it was 100,000).
 - Zone RPC is encrypted and authenticated, but keep its ports on loopback or a
   private network all the same. Give the peer key to zones only.

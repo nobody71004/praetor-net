@@ -10,7 +10,7 @@
 //! use many times that. So those in crowds may have more than the average,
 //! as long as everybody together stays within it (`Throttle::balance`).
 
-use std::sync::atomic::{AtomicU32, AtomicU8, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering::Relaxed};
 use std::sync::Mutex;
 
 /// One stage: what a player gets while it holds.
@@ -40,10 +40,16 @@ const ONE_DATAGRAM: u32 = 920;
 /// second; with 1,950 bytes it was three times.
 pub const CROWD_BYTES: u32 = 6_100;
 
-/// From an empty server to one at its limit: 30 snapshots a second with less
-/// and less in them, down to one datagram each, then 20, 15, 10, 7.5 and 5
-/// (for `snapshot_hz` 30).
-pub const STAGES: [Stage; 9] = [
+/// From an empty server to one at its limit: 60 snapshots a second while there
+/// is plenty of everything (0.5.0), 30 with less and less in them, down to one
+/// datagram each, then 20, 15, 10, 7.5 and 5 (for `snapshot_hz` 30).
+///
+/// The first one is about how old the others are on somebody's screen. What a
+/// player does waits for the next snapshot, and he is shown as much later as two
+/// of them are apart: with 60 a second that is 35 ms less, and two cars that
+/// touch on one screen do it on the other one as well.
+pub const STAGES: [Stage; 10] = [
+    Stage { name: "swift", view_bytes: 3_500, every: 1 },
     Stage { name: "lavish", view_bytes: CROWD_BYTES, every: 2 },
     Stage { name: "wide", view_bytes: 3_500, every: 2 },
     Stage { name: "open", view_bytes: 1_950, every: 2 },
@@ -55,8 +61,12 @@ pub const STAGES: [Stage; 9] = [
     Stage { name: "full", view_bytes: ONE_DATAGRAM, every: 12 },
 ];
 
-/// Where a server stays that nobody controls.
-const UNCONTROLLED: usize = 2;
+/// Where a server stays that nobody controls ("open"), unless it has few
+/// players and plenty of time (`Throttle::by_itself`).
+const UNCONTROLLED: usize = 3;
+/// So many players are few, and so much of its time is plenty.
+const FEW: usize = 64;
+const IDLE: f32 = 0.25;
 
 /// Fixed work for a datagram, in bytes that cost as much.
 const DATAGRAM_WORK: f32 = 900.0;
@@ -66,6 +76,8 @@ const OWN_BYTES: f32 = 100.0;
 #[derive(Debug)]
 pub struct Throttle {
     stage: AtomicU8,
+    /// Somebody sets the stage (`set_stage`).
+    controlled: AtomicBool,
     /// The most that one player gets now.
     most: AtomicU32,
     /// Bytes a snapshot may have on average whatever the stage (the uplink's
@@ -113,6 +125,7 @@ impl Default for Throttle {
     fn default() -> Self {
         Self {
             stage: AtomicU8::new(UNCONTROLLED as u8),
+            controlled: AtomicBool::new(false),
             most: AtomicU32::new(STAGES[UNCONTROLLED].view_bytes),
             ceiling: AtomicU32::new(u32::MAX),
             passes: Mutex::default(),
@@ -144,6 +157,13 @@ impl Stage {
     /// Milliseconds from one snapshot of a player to the next.
     pub fn interval_ms(&self, snapshot_hz: u32) -> u64 {
         u64::from(1_000 * self.every / (snapshot_hz.max(1) * PASSES))
+    }
+
+    /// How many times more rarely than usual this stage sends everybody who is
+    /// not near, as a power of two. Twice as many snapshots are for those within
+    /// 64 m; farther away nobody sees the difference.
+    pub fn thin(&self) -> u32 {
+        (PASSES / self.every.max(1)).max(1).ilog2()
     }
 
     /// Turns that one pass does together. Players far apart in time make small
@@ -178,6 +198,31 @@ impl Throttle {
     }
 
     pub fn set_stage(&self, stage: usize) {
+        self.controlled.store(true, Relaxed);
+        self.go_to(stage);
+    }
+
+    /// For a server without a load control, once a second: the first stage while
+    /// it has few players and works little, else the usual one.
+    pub fn by_itself(&self, players: usize) {
+        if !self.controlled.load(Relaxed) {
+            self.settle(players, self.take().pass);
+        }
+    }
+
+    /// `busy`: the share of its time that it worked.
+    fn settle(&self, players: usize, busy: f32) {
+        // Not back and forth: it stays at the first one until it is clearly too much.
+        let now = self.stage() == 0;
+        let (few, idle) = if now { (FEW * 5 / 4, IDLE * 2.0) } else { (FEW, IDLE) };
+        let stage = if players <= few && busy <= idle { 0 } else { UNCONTROLLED };
+        if stage != self.stage() {
+            self.go_to(stage);
+            self.most.store(STAGES[stage].view_bytes, Relaxed);
+        }
+    }
+
+    fn go_to(&self, stage: usize) {
         let stage = stage.min(STAGES.len() - 1);
         let (old, new) = (&STAGES[self.stage()], &STAGES[stage]);
         if new.view_bytes < old.view_bytes {
@@ -252,10 +297,39 @@ mod tests {
     #[test]
     fn a_player_gets_as_many_as_the_stage_says() {
         let hz: Vec<f64> = STAGES.iter().map(|stage| stage.hz(30)).collect();
-        assert_eq!(hz, [30.0, 30.0, 30.0, 30.0, 20.0, 15.0, 10.0, 7.5, 5.0]);
+        assert_eq!(hz, [60.0, 30.0, 30.0, 30.0, 30.0, 20.0, 15.0, 10.0, 7.5, 5.0]);
         let ms: Vec<u64> = STAGES.iter().map(|stage| stage.interval_ms(30)).collect();
-        assert_eq!(ms, [33, 33, 33, 33, 50, 66, 100, 133, 200]);
-        assert_eq!(STAGES[0].interval_ms(20), 50);
+        assert_eq!(ms, [16, 33, 33, 33, 33, 50, 66, 100, 133, 200]);
+        assert_eq!(STAGES[1].interval_ms(20), 50);
+        let thin: Vec<u32> = STAGES.iter().map(Stage::thin).collect();
+        assert_eq!(thin, [1, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn a_small_server_is_swift_by_itself() {
+        let throttle = Throttle::default();
+        assert_eq!(throttle.now().name, "open");
+        throttle.settle(40, 0.05);
+        assert_eq!((throttle.now().name, throttle.now().view_bytes), ("swift", 3_500));
+        throttle.settle(70, 0.4);
+        assert_eq!(throttle.now().name, "swift", "a little more is no reason");
+        throttle.settle(70, 0.6);
+        assert_eq!((throttle.now().name, throttle.now().view_bytes), ("open", 1_950));
+        throttle.settle(70, 0.1);
+        assert_eq!(throttle.now().name, "open", "more than a few");
+        throttle.settle(500, 0.01);
+        assert_eq!(throttle.now().name, "open");
+        // It looks at what it did itself.
+        throttle.passed(0, 9_000, 1_000, false, 16_667, Sent::default());
+        throttle.by_itself(3);
+        assert_eq!(throttle.now().name, "open");
+        throttle.passed(0, 100, 50, false, 16_667, Sent::default());
+        throttle.by_itself(3);
+        assert_eq!(throttle.now().name, "swift");
+        // Who has a load control decides.
+        throttle.set_stage(2);
+        throttle.by_itself(3);
+        assert_eq!(throttle.now().name, "wide");
     }
 
     #[test]
@@ -263,6 +337,8 @@ mod tests {
         assert!(STAGES.windows(2).all(|pair| pair[1].cost() < pair[0].cost()));
         // Where nobody has much around him only the rate counts.
         assert!(STAGES.windows(2).all(|pair| (pair[1].cost_of(1_300.0) < pair[0].cost_of(1_300.0)) == (pair[1].every > pair[0].every)));
+        // Twice as many snapshots, and never more work than one stage can give.
+        assert!(STAGES[0].cost() < 1.3 * STAGES[1].cost());
         // A server that nobody controls stays as it was.
         let throttle = Throttle::default();
         assert_eq!((throttle.now().name, throttle.now().view_bytes), ("open", 1_950));
@@ -315,17 +391,17 @@ mod tests {
         assert!((ONE_DATAGRAM..=1_200).contains(&most), "{most}");
         assert!(average < STAGES[full].allowance() * 1.1, "{average}");
         // An empty server gives as much as a player can use.
-        throttle.set_stage(0);
+        throttle.set_stage(1);
         assert_eq!(settle(&throttle, 1.0, 0, 60).0, CROWD_BYTES);
         // A lower stage takes it back at once.
-        throttle.set_stage(3);
+        throttle.set_stage(4);
         assert!(throttle.now().view_bytes <= 1_100, "{}", throttle.now().view_bytes);
     }
 
     #[test]
     fn nobody_gets_more_than_the_line_carries() {
         let throttle = Throttle::default();
-        throttle.set_stage(0);
+        throttle.set_stage(1);
         throttle.set_ceiling(1_500);
         let (most, _) = settle(&throttle, 1.0, 0, 60);
         assert!((1_200..=1_600).contains(&most), "{most}");

@@ -251,6 +251,19 @@ pub fn request_exit() {
     global().request_exit();
 }
 
+/// Ends this process properly, with everything saved, as soon as its input ends: the program that started it closed the
+/// pipe, or is gone. Windows has no other way to ask a process without a window to end.
+pub fn exit_with_input() {
+    let watching = std::thread::Builder::new().name("input".into()).spawn(|| {
+        let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
+        tracing::info!("the input ended: saving everything and ending");
+        request_exit();
+    });
+    if let Err(error) = watching {
+        tracing::warn!("--stop-with-input does not work: {error}");
+    }
+}
+
 pub fn request_restart() -> bool {
     global().request_restart()
 }

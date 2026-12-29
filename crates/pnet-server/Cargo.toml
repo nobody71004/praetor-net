@@ -21,8 +21,9 @@ clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 parking_lot = "0.12"
-tiny_http = "0.12"
-mysql = "26"
+ureq.workspace = true
+tiny_http = { path = "../../vendor/tiny_http" }
+mysql = "28"
 argon2 = "0.5"
 sha2 = "0.10"
 hmac.workspace = true

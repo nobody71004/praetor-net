@@ -1,5 +1,9 @@
 # Architecture
 
+How one process works, `pnet-server serve --legacy`. How several of them share a
+world, which is what `serve` starts by default, is in
+[ZONE_SERVERS.md](ZONE_SERVERS.md).
+
 ## One shard
 
 ```text
@@ -13,27 +17,27 @@ clients ──UDP──▶ packet thread ─────────────
                   input validation              │        ▼
                   reliable ACK                  │   authoritative world
                   pong                          │   spatial grid 50 m
-                                               │        │ frame at 20 Hz
+                                               │        │ frame at 30 Hz
                                                ▼        ▼
                        ┌──────── 8 snapshot senders (scoped threads) ────────┐
                        │ build payload → seal → send for its slot chunk     │
                        └────────────────────────────────────────────────────┘
 ```
 
-No mutex is on the 20 Hz send path. The packet thread owns the session's
+No mutex is on the send path. The packet thread owns the session's
 receive half and the world; each sender thread owns a disjoint `chunks_mut`
 slice of the session table for the duration of one snapshot pass.
 
 ## Why the split exists
 
 A single thread that receives 10 Hz inputs from 8,192 clients (about 82k
-packets/s) and also builds, encrypts and sends 20 Hz snapshots (about 164k
-packets/s) cannot keep the 20 Hz deadline on Windows. The first version of this
+packets/s) and also builds, encrypts and sends 20 snapshots a second, the rate
+of that time (about 164k packets/s), cannot keep up on Windows. The first version of this
 server measured 6.6 Hz snapshots per client at 8,000 sessions. Moving the send
 work to eight scoped threads raised the same run to 18.7 Hz.
 
 The packet thread keeps a bounded receive batch (4,096 datagrams per pass), so
-the 20 Hz timer is never starved by an endless drain. Inputs that arrive during
+the snapshot timer is never starved by an endless drain. Inputs that arrive during
 a snapshot pass wait in the kernel receive buffer (16 MB).
 
 ## Session table
@@ -80,17 +84,17 @@ holder is its named subject. Use short lifetimes on a public shard.
 ## Game loop
 
 * **Tick: 30 Hz.** Increments the world clock and ages inputs.
-* **Snapshot: 20 Hz.** Rebuilds the spatial grid, copies a read-only `Frame`,
+* **Snapshot: `--snapshot-hz`, 30 a second by default.** Rebuilds the spatial grid, copies a read-only `Frame`,
   then the configured sender threads build and send. Each session can skip a
   pass under its own loss and pacing budget.
-* **Input: 10 Hz in the load test, up to 20 Hz per client in a game.** Sequence
+* **Input: 10 Hz in the load test, 30 Hz per client in a game.** Sequence
   numbers must increase. Non-finite, out-of-range and over-speed transforms are
   rejected and counted in the report's `violations` field. The report also
   splits them by reason. A seated player may take the server-owned vehicle's
   position within the vehicle entry distance; that transition is not a violation.
 * **Interest: configurable.** The compact test uses 80 m and 24 players for the
   8,192 run; a game profile can use 100–350 m and 16–64 players at a lower
-  session count per shard.   The supported single-host 8k protocol-8 mixed test
+  session count per shard. The supported single-host 8k protocol-8 mixed test
   uses 9 entities and 16 snapshot threads; it synced 8,000/8,000 at 15.43 Hz.
   The 10-entity run fell to 9.01 Hz and 638 Mbit/s; 24 entities with 8 threads
   synced only 3,082/8,000 at 6.71 Hz and 1,143 Mbit/s. The estimated 1 Gbit/s
@@ -131,7 +135,7 @@ ACK bitmap. A session feeds that bitmap into a flow controller that:
 * resolves delivered and lost packets, including packets older than the bitmap;
 * keeps an EWMA loss estimate and an RTT estimate;
 * reduces its target snapshot rate as loss rises, with a floor of 25% of the
-  20 Hz base;
+  usual rate;
 * holds a two-snapshot token bucket and a 2-256 packet congestion window.
 
 A snapshot that the token bucket or window rejects is a pace skip, not a send

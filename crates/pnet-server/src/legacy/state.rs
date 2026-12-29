@@ -5,7 +5,7 @@ use crate::auth::Identity;
 use crate::cluster::packed::{Row, Rows};
 use crate::charstore::CharacterStore;
 use crate::database::{CharacterRow, CharacterSave};
-use crate::extensions::rights;
+use crate::extensions::{rights, WorldHold};
 use crate::npc::{NpcRegistry, NpcStats};
 use crate::progress::{ProgressRecord, ProgressStore};
 use crate::protocol::*;
@@ -49,9 +49,10 @@ const MAX_FOOT_VERTICAL_SPEED: f32 = 70.0;
 /// bound; cars, bikes and boats are far below it.
 pub const MAX_VEHICLE_SPEED: f32 = 220.0;
 const MAX_VEHICLE_VERTICAL_SPEED: f32 = 120.0;
-/// The adapter sends 20-30 movement packets a second. A burst after a hitch is
-/// fine; more than this is spam or a forged client.
-const MAX_INPUTS_PER_SECOND: u32 = 80;
+/// The adapter sends up to 60 movement packets a second (30 before 0.5.0). A
+/// line that stood still for a second brings those of two at once; more than
+/// this is spam or a forged client.
+const MAX_INPUTS_PER_SECOND: u32 = 150;
 /// A velocity above this multiple of the envelope is a violation; the value is
 /// clamped to the envelope either way.
 const VELOCITY_VIOLATION_SCALE: f32 = 2.0;
@@ -287,6 +288,8 @@ pub struct Player {
     /// Teleports since `teleport_window_start_ms` (see TELEPORT_STRIKE_FACTOR).
     #[serde(default)]
     teleport_window_start_ms: u64,
+    /// An admin takes him there: where, and until when it may take.
+    expected_at: Option<(Vec3, u64)>,
     #[serde(default)]
     teleports: u32,
     /// When the player's first world position was accepted.
@@ -362,6 +365,10 @@ pub struct Vehicle {
     /// Who drove it last. Nobody is at the wheel of a car that burns out after
     /// its driver got out; that player's game still runs it.
     last_driver: u64,
+    /// Whose game moves it while nobody drives it (0: nobody's), and when it
+    /// said so last.
+    mover: u64,
+    moved_ms: u64,
     /// The driver's last reported body state byte, so a driver's unchanged
     /// input cannot undo a passenger's door or window change.
     last_input_doors: u8,
@@ -376,6 +383,13 @@ pub struct Vehicle {
     created_ms: u64,
     guard: MoveGuard,
 }
+
+/// How far from an empty vehicle a player may be whose game moves it: whose
+/// own car pushes it, and who jumped out while it was rolling.
+const EMPTY_REACH: f32 = 40.0;
+const EMPTY_REACH_DROVE: f32 = 200.0;
+/// As long as nothing has come from the game that moves it, no other one may.
+const EMPTY_HOLD_MS: u64 = 700;
 
 /// The most health a vehicle may report next (one repair step, or anything
 /// after it was at zero).
@@ -440,6 +454,8 @@ impl Vehicle {
             flags: 0,
             driver: 0,
             last_driver: 0,
+            mover: 0,
+            moved_ms: 0,
             last_input_doors: 0,
             owner: 0,
             claim: 0,
@@ -573,6 +589,8 @@ pub struct NamePolicy {
     pub allowed: BTreeSet<String>,
     pub blocked: BTreeSet<String>,
     pub banned: BTreeSet<String>,
+    /// The accounts behind banned names: another name does not bring them back (0.5.0).
+    pub banned_accounts: BTreeMap<u64, String>,
     /// Admins added on the website (`roster.rs`), by `AdminEntry::key`. An
     /// entry decides for its player, also over `--admins`.
     pub admins: BTreeMap<String, AdminEntry>,
@@ -667,8 +685,24 @@ impl NamePolicy {
     }
 
     pub fn allow(&mut self, key: &str) {
-        self.blocked.remove(key);
+        self.lift(key);
         self.allowed.insert(key.to_string());
+    }
+
+    /// Bans a player: his name, and his account if he is signed in.
+    pub fn ban(&mut self, key: &str, account_id: Option<u64>) {
+        self.banned.insert(key.to_string());
+        if let Some(account_id) = account_id {
+            self.banned_accounts.insert(account_id, key.to_string());
+        }
+    }
+
+    /// Takes a name off every list: a ban, a block, or the allow list. True when it was on one.
+    pub fn lift(&mut self, key: &str) -> bool {
+        let accounts = self.banned_accounts.len();
+        self.banned_accounts.retain(|_, name| name != key);
+        let on_a_list = [&mut self.banned, &mut self.blocked, &mut self.allowed].map(|list| list.remove(key));
+        on_a_list.contains(&true) || self.banned_accounts.len() < accounts
     }
 
     pub fn block(&mut self, key: &str) {
@@ -760,6 +794,10 @@ pub enum JoinError {
     AuthRequired,
     /// The account plays on another server that shares this database.
     OnAnotherServer,
+    /// The name belongs to an account, and this is not it.
+    NameOfAccount,
+    /// The owners of the account service have closed this account.
+    Suspended,
 }
 
 impl std::fmt::Display for JoinError {
@@ -777,6 +815,9 @@ impl std::fmt::Display for JoinError {
             Self::AuthRequired => "account token required",
             // The server waits some seconds before the player sees this.
             Self::OnAnotherServer => "still on another server; leave there, then join again",
+            // "sign in" and "banned" are what the game's bridge stops trying at.
+            Self::NameOfAccount => "this name belongs to an account; sign in to use it",
+            Self::Suspended => "banned: this account is suspended",
         };
         f.write_str(text)
     }
@@ -814,6 +855,7 @@ pub struct Core {
     world_weather_block: u64,
     /// World seconds for which a weather somebody set still holds.
     world_weather_hold: f64,
+    world_held: WorldHold,
     world_revision: u64,
     world_last_ms: u64,
     /// The progression file, behind its own lock: only the thread that saves
@@ -827,6 +869,8 @@ pub struct Core {
     characters: HashMap<u64, CharacterRow>,
     /// Accounts that play on another server which shares the database.
     accounts_elsewhere: HashSet<u64>,
+    /// Accounts that the owners of the account service have closed (`shard_sync`).
+    suspended: HashSet<u64>,
     /// Players on their way out whose values the other server has: not saved.
     unsaved_players: HashSet<u64>,
     /// Players this zone received by live handoff. The cross-zone account sync
@@ -885,6 +929,7 @@ impl Core {
             world_weather: weather_for_block(0, 12),
             world_weather_block: 12,
             world_weather_hold: 0.0,
+            world_held: WorldHold::default(),
             world_revision: 1,
             world_last_ms: 0,
             progression: None,
@@ -892,6 +937,7 @@ impl Core {
             progress_changed: HashSet::new(),
             characters: HashMap::new(),
             accounts_elsewhere: HashSet::new(),
+            suspended: HashSet::new(),
             unsaved_players: HashSet::new(),
             handoff_imported: HashSet::new(),
             legacy_characters: Vec::new(),
@@ -1384,6 +1430,67 @@ impl Core {
         Ok(())
     }
 
+    /// A vehicle that nobody drives and a player's game moves: he pushes it
+    /// with his own, or it rolls on after he jumped out. One game at a time
+    /// says where it is; another one may when nothing has come for a while.
+    pub fn move_empty_vehicle_at(
+        &mut self,
+        player_id: u64,
+        moved: &crate::extensions::EmptyMove,
+        at_ms: u64,
+    ) -> Result<(), &'static str> {
+        let Some(player) = self.players.get(&player_id) else {
+            return Err("there is no such player");
+        };
+        let Some(vehicle) = self.vehicles.get_mut(&moved.vehicle) else {
+            return Err("there is no such vehicle");
+        };
+        if vehicle.driver != 0 {
+            return Err("somebody drives it");
+        }
+        let turn = moved.rotation;
+        let length = turn.x * turn.x + turn.y * turn.y + turn.z * turn.z + turn.w * turn.w;
+        if !moved.position.is_finite() || !moved.velocity.is_finite() || !(0.8..1.2).contains(&length) {
+            return Err("that is no place");
+        }
+        let reach = if vehicle.last_driver == player_id { EMPTY_REACH_DROVE } else { EMPTY_REACH };
+        if player.position.distance_sq(vehicle.position) > reach * reach {
+            return Err("the player is too far away from it");
+        }
+        let since_ms = at_ms.saturating_sub(vehicle.moved_ms);
+        if vehicle.mover != 0 && vehicle.mover != player_id && since_ms < EMPTY_HOLD_MS {
+            return Err("another player's game moves it");
+        }
+        let speed_h = moved.velocity.x.hypot(moved.velocity.y);
+        if speed_h > MAX_VEHICLE_SPEED || moved.velocity.z.abs() > MAX_VEHICLE_VERTICAL_SPEED {
+            return Err("it cannot be that fast");
+        }
+        if !MoveGuard::within(
+            vehicle.position,
+            moved.position,
+            MoveGuard::window_secs(vehicle.moved_ms, at_ms).min(1.0),
+            MAX_VEHICLE_SPEED,
+            MAX_VEHICLE_VERTICAL_SPEED,
+        ) {
+            return Err("it cannot have got there");
+        }
+        if vehicle.mover != player_id || since_ms > 3_000 {
+            info!(vehicle = moved.vehicle, player = player_id, "an empty vehicle is moved");
+        }
+        vehicle.seq = if stale(moved.seq, vehicle.seq) {
+            vehicle.seq.wrapping_add(1)
+        } else {
+            moved.seq
+        };
+        vehicle.position = moved.position;
+        vehicle.rotation = turn;
+        vehicle.velocity = moved.velocity;
+        vehicle.mover = player_id;
+        vehicle.moved_ms = at_ms;
+        vehicle.last_update_ms = at_ms;
+        Ok(())
+    }
+
     /// The claimer's own game deleted this vehicle (the freeroam menu gives
     /// one at a time), so it leaves the server at once instead of standing
     /// around for everyone else until it idles out. Only the claimer may, and
@@ -1465,7 +1572,9 @@ impl Core {
         }
         let elapsed_ms = at_ms.saturating_sub(self.world_last_ms).min(5_000);
         self.world_last_ms = at_ms;
-        self.world_clock_seconds += elapsed_ms as f64 / 1_000.0 * WORLD_CLOCK_SCALE;
+        if !self.world_held.clock {
+            self.world_clock_seconds += elapsed_ms as f64 / 1_000.0 * WORLD_CLOCK_SCALE;
+        }
         let day_seconds = 86_400.0;
         while self.world_clock_seconds >= day_seconds {
             self.world_clock_seconds -= day_seconds;
@@ -1475,6 +1584,9 @@ impl Core {
         // A weather somebody set holds for one whole in-game hour, whenever in
         // the hour that was. Then the deterministic schedule goes on. (Until
         // 0.10.9 it went at the next full hour, which could be a second later.)
+        if self.world_held.weather {
+            return;
+        }
         let held = self.world_weather_hold > 0.0;
         self.world_weather_hold = (self.world_weather_hold - elapsed_ms as f64 / 1_000.0 * WORLD_CLOCK_SCALE).max(0.0);
         if self.world_weather_hold > 0.0 {
@@ -1526,12 +1638,40 @@ impl Core {
         }
         self.world_clock_seconds = (hour * 3600 + minute * 60) as f64;
         self.world_weather_block = (self.world_clock_seconds as u64) / WEATHER_BLOCK_SECONDS as u64;
-        self.world_weather_hold = 0.0;
-        // Dropping an override must restore the schedule for the hour the
-        // clock was just moved into, not leave the old override in place.
-        self.world_weather = weather_for_block(self.world_day, self.world_weather_block);
+        if !self.world_held.weather {
+            // Dropping an override must restore the schedule for the hour the
+            // clock was just moved into, not leave the old override in place.
+            self.world_weather_hold = 0.0;
+            self.world_weather = weather_for_block(self.world_day, self.world_weather_block);
+        }
         self.world_revision = self.world_revision.wrapping_add(1);
         true
+    }
+
+    /// An admin takes this player to a place: his game says so within a few
+    /// seconds (it loads the streets there first), and that is no strike.
+    pub fn expect_at(&mut self, player_id: u64, at: Vec3, at_ms: u64) -> bool {
+        match self.players.get_mut(&player_id) {
+            Some(player) => {
+                player.expected_at = Some((at, at_ms + 30_000));
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// What an admin holds: a clock that stands, a weather that stays.
+    pub fn hold_world(&mut self, hold: WorldHold) {
+        if self.world_held.weather && !hold.weather {
+            // The schedule goes on with the hour the clock shows.
+            self.world_weather_hold = 0.0;
+            self.world_weather_block = u64::MAX;
+        }
+        self.world_held = hold;
+    }
+
+    pub fn world_held(&self) -> WorldHold {
+        self.world_held
     }
 
     pub fn set_world_weather(&mut self, weather: u8) -> bool {
@@ -1577,6 +1717,7 @@ impl Core {
                     level: player.level,
                     balance: player.profile.balance,
                     last_seen_ms: now,
+                    account: player.account_id.filter(|_| !self.accounts_enabled),
                 },
             );
             self.progress_changed.insert(key);
@@ -1646,8 +1787,33 @@ impl Core {
                 level: player.level,
                 balance: player.profile.balance,
                 last_seen_ms: now_ms(),
+                // With a database the characters say who owns a name.
+                account: player.account_id.filter(|_| !self.accounts_enabled),
             },
         );
+    }
+
+    /// Whether this account may play here at all.
+    fn check_account(&self, account_id: u64) -> Result<(), JoinError> {
+        if self.suspended.contains(&account_id) {
+            return Err(JoinError::Suspended);
+        }
+        if self.policy.banned_accounts.contains_key(&account_id) {
+            return Err(JoinError::Banned);
+        }
+        Ok(())
+    }
+
+    /// The accounts that are closed now. Whoever plays with one of them has to go. Returns how many that were.
+    pub fn set_suspended(&mut self, accounts: HashSet<u64>) -> usize {
+        let new: Vec<u64> = self
+            .players
+            .iter()
+            .filter(|(_, player)| player.account_id.is_some_and(|id| accounts.contains(&id) && !self.suspended.contains(&id)))
+            .map(|(id, _)| *id)
+            .collect();
+        self.suspended = accounts;
+        new.into_iter().filter(|id| self.kick_with_reason(*id, "banned: this account is suspended")).count()
     }
 
     fn check_name_policy(&self, key: &str) -> Result<(), JoinError> {
@@ -1663,6 +1829,7 @@ impl Core {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn join(&mut self, name: &str) -> Result<(u64, PlayerProfile), JoinError> {
         self.join_account(name, None)
     }
@@ -1682,6 +1849,9 @@ impl Core {
         let Some(requested) = Self::clean_name(hello_name) else {
             return Err(JoinError::InvalidName);
         };
+        if let Some(identity) = account {
+            self.check_account(identity.account_id)?;
+        }
         let mut resolved_name = requested;
         let mut character: Option<CharacterRow> = None;
         if self.accounts_enabled {
@@ -1759,9 +1929,16 @@ impl Core {
         if self.online_names.contains_key(&key) {
             return Err(JoinError::NameTaken);
         }
+        let saved = self.progress.get(&key).cloned();
+        if !self.accounts_enabled {
+            // Without a database a name and its progress belong to the first account that plays with it.
+            let owner = saved.as_ref().and_then(|record| record.account);
+            if owner.is_some() && owner != account.map(|identity| identity.account_id) {
+                return Err(JoinError::NameOfAccount);
+            }
+        }
 
         let id = self.alloc_player_id();
-        let saved = self.progress.get(&key).cloned();
         let mut xp = saved.as_ref().map(|record| record.xp).unwrap_or(0);
         let mut balance = saved
             .as_ref()
@@ -1784,11 +1961,7 @@ impl Core {
             armor = row.armor.clamp(0.0, 100.0);
             debug!("character {name} loaded for account");
         }
-        let owner_account = if self.accounts_enabled {
-            account.map(|identity| identity.account_id)
-        } else {
-            None
-        };
+        let owner_account = account.map(|identity| identity.account_id);
         let profile = PlayerProfile {
             id,
             name,
@@ -1829,6 +2002,7 @@ impl Core {
                 guard: MoveGuard::default(),
                 ac_window_start_ms: 0,
                 teleport_window_start_ms: 0,
+                expected_at: None,
                 teleports: 0,
                 spawned_ms: 0,
                 ac_violations: 0,
@@ -1940,10 +2114,6 @@ impl Core {
                 .collect(),
             world: self.world_snapshot(),
         })
-    }
-
-    pub fn player_name(&self, player_id: u64) -> Option<String> {
-        self.players.get(&player_id).map(|p| p.profile.name.clone())
     }
 
     /// Everyone on the server, by id: what `leonida:population` tells the games
@@ -2079,6 +2249,17 @@ impl Core {
         let mut late_kick: Option<&'static str> = None;
         if first_packet || world_spawn {
             player.spawned_ms = at_ms;
+            player.guard.accept(at_ms);
+        } else if player.profile.admin {
+            // The F4 menu's tools fly and teleport. Held back like anybody
+            // else, an admin stood still for the others after every teleport,
+            // and was kicked after a few (until 0.5.0).
+            player.guard.accept(at_ms);
+        } else if player
+            .expected_at
+            .is_some_and(|(to, until)| at_ms < until && to.distance_sq(input.position) < 60.0 * 60.0)
+        {
+            player.expected_at = None;
             player.guard.accept(at_ms);
         } else {
             let from = player.position;
@@ -2246,6 +2427,9 @@ impl Core {
             return false;
         }
         let from = vehicle.position;
+        if self.players.get(&player_id).is_some_and(|player| player.profile.admin) {
+            vehicle.guard.last_ms = 0; // the next place is taken as it is
+        }
         match vehicle.guard.check(
             from,
             input.position,
@@ -2331,6 +2515,7 @@ impl Core {
 
     /// Seats `player_id` in `vehicle_id`. Returns the broadcast events on
     /// success, or a human-readable reason that is sent back to the client.
+    #[cfg(test)]
     pub fn enter_vehicle(
         &mut self,
         player_id: u64,
@@ -2348,6 +2533,19 @@ impl Core {
         vehicle_id: u64,
         seat: u8,
         at_ms: u64,
+    ) -> Result<Vec<WorldEvent>, String> {
+        self.take_seat(player_id, vehicle_id, seat, at_ms, MAX_VEHICLE_ENTRY_DISTANCE)
+    }
+
+    /// `reach`: how far the player may be from the vehicle, by what the server
+    /// has of both, when it stands still.
+    fn take_seat(
+        &mut self,
+        player_id: u64,
+        vehicle_id: u64,
+        seat: u8,
+        at_ms: u64,
+        reach: f32,
     ) -> Result<Vec<WorldEvent>, String> {
         if seat as usize >= MAX_VEHICLE_SEATS {
             return Err(format!("seat {seat} is out of range"));
@@ -2368,7 +2566,7 @@ impl Core {
         let near_last = player_position.distance_sq(vehicle.position).sqrt();
         let near_predicted = player_position.distance_sq(vehicle.predicted(at_ms)).sqrt();
         let entry_distance = near_last.min(near_predicted);
-        let allowed = MAX_VEHICLE_ENTRY_DISTANCE + vehicle.speed() * 0.5;
+        let allowed = reach + vehicle.speed() * 0.5;
         if !entry_distance.is_finite() || entry_distance > allowed {
             return Err(format!(
                 "too far from vehicle {vehicle_id} ({entry_distance:.1} m, limit {allowed:.1} m)"
@@ -2415,7 +2613,7 @@ impl Core {
         }
         vehicle.occupants[seat as usize] = player_id;
         if seat == 0 {
-            if vehicle.last_driver != player_id {
+            if vehicle.last_driver != player_id || vehicle.mover != 0 {
                 // They number their states by themselves. Before 0.4.0 the car
                 // stood still for everybody until the new driver had sent more
                 // of them than the one before: minutes, after a long drive.
@@ -2423,6 +2621,7 @@ impl Core {
             }
             vehicle.driver = player_id;
             vehicle.last_driver = player_id;
+            vehicle.mover = 0;
             vehicle.last_input_doors = 0;
             // A new driver owns the transform from its first packet; do not
             // judge it against the previous driver's last report time.
@@ -2484,7 +2683,7 @@ impl Core {
             .map(|vehicle| vehicle.id)
         {
             let mut outcome = EventOutcome::default();
-            match self.enter_vehicle_at(player_id, existing, seat, at_ms) {
+            match self.take_seat(player_id, existing, seat, at_ms, MAX_VEHICLE_CLAIM_DISTANCE) {
                 Ok(events) => outcome.broadcast = events,
                 Err(reason) => {
                     return EventOutcome::rejected(existing, seat, reason);
@@ -2555,11 +2754,13 @@ impl Core {
         outcome
             .broadcast
             .push(WorldEvent::VehicleSpawned { vehicle: snapshot });
-        match self.enter_vehicle_at(player_id, id, seat, at_ms) {
+        // Whoever claims a vehicle sits in it already, in his own game. A car from the menu stands some way off with him at the
+        // wheel, and the server hears of his step to it a few packets later. Until 0.5.0 the limit for walking up to a car (12 m)
+        // counted here too: the claim was refused, and the others saw him in no car until his game had asked again.
+        match self.take_seat(player_id, id, seat, at_ms, MAX_VEHICLE_CLAIM_DISTANCE) {
             Ok(events) => outcome.broadcast.extend(events),
             Err(reason) => {
-                // Cannot happen for a fresh vehicle at the claimer's position,
-                // but never leave a claim half-done.
+                // Cannot happen for a fresh vehicle, but never leave a claim half-done.
                 warn!(vehicle = id, player = player_id, %reason, "claim could not seat its claimer");
                 self.vehicles.remove(&id);
                 outcome.broadcast.clear();
@@ -3038,6 +3239,68 @@ impl Core {
         }
     }
 
+    /// Takes the empty vehicles away that this admin had put into the world
+    /// (`admin_spawn_vehicle`). Says how many that were.
+    pub fn admin_tidy_vehicles(&mut self, by: u64, at_ms: u64) -> usize {
+        let before: Vec<u64> = self
+            .vehicles
+            .values()
+            .filter(|vehicle| vehicle.owner == by && vehicle.claim == 0 && vehicle.is_empty())
+            .map(|vehicle| vehicle.id)
+            .collect();
+        for vehicle_id in &before {
+            self.admin_remove_vehicle(*vehicle_id, at_ms);
+        }
+        before.len()
+    }
+
+    /// A vehicle an admin puts at a place, for everybody. It is theirs, so it
+    /// goes like any other that nobody uses, and once they have left. Unless
+    /// `keep`, the empty ones they had put there before go first.
+    pub fn admin_spawn_vehicle(
+        &mut self,
+        by: u64,
+        model: u64,
+        position: Vec3,
+        yaw: f32,
+        keep: bool,
+        at_ms: u64,
+    ) -> Option<VehicleSnapshot> {
+        if !position.is_finite() || !yaw.is_finite() || model == 0 {
+            return None;
+        }
+        if !keep {
+            self.admin_tidy_vehicles(by, at_ms);
+        }
+        if self.vehicles.len() >= MAX_VEHICLES {
+            return None;
+        }
+        let half = yaw.to_radians() / 2.0;
+        let id = self.alloc_vehicle_id();
+        let mut vehicle = Vehicle::new(id, model, position, at_ms);
+        vehicle.rotation = Quat {
+            x: 0.0,
+            y: 0.0,
+            z: half.sin(),
+            w: half.cos(),
+        };
+        vehicle.owner = by;
+        vehicle.last_update_ms = at_ms;
+        let snapshot = vehicle.snapshot_at(at_ms);
+        self.vehicles.insert(id, vehicle);
+        info!(
+            vehicle = id,
+            owner = by,
+            model = format_args!("{model:016x}"),
+            at = ?(position.x, position.y, position.z),
+            "vehicle spawned by an admin"
+        );
+        self.pending_events.push(WorldEvent::VehicleSpawned {
+            vehicle: snapshot.clone(),
+        });
+        Some(snapshot)
+    }
+
     /// Server/mod/admin vehicle. These have no owner and never despawn.
     pub fn spawn_vehicle(&mut self, model: u64, position: Vec3) -> Option<VehicleSnapshot> {
         if self.vehicles.len() >= MAX_VEHICLES || !position.is_finite() || model == 0 {
@@ -3094,6 +3357,7 @@ impl Core {
         true
     }
 
+    #[cfg(test)]
     pub fn admin_kick(&mut self, player_id: u64) -> bool {
         if !self.players.contains_key(&player_id) {
             return false;
@@ -3108,9 +3372,7 @@ impl Core {
         let Some(player) = self.players.get(&player_id) else {
             return false;
         };
-        self.policy
-            .banned
-            .insert(Self::normalized_name(&player.profile.name));
+        self.policy.ban(&player.name_key, player.account_id);
         self.pending_kicks
             .push((player_id, "banned by a server administrator".to_string()));
         self.pending_disconnects.push(player_id);
@@ -3437,6 +3699,11 @@ impl Core {
         true
     }
 
+    /// Takes a ban or a block back. False when there was none.
+    pub fn admin_lift(&mut self, name: &str) -> bool {
+        Self::clean_name(name).is_some_and(|name| self.policy.lift(&Self::normalized_name(&name)))
+    }
+
     pub fn admin_block(&mut self, name: &str) -> bool {
         let Some(name) = Self::clean_name(name) else {
             return false;
@@ -3484,6 +3751,7 @@ impl Core {
         self.policy.blocked.len()
     }
 
+    #[cfg(test)]
     pub fn take_disconnects(&mut self) -> Vec<u64> {
         std::mem::take(&mut self.pending_disconnects)
     }
@@ -4192,7 +4460,7 @@ mod tests {
         let mut core = Core::new("test", 0);
         core.set_ac(3, 10_000);
         let (id, _) = core.join("Pedestrian").unwrap();
-        let mut thrown = |core: &mut Core, seq: u32, flags: u32| {
+        let thrown = |core: &mut Core, seq: u32, flags: u32| {
             let mut input = test_input(seq, 0.0, 0.0, 0.0);
             input.velocity = Vec3::new(45.0, 0.0, 12.0);
             input.flags = flags;
@@ -4319,6 +4587,105 @@ mod tests {
         let world = core.world_snapshot();
         assert_eq!(world.clock_seconds, 0);
         assert_eq!(world.day, 1);
+    }
+
+    /// What an admin holds stays, whatever he sets meanwhile, until he lets go.
+    #[test]
+    fn a_held_clock_stands_and_a_held_weather_stays() {
+        let mut core = Core::new("test", 0);
+        core.advance_world(1_000);
+        assert!(core.set_world_weather(6));
+        core.hold_world(WorldHold { clock: true, weather: true });
+        assert!(core.set_world_time(3, 30));
+        for second in 2..600u64 {
+            core.advance_world(second * 1_000);
+        }
+        let world = core.world_snapshot();
+        assert_eq!((world.clock_seconds, world.weather), (3 * 3600 + 30 * 60, 6));
+        core.hold_world(WorldHold { clock: false, weather: true });
+        for second in 600..1_200u64 {
+            core.advance_world(second * 1_000);
+        }
+        let world = core.world_snapshot();
+        assert_eq!((world.clock_seconds, world.weather), (3 * 3600 + 30 * 60 + 600 * 30, 6));
+        // Let go: the schedule of that hour.
+        core.hold_world(WorldHold::default());
+        core.advance_world(1_201_000);
+        let world = core.world_snapshot();
+        let block = u64::from(world.clock_seconds) / WEATHER_BLOCK_SECONDS as u64;
+        assert_eq!(world.weather, weather_for_block(world.day, block));
+    }
+
+    /// The F4 menu's tools teleport and fly: an admin is where his game says,
+    /// at once, however often. Anybody else is held, and kicked in the end.
+    #[test]
+    fn an_admin_may_teleport_and_a_player_may_not() {
+        let mut core = Core::new("test", 0);
+        core.set_admins("Admin");
+        core.set_ac(5, 60_000);
+        let (admin, _) = core.join("Admin").unwrap();
+        let (player, _) = core.join("Player").unwrap();
+        warp_around(&mut core, admin, 15, 1_500);
+        let stats = core.stats();
+        assert_eq!((stats.kicked, stats.rejected_teleport, stats.rejected_movement), (0, 0, 0));
+        warp_around(&mut core, player, 15, 1_500);
+        assert_eq!(core.stats().kicked, 1);
+        assert_eq!(core.take_kicks()[0].0, player);
+        // With the first word of his game he is there, not after a while.
+        assert!(core.apply_player_input_at(admin, test_input(90_000, -4_000.0, 10.0, 10.0), 900_000));
+        assert_eq!(core.players[&admin].position.x, -4_000.0);
+    }
+
+    /// A player an admin takes somewhere is there at once, once.
+    #[test]
+    fn a_player_an_admin_brings_is_there_at_once() {
+        let mut core = Core::new("test", 0);
+        let (player, _) = core.join("Player").unwrap();
+        assert!(core.apply_player_input_at(player, test_input(1, 10.0, 10.0, 10.0), 1_000));
+        assert!(!core.apply_player_input_at(player, test_input(2, 2_000.0, 10.0, 10.0), 1_100));
+        assert!(core.apply_player_input_at(player, test_input(3, 10.5, 10.0, 10.0), 1_200));
+        assert!(core.expect_at(player, Vec3::new(2_000.0, 10.0, 10.0), 1_200));
+        // Until his game has him there he is where he was.
+        assert!(core.apply_player_input_at(player, test_input(4, 11.0, 10.0, 10.0), 1_300));
+        assert!(core.apply_player_input_at(player, test_input(5, 2_010.0, 12.0, 10.0), 3_000));
+        assert_eq!(core.players[&player].position.x, 2_010.0);
+        // Once: the way back is a jump like any other.
+        assert!(!core.apply_player_input_at(player, test_input(6, 11.0, 10.0, 10.0), 3_100));
+        assert!(!core.expect_at(99, Vec3::new(0.0, 0.0, 0.0), 1_200));
+    }
+
+    /// For everybody, his own, and never more than he wants to keep.
+    #[test]
+    fn what_an_admin_spawns_is_his_and_goes() {
+        let mut core = Core::new("test", 0);
+        let (admin, _) = core.join("Admin").unwrap();
+        let (guest, _) = core.join("Guest").unwrap();
+        assert!(core.apply_player_input_at(admin, test_input(1, 0.0, 0.0, 0.0), 1_000));
+        assert!(core.apply_player_input_at(guest, test_input(1, 4.0, 0.0, 0.0), 1_000));
+        let put = |core: &mut Core, x: f32, keep: bool| {
+            core.admin_spawn_vehicle(admin, 77, Vec3::new(x, 0.0, 0.0), 90.0, keep, 1_000).map(|vehicle| vehicle.id)
+        };
+        let first = put(&mut core, 5.0, false).unwrap();
+        let seen = core.snapshot_for(guest).unwrap().vehicles;
+        let car = seen.iter().find(|vehicle| vehicle.id == first).expect("the guest sees it");
+        assert_eq!((car.owner, car.model), (admin, 77));
+        assert!((car.rotation.z - 0.5f32.sqrt()).abs() < 1e-4 && (car.rotation.w - 0.5f32.sqrt()).abs() < 1e-4);
+        assert!(core.take_events().iter().any(|event| matches!(event, WorldEvent::VehicleSpawned { vehicle } if vehicle.id == first)));
+        // The next one replaces it, unless he keeps it; one somebody sits in stays anyway.
+        let second = put(&mut core, 6.0, false).unwrap();
+        assert!(!core.vehicles.contains_key(&first));
+        assert!(core.enter_vehicle_at(guest, second, 0, 1_100).is_ok());
+        let third = put(&mut core, 8.0, false).unwrap();
+        let fourth = put(&mut core, 12.0, true).unwrap();
+        assert!([second, third, fourth].iter().all(|id| core.vehicles.contains_key(id)));
+        assert_eq!(core.admin_tidy_vehicles(admin, 1_200), 2);
+        assert!(core.vehicles.contains_key(&second));
+        // Nobody needs it any more: gone like any other after ten minutes.
+        assert!(core.exit_vehicle_at(guest, 1_300).is_some());
+        core.sweep_vehicles(1_300 + CLAIMED_IDLE_DESPAWN_MS + 1);
+        assert!(!core.vehicles.contains_key(&second));
+        assert!(core.admin_spawn_vehicle(admin, 0, Vec3::new(0.0, 0.0, 0.0), 0.0, true, 1).is_none());
+        assert!(core.admin_spawn_vehicle(admin, 7, Vec3::new(f32::NAN, 0.0, 0.0), 0.0, true, 1).is_none());
     }
 
     #[test]
@@ -4839,6 +5206,27 @@ mod tests {
         assert_eq!(core.vehicle_count(), 0);
     }
 
+    /// A car from the menu, with its driver at the wheel, some way off from where the server has him (0.5.0).
+    #[test]
+    fn a_claim_seats_its_driver_as_far_away_as_a_claim_may_be() {
+        let mut core = Core::new("test", 0);
+        let (driver, _) = core.join("Driver").unwrap();
+        let (walker, _) = core.join("Walker").unwrap();
+        assert!(core.apply_player_input_at(driver, test_input(1, 0.0, 0.0, 0.0), 1_000));
+        assert!(core.apply_player_input_at(walker, test_input(1, 0.0, 0.0, 0.0), 1_000));
+        let car = claim(&mut core, driver, 1, 25.0, 0.0, 0, 1_100);
+        assert_eq!(core.vehicles[&car].driver, driver);
+        assert_eq!(core.players[&driver].vehicle_id, car);
+        // His next state comes from the car, and that is no jump.
+        assert!(core.apply_player_input_at(driver, test_input(2, 25.0, 0.0, 0.0), 1_140));
+        assert_eq!(core.players[&driver].position.x, 25.0);
+        // The same claim once more, as after a lost answer.
+        assert_eq!(claim(&mut core, driver, 1, 25.0, 0.0, 0, 1_200), car);
+        // Whoever walks up to a car still has to be near it.
+        let refused = core.enter_vehicle_at(walker, car, 1, 1_300).unwrap_err();
+        assert!(refused.contains("too far from vehicle"), "{refused}");
+    }
+
     #[test]
     fn a_claimer_removes_its_own_vehicle_for_everyone() {
         let mut core = Core::new("test", 0);
@@ -4922,6 +5310,54 @@ mod tests {
         // Burnt out is a wreck too, without the explosion.
         assert!(core.set_vehicle_damage_at(friend, second, burst, 0.0, 300_400).is_ok());
         assert!(core.vehicles[&second].is_wrecked());
+    }
+
+    #[test]
+    fn an_empty_car_is_where_the_game_says_that_moves_it() {
+        use crate::extensions::EmptyMove;
+        let mut core = Core::new("test", 0);
+        let (driver, _) = core.join("Driver").unwrap();
+        let (friend, _) = core.join("Friend").unwrap();
+        let (far, _) = core.join("Far").unwrap();
+        assert!(core.apply_player_input_at(driver, test_input(1, 0.0, 0.0, 0.0), 1_000));
+        assert!(core.apply_player_input_at(friend, test_input(1, 6.0, 0.0, 0.0), 1_000));
+        assert!(core.apply_player_input_at(far, test_input(1, 100.0, 0.0, 0.0), 1_000));
+        let car = claim(&mut core, driver, 1, 0.0, 0.0, 0, 1_000);
+        let to = |seq: u32, x: f32, vx: f32| EmptyMove {
+            vehicle: car,
+            seq,
+            position: Vec3::new(x, 0.0, 0.0),
+            rotation: Quat::IDENTITY,
+            velocity: Vec3::new(vx, 0.0, 0.0),
+        };
+        let place = |core: &Core| {
+            let seen = core.snapshot_for(friend).unwrap().vehicles.into_iter().find(|v| v.id == car).unwrap();
+            (seen.position.x, seen.velocity.x, seen.seq)
+        };
+        // As long as somebody drives it only he moves it.
+        assert!(core.move_empty_vehicle_at(driver, &to(5, 1.0, 5.0), 1_100).is_err());
+        assert!(core.exit_vehicle_at(driver, 1_200).is_some());
+        // He jumped out: it rolls on. Nobody else moves it meanwhile.
+        assert!(core.move_empty_vehicle_at(driver, &to(10, 2.0, 5.0), 1_300).is_ok());
+        assert_eq!(place(&core), (2.0, 5.0, 10));
+        assert!(core.move_empty_vehicle_at(friend, &to(11, 2.5, 5.0), 1_400).is_err());
+        assert!(core.move_empty_vehicle_at(driver, &to(60, 3.0, 0.0), 1_500).is_ok());
+        assert_eq!(place(&core), (3.0, 0.0, 60));
+        // A friend pushes it a little later; his clock is a little slow, and still that is news.
+        assert!(core.move_empty_vehicle_at(friend, &to(58, 3.2, 1.0), 2_300).is_ok());
+        assert_eq!(place(&core), (3.2, 1.0, 61));
+        // Not from far away, not to somewhere it cannot have got to, not faster than any car, and nothing that is no place.
+        assert!(core.move_empty_vehicle_at(far, &to(500, 3.4, 1.0), 9_000).is_err());
+        assert!(core.move_empty_vehicle_at(friend, &to(500, 900.0, 1.0), 9_000).is_err());
+        assert!(core.move_empty_vehicle_at(friend, &to(500, 3.4, 9_000.0), 9_000).is_err());
+        assert!(core.move_empty_vehicle_at(friend, &to(500, f32::NAN, 0.0), 9_000).is_err());
+        assert!(core.move_empty_vehicle_at(friend, &EmptyMove { rotation: Quat { x: 0.0, y: 0.0, z: 0.0, w: 0.0 }, ..to(500, 3.4, 0.0) }, 9_000).is_err());
+        assert!(core.move_empty_vehicle_at(friend, &EmptyMove { vehicle: 9_999, ..to(500, 3.4, 0.0) }, 9_000).is_err());
+        assert_eq!(place(&core), (3.2, 1.0, 61));
+        // Who gets in then drives it from his first state on, whatever he numbers them by.
+        assert!(core.enter_vehicle_at(driver, car, 0, 9_100).is_ok());
+        assert_eq!(place(&core).2, 0);
+        assert!(core.move_empty_vehicle_at(friend, &to(500, 3.4, 0.0), 9_200).is_err());
     }
 
     #[test]
@@ -5090,6 +5526,85 @@ mod tests {
             username: format!("user{account_id}"),
             display_name: format!("User {account_id}"),
         }
+    }
+
+    #[test]
+    fn a_name_belongs_to_the_first_account_that_plays_with_it() {
+        let dir = std::env::temp_dir().join(format!("pnet-name-owner-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("progression.json");
+        std::fs::write(&file, r#"{"version":1,"players":{"old hand":{"name":"Old Hand","xp":50,"level":1,"balance":900,"last_seen_ms":5}}}"#).unwrap();
+        let (alice, bob) = (test_identity(1), test_identity(2));
+        {
+            let mut core = Core::new("test", 7);
+            core.load_progression(&file).unwrap();
+            // Somebody without an account plays as before, and nothing is his.
+            let (guest, profile) = core.join("Old Hand").unwrap();
+            assert_eq!(profile.balance, 900);
+            core.leave(guest);
+            let (id, profile) = core.join_account("Old Hand", Some(&alice)).unwrap();
+            assert_eq!((profile.balance, core.player_account(id)), (900, Some(1)));
+            core.leave(id);
+            assert_eq!(core.join_account("old hand", Some(&bob)), Err(JoinError::NameOfAccount));
+            assert_eq!(core.join("OLD HAND"), Err(JoinError::NameOfAccount));
+            let saved = core.progression_changes().unwrap();
+            saved.store.lock().save(saved.changes).unwrap();
+        }
+        // It stays so after a restart, and one account can own several names.
+        let mut core = Core::new("test", 7);
+        core.load_progression(&file).unwrap();
+        assert_eq!(core.join("Old Hand"), Err(JoinError::NameOfAccount));
+        let (id, _) = core.join_account("Old Hand", Some(&alice)).unwrap();
+        assert!(core.join_account("Second", Some(&alice)).is_ok());
+        assert_eq!(core.join_account("Old Hand", Some(&alice)), Err(JoinError::NameTaken), "he is in already");
+        core.leave(id);
+        for text in [JoinError::NameOfAccount.to_string(), JoinError::Suspended.to_string()] {
+            assert!(text.len() <= 58, "{text}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_ban_holds_the_account_and_can_be_lifted() {
+        let mut core = Core::new("test", 0);
+        let (mallory, bob) = (test_identity(5), test_identity(6));
+        let (id, _) = core.join_account("Mallory", Some(&mallory)).unwrap();
+        assert!(core.admin_ban(id));
+        core.leave(id);
+        assert_eq!(core.join_account("Mallory", Some(&mallory)), Err(JoinError::Banned));
+        assert_eq!(core.join_account("Somebody Else", Some(&mallory)), Err(JoinError::Banned), "a new name does not help");
+        assert_eq!(core.join("Mallory"), Err(JoinError::Banned));
+        let (id, _) = core.join_account("Bob", Some(&bob)).unwrap();
+        core.leave(id);
+        // The file keeps it, and a file from before accounts can still be read.
+        let text = serde_json::to_string(core.policy()).unwrap();
+        assert_eq!(serde_json::from_str::<NamePolicy>(&text).unwrap(), *core.policy());
+        assert_eq!(serde_json::from_str::<NamePolicy>(r#"{"banned":["x"]}"#).unwrap().banned.len(), 1);
+        assert!(core.admin_lift(" MALLORY "));
+        assert!(!core.admin_lift("Mallory"), "there is nothing left to lift");
+        assert!(core.join_account("Somebody Else", Some(&mallory)).is_ok());
+        // Allowing a name lifts its ban too. Until 0.4.0 the button said so and did nothing.
+        let (id, _) = core.join("Carol").unwrap();
+        core.admin_ban(id);
+        core.leave(id);
+        assert!(core.admin_allow("Carol") && core.join("Carol").is_ok());
+        assert!(core.admin_lift("Carol") && core.policy().allowed.is_empty(), "the allow list gives a name back too");
+    }
+
+    #[test]
+    fn whoever_is_suspended_has_to_go() {
+        let mut core = Core::new("test", 0);
+        core.enable_test_accounts();
+        let (alice, bob) = (test_identity(1), test_identity(2));
+        let (alice_id, _) = core.join_account("Alice", Some(&alice)).unwrap();
+        core.join_account("Bob", Some(&bob)).unwrap();
+        assert_eq!(core.set_suspended([1, 9].into()), 1);
+        assert_eq!(core.set_suspended([1, 9].into()), 0, "he is told once");
+        core.leave(alice_id);
+        assert_eq!(core.join_account("Alice", Some(&alice)), Err(JoinError::Suspended));
+        assert_eq!(core.set_suspended(HashSet::new()), 0);
+        assert!(core.join_account("Alice", Some(&alice)).is_ok());
     }
 
     #[test]

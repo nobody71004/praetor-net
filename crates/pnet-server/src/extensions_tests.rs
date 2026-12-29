@@ -7,6 +7,7 @@ struct FakeWorld {
     kicked: Vec<(u64, String)>,
     discarded: Vec<(u64, u64)>,
     damaged: Vec<(u64, u64, u32, f32)>,
+    moved: Vec<(u64, EmptyMove)>,
     /// How often somebody asked for a copy of everybody.
     copies: std::cell::Cell<usize>,
     // ---- Admin menu state the fake core keeps.
@@ -21,6 +22,8 @@ struct FakeWorld {
     next_vehicle: u64,
     /// The vehicle a player sits in.
     aboard: BTreeMap<u64, u64>,
+    held: WorldHold,
+    expected: Vec<(u64, Vec3)>,
 }
 
 impl FakeWorld {
@@ -95,6 +98,10 @@ impl World for FakeWorld {
         self.damaged.push((player, vehicle, flags, health));
         Ok(())
     }
+    fn vehicle_moved(&mut self, player: u64, moved: &EmptyMove) -> Result<(), &'static str> {
+        self.moved.push((player, *moved));
+        Ok(())
+    }
     fn admin_server_name(&self) -> String {
         "Fake Server".into()
     }
@@ -164,6 +171,31 @@ impl World for FakeWorld {
         let vehicle = fake_vehicle(self.next_vehicle, model, at, 0, Vec::new());
         self.vehicles.push(vehicle.clone());
         Some(vehicle)
+    }
+    fn admin_spawn_vehicle_here(&mut self, by: u64, model: u64, at: Vec3, yaw: f32, keep: bool) -> Option<VehicleSnapshot> {
+        if !keep {
+            self.admin_tidy_vehicles(by);
+        }
+        let id = self.admin_spawn_vehicle(model, at)?.id;
+        let vehicle = self.vehicles.iter_mut().find(|v| v.id == id)?;
+        vehicle.owner = by;
+        vehicle.rotation.z = yaw;
+        Some(vehicle.clone())
+    }
+    fn admin_tidy_vehicles(&mut self, by: u64) -> usize {
+        let before = self.vehicles.len();
+        self.vehicles.retain(|v| v.owner != by);
+        before - self.vehicles.len()
+    }
+    fn admin_held(&self) -> WorldHold {
+        self.held
+    }
+    fn admin_expect_at(&mut self, player: u64, at: Vec3) {
+        self.expected.push((player, at));
+    }
+    fn admin_hold(&mut self, hold: WorldHold) -> bool {
+        self.held = hold;
+        true
     }
     fn admin_remove_vehicle(&mut self, vehicle: u64) -> bool {
         let before = self.vehicles.len();
@@ -465,6 +497,20 @@ fn resources_run_commands_filter_chat_talk_to_clients_and_ship_client_scripts() 
         assert!(ext.on_message(&mut world, 2, &damage(bad)).0, "{bad}");
     }
     assert_eq!(world.damaged.len(), 1);
+    let moved = |payload: &str| ClientMessage::ScriptEvent { name: VEHICLE_MOVED_EVENT.into(), payload: payload.into() };
+    assert!(ext.on_message(&mut world, 2, &moved("[41,7,1.5,-2.25,30,0,0,0.6,0.8,3,-0.5,0]")).0);
+    let there = EmptyMove {
+        vehicle: 41,
+        seq: 7,
+        position: Vec3::new(1.5, -2.25, 30.0),
+        rotation: Quat { x: 0.0, y: 0.0, z: 0.6, w: 0.8 },
+        velocity: Vec3::new(3.0, -0.5, 0.0),
+    };
+    assert_eq!(world.moved, vec![(2, there)]);
+    for bad in ["[]", "[41,7,1,2,3,0,0,0,1]", "[41,-7,1,2,3,0,0,0,1,0,0,0]", "[41,7,1,2,\"3\",0,0,0,1,0,0,0]", "[41,7,1,2,null,0,0,0,1,0,0,0]"] {
+        assert!(ext.on_message(&mut world, 2, &moved(bad)).0, "{bad}");
+    }
+    assert_eq!(world.moved.len(), 1);
     assert_eq!(ext.stats.script_events_in, seen);
     ext.stats.script_events_rejected = 0;
 
@@ -676,6 +722,174 @@ fn an_admin_only_does_what_he_has_the_right_to() {
     let text = format!("{outs:?}");
     assert!(text.contains("right to run resources"), "{text}");
     let _ = std::fs::remove_file(audit);
+}
+
+/// One request of the F4 menu and its answer.
+fn admin_asks(ext: &mut Extensions, world: &mut FakeWorld, player: u64, request: &str) -> Value {
+    let message = ClientMessage::ScriptEvent { name: ADMIN_EVENT.into(), payload: request.into() };
+    let (_, outs) = ext.on_message(world, player, &message);
+    let text = outs
+        .iter()
+        .find_map(|out| match out {
+            Out::To(_, ServerMessage::ScriptEvent { name, payload }) if name == ADMIN_REPLY_EVENT => Some(payload.clone()),
+            _ => None,
+        })
+        .expect("an answer");
+    assert!(text.len() <= MAX_SCRIPT_PAYLOAD, "{} bytes", text.len());
+    serde_json::from_str(&text).expect("JSON")
+}
+
+/// The menu says where a vehicle goes; the ones from before make room unless
+/// the admin keeps them, and one request takes them all away.
+#[test]
+fn an_admin_puts_vehicles_where_he_wants_them() {
+    let mut world = FakeWorld::with(&[(1, "Admin", true, 5.0), (2, "Beta", false, 1.0)]);
+    let mut ext = Extensions::new(ExtConfig::default());
+    ext.on_join(&mut world, 1, "Admin");
+    let put = r#"[1,"spawn_vehicle","4892be1f9e76de37",10.5,-20.25,3.5,90,false]"#;
+    let first = admin_asks(&mut ext, &mut world, 1, put);
+    assert_eq!(first["ok"], true, "{first}");
+    assert_eq!(first["data"]["model"], "4892be1f9e76de37");
+    let car = &world.vehicles[0];
+    assert_eq!((car.position.x, car.position.y, car.position.z), (10.5, -20.25, 3.5));
+    assert_eq!((car.owner, car.rotation.z), (1, 90.0));
+    // Without `keep` the last one goes, with it both stay.
+    admin_asks(&mut ext, &mut world, 1, put);
+    assert_eq!(world.vehicles.len(), 1);
+    admin_asks(&mut ext, &mut world, 1, &put.replace("false", "true"));
+    assert_eq!(world.vehicles.len(), 2);
+    // Just the model, as before: beside the admin, the server's own.
+    admin_asks(&mut ext, &mut world, 1, r#"[2,"spawn_vehicle","4892be1f9e76de37"]"#);
+    assert_eq!((world.vehicles[2].owner, world.vehicles[2].position.x), (0, 5.0));
+    let gone = admin_asks(&mut ext, &mut world, 1, r#"[3,"tidy_vehicles"]"#);
+    assert_eq!(gone["data"]["removed"], 2);
+    assert_eq!(world.vehicles.len(), 1);
+    for wrong in [
+        r#"[4,"spawn_vehicle","4892be1f9e76de37",10.5,"x",3.5]"#,
+        r#"[5,"spawn_vehicle","0",1,2,3]"#,
+        r#"[6,"spawn_vehicle"]"#,
+    ] {
+        assert_eq!(admin_asks(&mut ext, &mut world, 1, wrong)["ok"], false, "{wrong}");
+    }
+    assert_eq!(admin_asks(&mut ext, &mut world, 2, put)["ok"], false);
+    assert_eq!(world.vehicles.len(), 1);
+}
+
+#[test]
+fn an_admin_holds_the_clock_and_the_weather() {
+    let mut world = FakeWorld::with(&[(1, "Admin", true, 0.0)]);
+    let mut ext = Extensions::new(ExtConfig::default());
+    ext.on_join(&mut world, 1, "Admin");
+    let said = admin_asks(&mut ext, &mut world, 1, r#"[1,"hold_time",true]"#);
+    assert_eq!((&said["data"]["clock_held"], &said["data"]["weather_held"]), (&Value::Bool(true), &Value::Bool(false)));
+    admin_asks(&mut ext, &mut world, 1, r#"[2,"hold_weather",true]"#);
+    assert_eq!(world.held, WorldHold { clock: true, weather: true });
+    admin_asks(&mut ext, &mut world, 1, r#"[3,"hold_time",false]"#);
+    assert_eq!(world.held, WorldHold { clock: false, weather: true });
+    assert_eq!(admin_asks(&mut ext, &mut world, 1, r#"[4,"hold_time"]"#)["ok"], false);
+}
+
+/// To a player, and a player to the admin: his game is told where, and the
+/// server knows that he is about to be there.
+#[test]
+fn an_admin_goes_to_a_player_and_brings_him() {
+    let mut world = FakeWorld::with(&[(1, "Admin", true, 5.0), (2, "Beta", false, 900.0)]);
+    let mut ext = Extensions::new(ExtConfig::default());
+    ext.on_join(&mut world, 1, "Admin");
+    let there = admin_asks(&mut ext, &mut world, 1, r#"[1,"where",2]"#);
+    assert_eq!((&there["data"]["name"], there["data"]["x"].as_f64()), (&Value::String("Beta".into()), Some(900.0)));
+    let message = ClientMessage::ScriptEvent { name: ADMIN_EVENT.into(), payload: r#"[2,"bring",2]"#.into() };
+    let (_, outs) = ext.on_message(&mut world, 1, &message);
+    let events = script_events(&outs);
+    let (_, _, told) = events.iter().find(|(id, name, _)| *id == 2 && name == ADMIN_BRING_EVENT).expect("Beta's game is told");
+    let told: Value = serde_json::from_str(told).unwrap();
+    assert_eq!((told["x"].as_f64(), &told["by"]), (Some(6.5), &Value::String("Admin".into())));
+    assert_eq!(world.expected.len(), 1);
+    assert_eq!((world.expected[0].0, world.expected[0].1.x), (2, 6.5));
+    for wrong in [r#"[3,"bring",1]"#, r#"[4,"bring",77]"#, r#"[5,"where",77]"#, r#"[6,"where"]"#] {
+        assert_eq!(admin_asks(&mut ext, &mut world, 1, wrong)["ok"], false, "{wrong}");
+    }
+    assert_eq!(admin_asks(&mut ext, &mut world, 2, r#"[7,"where",1]"#)["ok"], false);
+}
+
+/// Who sits in a car says what it wears; every game that shows it hears that,
+/// at once and when it changes, and nobody else can say it.
+#[test]
+fn a_car_looks_the_same_for_everybody() {
+    use carlooks::{VEHICLE_LOOKS_EVENT, VEHICLE_LOOK_EVENT};
+    let mut world = FakeWorld::with(&[(1, "Driver", false, 0.0), (2, "Friend", false, 5.0), (3, "Late", false, 9.0)]);
+    let mut ext = Extensions::new(ExtConfig::default());
+    for (id, name) in [(1, "Driver"), (2, "Friend"), (3, "Late")] {
+        ext.on_join(&mut world, id, name);
+    }
+    let mut say = |world: &mut FakeWorld, player: u64, name: &str, payload: &str| {
+        let (handled, outs) = ext.on_message(world, player, &ClientMessage::ScriptEvent { name: name.into(), payload: payload.into() });
+        assert!(handled);
+        script_events(&outs)
+    };
+    let look = |vehicle: u64, look: &str| format!("[{vehicle},\"{look}\"]");
+    // The friend's game wants to show the car before anybody said what it wears: it hears that, too.
+    let nothing = |vehicle: u64| (2, VEHICLE_LOOK_EVENT.to_string(), look(vehicle, ""));
+    assert_eq!(say(&mut world, 2, VEHICLE_LOOKS_EVENT, "[71,72]"), vec![nothing(71), nothing(72)]);
+    world.aboard.insert(1, 71);
+    let first = look(71, "A547B790:06540D01:AAADgvwA");
+    assert_eq!(say(&mut world, 1, VEHICLE_LOOK_EVENT, &first), vec![(2, VEHICLE_LOOK_EVENT.to_string(), first.clone())]);
+    // The same again is no news. Another paint is.
+    assert!(say(&mut world, 1, VEHICLE_LOOK_EVENT, &first).is_empty());
+    let second = look(71, "A547B790:00000000:AAADwP_u");
+    assert_eq!(say(&mut world, 1, VEHICLE_LOOK_EVENT, &second), vec![(2, VEHICLE_LOOK_EVENT.to_string(), second.clone())]);
+    // Who comes later asks and gets it as it is now.
+    assert_eq!(say(&mut world, 3, VEHICLE_LOOKS_EVENT, "[71]"), vec![(3, VEHICLE_LOOK_EVENT.to_string(), second.clone())]);
+    // Nobody paints a car from outside, and only names of parts go through.
+    assert!(say(&mut world, 3, VEHICLE_LOOK_EVENT, &look(71, "00000000:BADBADBA:")).is_empty());
+    for bad in ["", "xyz", "A547B790:06540D01", "A547B790:06540D0G:", "a547b790:06540d01:", "A547B790;06540D01:", "A547B790:06540D01:AAA", "A547B790:06540D01:AA+D", "D4F4F125,9ECDD611"] {
+        assert!(!carlooks::is_look(bad), "{bad}");
+        assert!(say(&mut world, 1, VEHICLE_LOOK_EVENT, &look(71, bad)).is_empty(), "{bad}");
+    }
+    for bad in ["[71]", "[0,\"A547B790:06540D01:AAAD\"]", "nonsense"] {
+        assert!(say(&mut world, 1, VEHICLE_LOOK_EVENT, bad).is_empty(), "{bad}");
+    }
+    // The longest one fits into a message, whatever number the vehicle has.
+    let longest = format!("A547B790:06540D01:{}", "AZ-_".repeat(176));
+    assert!(carlooks::is_look(&longest) && !carlooks::is_look(&(longest.clone() + "AAAA")));
+    assert!(look(u64::MAX, &longest).len() <= MAX_SCRIPT_PAYLOAD);
+    let many = format!("[{}]", (1..=41).map(|i| i.to_string()).collect::<Vec<_>>().join(","));
+    assert!(say(&mut world, 3, VEHICLE_LOOKS_EVENT, &many).is_empty());
+    // His game is a moment ahead of the server: it counts as soon as he sits there for it too.
+    let third = look(72, "00000000:11111111:");
+    assert!(say(&mut world, 1, VEHICLE_LOOK_EVENT, &third).is_empty());
+    world.aboard.insert(1, 72);
+    assert_eq!(script_events(&ext.tick(&mut world)), vec![(2, VEHICLE_LOOK_EVENT.to_string(), third)]);
+    assert_eq!(ext.cars.known(), 2);
+}
+
+/// However many resources there are, the menu sees every one: page after page.
+#[test]
+fn the_menu_sees_every_resource() {
+    let resources = temp_dir("many").join("resources");
+    let names: Vec<String> = (0..70).map(|i| format!("resource-with-a-long-name-{i:02}")).collect();
+    for name in &names {
+        let dir = resources.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("resource.json"), format!("{{\"name\":\"{name}\",\"version\":\"1.0.0\"}}")).unwrap();
+    }
+    let mut world = FakeWorld::with(&[(1, "Admin", true, 0.0)]);
+    let mut ext = Extensions::new(ExtConfig { resources_dir: Some(resources), ..Default::default() });
+    ext.on_join(&mut world, 1, "Admin");
+    let (mut seen, mut offset, mut pages) = (Vec::new(), 0, 0);
+    loop {
+        let page = admin_asks(&mut ext, &mut world, 1, &format!("[1,\"resources\",{offset}]"));
+        let data = &page["data"];
+        assert_eq!(data["total_available"], 70);
+        seen.extend(data["available"].as_array().unwrap().iter().map(|n| n.as_str().unwrap().to_string()));
+        offset = data["next"].as_u64().unwrap();
+        pages += 1;
+        if offset == 0 {
+            break;
+        }
+    }
+    assert_eq!(seen, names, "{pages} pages");
+    assert!(pages > 3);
 }
 
 /// Puts the parts of `leonida:ui` events together again, the way a game does.

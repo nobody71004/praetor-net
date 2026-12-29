@@ -405,6 +405,11 @@ impl Client {
         self.state11.as_ref().map_or(0, CellDecoder::input_spacing_ms)
     }
 
+    /// Whether the server takes this client's states packed (`moves`).
+    pub fn takes_moves(&self) -> bool {
+        self.state11.as_ref().is_some_and(CellDecoder::takes_moves)
+    }
+
     /// Datagrams of the server that nothing sent since has confirmed (`Pace`).
     pub fn unconfirmed(&self) -> u32 {
         self.unconfirmed

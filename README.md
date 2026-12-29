@@ -10,23 +10,23 @@
 </p>
 
 <p align="center">
-  <em>Public preview · version 0.4.0 · Rust 2021 · AGPL-3.0-or-later</em>
+  <em>Public preview · version 0.5.0 · Rust 2021 · AGPL-3.0-or-later</em>
 </p>
 
 > **pnet — Praetor Net — is the game networking stack of the future. It supports and syncs thousands of game clients effortlessly over raw UDP.**
 
 PRAETOR NET/1 is a complete, server-authoritative networking stack for real-time
 games. It owns the path from the encrypted handshake to the snapshot on the
-client: raw UDP records, session management, a 30 Hz authoritative world, a
-30 Hz interest-filtered snapshot pipeline, per-session congestion control and
-pacing, a small reliable control channel and a real client implementation.
+client: raw UDP records, session management, a 30 Hz authoritative world, an
+interest-filtered snapshot pipeline (30 a second, 60 while there is room to
+spare), per-session congestion control and pacing, a small reliable control channel and a real client implementation.
 
 It is built to remove the two limits that hold most game transports back:
 
 1. **TCP-style head-of-line blocking.** A late packet must not delay every newer
    packet. pnet sends every state update as its own UDP datagram.
-2. **Per-packet overhead.** A snapshot at 20 Hz leaves no room for 80-byte
-   envelopes or fixed 1 KiB cells. pnet uses a 37-byte record envelope and an
+2. **Per-packet overhead.** Thirty snapshots a second and more leave no room for
+   80-byte envelopes or fixed 1 KiB cells. pnet uses a 37-byte record envelope and an
    optional 11-byte-per-player compact snapshot.
 
 `pnet-server serve` runs a **zone cluster** by default: one gateway with up to 16
@@ -38,7 +38,7 @@ at 2.8 updates a second each. One process (`serve --legacy`) is described below.
 One process holds a fixed 8,192-session shard, keeps every client
 synchronised at 17.44 snapshots per second on loopback with stateless cookies,
 rekey and delta snapshots, and runs snapshot senders in parallel without a
-mutex on the 20 Hz path. Short WAN and lossy profile runs pass the 15 Hz p05
+mutex on the send path. It was asked for 20 a second in these runs. Short WAN and lossy profile runs pass the 15 Hz p05
 gate, and a 100-client mobile run passes at p05 15.3 Hz. An earlier build
 measured 16.66 Hz at 8,192 with 5% simulated loss and 30 ms jitter, before
 deltas. A 2,000-client run over a real WAN with the same
@@ -299,15 +299,16 @@ required game engine, launcher or account system.
 | Rekey | In-place key chain, 2^24 records per epoch by default, four-epoch overlap |
 | Replay defence | 32-packet sliding window, sequence-derived nonce |
 | Sessions | Fixed 8,192-slot table, salted 32-bit connection ids, source-address binding |
-| Tick / snapshot | 30 Hz authoritative tick, 20 Hz snapshot, configurable radius and entity cap |
+| Tick / snapshot | 30 Hz authoritative tick, 30 snapshots a second (`--snapshot-hz`), 60 while a cluster has room to spare, configurable radius and entity cap |
 | Interest | 50 m spatial grid, per-client radius, per-snapshot entity cap |
-| Snapshot path | Parallel build/seal/send threads, no 20 Hz mutex, per-session ACK loss control and token pacing |
+| Snapshot path | Parallel build/seal/send threads, no mutex, per-session ACK loss control and token pacing |
 | Delta snapshots | Optional per-session delta with absolute echo, keyframe every 40 frames, NACK recovery, optional RLE compression |
 | Migration | Authenticated path challenge before a source-address switch; client `rebind()` |
 | Operations | Prometheus `/metrics`, tracing spans, TCP shard handoff, rendezvous registry |
 | Reliable channel | Ordered delivery, cumulative and selective acks, 250 ms RTO, 900-byte bodies, queue classes with caps and deadlines |
 | Compact mode | 29-byte input, 26 + 11n snapshot, centimetre deltas, centidegree yaw |
 | Game mode | Bincode `ClientMessage` / `ServerMessage`, players, vehicles, NPCs, chat, voice, events |
+| Accounts | Signed tickets of an account service say who somebody is (Ed25519, for one server, a day); a server never sees a password. Optional (`--accounts-url`, `--require-account`), bans go by account |
 | Fragmentation | Up to 64 fragments per message, 2 s reassembly window, best-effort |
 | Disconnect | Batched removal, `PlayerLeft` events, vehicle cleanup, NPC handover |
 | Client | Non-blocking state machine, real handshake, encrypted records, snapshot decode |
@@ -326,7 +327,7 @@ flowchart TB
     P --> S
     S --> W["Authoritative world<br/>30 Hz tick · age inputs"]
     W --> G["Spatial grid<br/>50 m cells"]
-    G --> F["Snapshot frame<br/>20 Hz"]
+    G --> F["Snapshot frame<br/>30 to 60 Hz"]
     F --> T1["Snapshot sender 0..n<br/>build · encrypt · send"]
     T1 -->|encrypted snapshots| C
     S --> R["Reliable control<br/>Welcome · events · chat"]
@@ -347,7 +348,7 @@ flowchart TB
 4. **Tick.** The world clock advances at 30 Hz. Inputs age out; stale sessions
    are removed in one batch and their seats, vehicles and NPC ownership are
    released.
-5. **Snapshot.** At 20 Hz the world builds a read-only frame. Eight scoped
+5. **Snapshot.** At `--snapshot-hz` (30) the world builds a read-only frame. Eight scoped
    threads take disjoint chunks of the session table, build the per-client
    snapshot, encrypt it and send it. No session mutex is held on this path.
 6. **Control.** Welcome, roster events, chat and application events use the
@@ -459,8 +460,8 @@ Compact mode is the high-scale path. It does not need a game schema.
   RLE compression is negotiated with an input flag.
 - **Interest:** spatial grid at 50 m; default 80 m radius and 24 entities in the
   scale run. Both are configurable.
-- **Rate:** 20 Hz snapshots, 30 Hz tick. Input is client-driven; the load test
-  uses 10 Hz.
+- **Rate:** the scale runs asked for 20 snapshots a second and sent 10 inputs a
+  second; the tick is 30 Hz.
 
 ### Game protocol v8
 
@@ -647,8 +648,8 @@ pnet-server zone --id N --port PORT --map ... --peer ... --gateway-key ... --pee
 pnet-server gateway --zone ... --map ... --gateway-key ... [serve's client options]
 ```
 
-`serve` runs a cluster since 0.10.9: this process is the gateway and starts the
-zones itself. `serve --legacy` is the single process of 0.10.8 and before.
+`serve` runs a cluster since 0.2.0: this process is the gateway and starts the
+zones itself. `serve --legacy` is the single process of 0.1.0.
 `gateway` and `zone` start the parts by hand, for zones on several machines.
 See [docs/ZONE_SERVERS.md](docs/ZONE_SERVERS.md).
 
@@ -681,6 +682,9 @@ See [docs/ZONE_SERVERS.md](docs/ZONE_SERVERS.md).
 | `--handshake-workers` | `8` | Handshake worker threads |
 | `--hs-per-ip` | `32` | Handshakes per IP address and second; loopback addresses are not counted |
 | `--moderation` | `moderation.json` | Bans, blocked names and the allowlist |
+| `--accounts-url` | `https://leonidamp.org/api/account` | Account service whose signed tickets count here; `off`: players join by name only |
+| `--require-account` | off | Only let players in who are signed in to their account |
+| `--account-keys` | `account-public-keys.json` | Where the service's public keys are kept for a start without internet |
 | `--seconds` | `0` | Stop after N seconds; 0 runs forever |
 | `--name` | `Praetor Official` | Server name in Welcome |
 | `--report` | — | Write a JSON report on exit |

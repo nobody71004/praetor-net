@@ -16,6 +16,8 @@
 //! 3. The stage falls again when the one below should fit. That is an estimate,
 //!    so it is a try: a stage that does not hold is left alone for a while,
 //!    each time for twice as long, and a full server does not swing.
+//! 4. The first stage is a gift: twice as many snapshots as anybody needs, for
+//!    as long as most of the machine and of its line has nothing to do.
 //!
 //! Pure code: the gateway feeds it what it measured once a second.
 
@@ -40,6 +42,10 @@ const GROWTH_MOST: f32 = 4.0;
 const FALL_AT: f32 = 0.75;
 /// Below this the crowd is gone: no waiting, whatever happened before.
 const PLENTY: f32 = 0.40;
+/// The first stage ends and begins earlier than the others: it is only for a
+/// server that has time and a line to spare.
+const GIFT_ENDS: f32 = 0.45;
+const GIFT_BEGINS: f32 = 0.35;
 /// Seconds in a row: a machine that others use too has bad moments of one or
 /// two, and they are over before a lower rate could help.
 const RISE_AFTER: u32 = 3;
@@ -80,6 +86,9 @@ pub(super) struct Second {
     /// Sessions whose clients are silent get none and cost nothing, until the
     /// clients are back.
     pub served: f32,
+    /// Share of the line that the snapshots took. 0 when nobody knows how much
+    /// it carries.
+    pub line: f32,
 }
 
 impl Default for Second {
@@ -91,6 +100,7 @@ impl Default for Second {
             filled: 1.0,
             growth: 1.0,
             served: 1.0,
+            line: 0.0,
         }
     }
 }
@@ -128,7 +138,11 @@ impl Stages {
         };
         let pass = now.pass * now.growth.clamp(1.0, GROWTH_MOST);
         // One pass in three late: over the limit, whatever they cost.
+        let line = now.line * now.growth.clamp(1.0, GROWTH_MOST);
         let need = pass.max(now.late * 2.7).max(merge_at(self.stage));
+        // The line is minded where the bytes of a snapshot are (`set_ceiling`);
+        // twice as many of them are not worth much of it.
+        let gift_over = self.stage == 0 && need.max(line) > GIFT_ENDS;
         self.wait = self.wait.saturating_sub(1);
         if let Some(since) = &mut self.since_fall {
             *since += 1;
@@ -137,7 +151,7 @@ impl Stages {
                 self.retry = 0;
             }
         }
-        if need > RISE_AT {
+        if need > RISE_AT || gift_over {
             self.above += 1;
             self.below = 0;
             // Far over: do not wait for the second opinion.
@@ -160,8 +174,14 @@ impl Stages {
         let spent = STAGES[self.stage].allowance() * now.filled.min(1.0);
         let wanted = if now.filled < FILLED { spent } else { f32::MAX };
         let dearer = STAGES[self.stage - 1].cost_of(wanted) / STAGES[self.stage].cost_of(wanted);
-        let then = (pass / now.served.clamp(0.05, 1.0) * dearer).max(merge_at(self.stage - 1));
-        if then < FALL_AT && now.late < 0.1 && (self.wait == 0 || then < PLENTY) {
+        let of = |share: f32| share / now.served.clamp(0.05, 1.0) * dearer;
+        let then = of(pass).max(merge_at(self.stage - 1));
+        let (then, limit, plenty) = if self.stage == 1 {
+            (then.max(of(line)), GIFT_BEGINS, GIFT_BEGINS / 2.0)
+        } else {
+            (then, FALL_AT, PLENTY)
+        };
+        if then < limit && now.late < 0.1 && (self.wait == 0 || then < plenty) {
             self.below += 1;
             if self.below >= FALL_AFTER {
                 self.below = 0;
@@ -249,31 +269,74 @@ mod tests {
         for _ in 0..RISE_AFTER {
             second(&mut stages, 0.9);
         }
+        assert_eq!(STAGES[stages.stage()].name, "lavish", "first the gift");
+        for _ in 0..RISE_AFTER {
+            second(&mut stages, 0.9);
+        }
         assert_eq!(STAGES[stages.stage()].name, "busy");
         // It takes all of them back when there is time, however far that is.
         for _ in 0..(FALL_AFTER * 5) {
             second(&mut stages, 0.45);
         }
-        assert_eq!(stages.stage(), 0);
-        // Half of the time at 30 a second is not too much for any of them.
+        assert_eq!(stages.stage(), 1);
+        // Half of the time at 30 a second is not too much for any of them, but
+        // for twice as many it is.
         for _ in 0..100 {
-            assert_eq!(second(&mut stages, 0.5), 0);
+            assert_eq!(second(&mut stages, 0.5), 1);
+        }
+    }
+
+    /// Twice as many snapshots are only for a server that has nothing better to do.
+    #[test]
+    fn the_first_stage_is_for_who_has_plenty() {
+        let mut stages = Stages::default();
+        for _ in 0..100 {
+            assert_eq!(stages.second(pass(0.4)), 0, "it has time");
+        }
+        for _ in 1..RISE_AFTER {
+            assert_eq!(stages.second(pass(0.5)), 0);
+        }
+        assert_eq!(stages.second(pass(0.5)), 1, "half of its time is too much for it");
+        // Half of that would be 25 % at 30 a second, and it stays there: 50 % again.
+        for _ in 0..100 {
+            assert_eq!(stages.second(pass(0.5 * STAGES[1].cost() / STAGES[0].cost())), 1);
+        }
+        for _ in 0..FALL_AFTER {
+            stages.second(pass(0.05));
+        }
+        assert_eq!(stages.stage(), 0);
+        // It has time, but its line does not.
+        for _ in 0..RISE_AFTER {
+            stages.second(Second { line: 0.6, ..pass(0.05) });
+        }
+        assert_eq!(stages.stage(), 1);
+        for _ in 0..100 {
+            assert_eq!(stages.second(Second { line: 0.34, ..pass(0.04) }), 1);
+        }
+        for _ in 0..FALL_AFTER {
+            stages.second(Second { line: 0.02, ..pass(0.02) });
+        }
+        assert_eq!(stages.stage(), 0);
+        // A full line alone makes no other stage rise: the bytes in a snapshot are limited by it.
+        let mut stages = Stages { stage: 3, ..Stages::default() };
+        for _ in 0..20 {
+            assert_eq!(stages.second(Second { line: 1.0, ..pass(0.7) }), 3);
         }
     }
 
     #[test]
     fn the_stage_rises_before_the_server_is_late_and_falls_when_there_is_room() {
-        let mut stages = Stages::default();
+        let mut stages = Stages { stage: 1, ..Stages::default() };
         for _ in 0..100 {
-            assert_eq!(stages.second(pass(0.7)), 0, "70 % is fine");
+            assert_eq!(stages.second(pass(0.7)), 1, "70 % is fine");
         }
         for _ in 1..RISE_AFTER {
-            assert_eq!(stages.second(pass(0.9)), 0, "a bad second is not a trend");
+            assert_eq!(stages.second(pass(0.9)), 1, "a bad second is not a trend");
         }
-        assert_eq!(stages.second(pass(0.9)), 1);
+        assert_eq!(stages.second(pass(0.9)), 2);
         // At once when it is far over, and as many stages as it takes.
         let far = stages.second(pass(2.0));
-        assert!(STAGES[far].cost() * 2.0 / STAGES[1].cost() < AIM && STAGES[far - 1].cost() * 2.0 / STAGES[1].cost() >= AIM, "{far}");
+        assert!(STAGES[far].cost() * 2.0 / STAGES[2].cost() < AIM && STAGES[far - 1].cost() * 2.0 / STAGES[2].cost() >= AIM, "{far}");
         // The stage below would need more than there is: it stays.
         for _ in 0..50 {
             assert_eq!(stages.second(pass(FALL_AT * STAGES[far].cost() / STAGES[far - 1].cost() * 1.02)), far);
@@ -286,12 +349,12 @@ mod tests {
         assert_eq!(seconds, far as u32 * FALL_AFTER);
         assert_eq!(stages.second(pass(50.0)), STAGES.len() - 1, "a flood of players");
         // Thousands are coming: what is enough now is not in a second.
-        let mut stages = Stages::default();
-        assert_eq!(stages.second(pass(0.6)), 0);
-        assert!(stages.second(Second { growth: 3.0, ..pass(0.6) }) > 1);
+        let mut stages = Stages { stage: 1, ..Stages::default() };
+        assert_eq!(stages.second(pass(0.6)), 1);
+        assert!(stages.second(Second { growth: 3.0, ..pass(0.6) }) > 2);
         // Late for another reason than its own work: one stage.
-        let mut stages = Stages::default();
-        assert_eq!(stages.second(Second { pass: 0.5, late: 1.0, ..Second::default() }), 1);
+        let mut stages = Stages { stage: 1, ..Stages::default() };
+        assert_eq!(stages.second(Second { pass: 0.5, late: 1.0, ..Second::default() }), 2);
         // It never passes the last stage.
         for _ in 0..50 {
             stages.second(pass(5.0));

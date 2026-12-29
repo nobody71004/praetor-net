@@ -51,11 +51,6 @@ pub fn run(server: std::net::SocketAddr, public_key: &Path, at: [f32; 2], height
     })
 }
 
-fn upright(yaw: f32) -> game::Quat {
-    let (sin, cos) = (yaw / 2.0).sin_cos();
-    game::Quat { x: 0.0, y: 0.0, z: sin, w: cos }
-}
-
 struct Bot {
     client: Client,
     name: String,
@@ -207,7 +202,7 @@ impl Bot {
                         claim: 1,
                         model: car_model,
                         position: pos,
-                        rotation: upright(0.0),
+                        rotation: crate::upright(0.0),
                         seat: 0,
                         npc: 0,
                     });
@@ -270,7 +265,7 @@ impl Bot {
                         seq: vehicle_seq,
                         vehicle_id: car,
                         position: pos,
-                        rotation: upright(0.0),
+                        rotation: crate::upright(0.0),
                         velocity: game::Vec3::default(),
                         health: 1000.0,
                         doors: 0,

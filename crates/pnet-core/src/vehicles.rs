@@ -267,7 +267,7 @@ impl VehicleStore {
             .map(|vehicle| vehicle.id);
         if let Some(vehicle_id) = existing {
             let mut outcome = EventOutcome::default();
-            match self.enter(player_id, player_pos, 0, vehicle_id, seat, at_ms) {
+            match self.take_seat(player_id, player_pos, 0, vehicle_id, seat, at_ms, MAX_VEHICLE_CLAIM_DISTANCE) {
                 Ok(events) => outcome.broadcast = events,
                 Err(reason) => return EventOutcome::rejected(vehicle_id, seat, reason),
             }
@@ -321,7 +321,8 @@ impl VehicleStore {
         outcome
             .broadcast
             .push(WorldEvent::VehicleSpawned { vehicle: snapshot });
-        match self.enter(player_id, player_pos, 0, id, seat, at_ms) {
+        // Whoever claims a vehicle sits in it already in his own game: the limit for walking up to one does not count here.
+        match self.take_seat(player_id, player_pos, 0, id, seat, at_ms, MAX_VEHICLE_CLAIM_DISTANCE) {
             Ok(events) => outcome.broadcast.extend(events),
             Err(reason) => {
                 self.vehicles.remove(&id);
@@ -354,6 +355,20 @@ impl VehicleStore {
         seat: u8,
         at_ms: u64,
     ) -> Result<Vec<WorldEvent>, String> {
+        self.take_seat(player_id, player_pos, current_vehicle, vehicle_id, seat, at_ms, MAX_VEHICLE_ENTRY_DISTANCE)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn take_seat(
+        &mut self,
+        player_id: u64,
+        player_pos: Vec3,
+        current_vehicle: u64,
+        vehicle_id: u64,
+        seat: u8,
+        at_ms: u64,
+        reach: f32,
+    ) -> Result<Vec<WorldEvent>, String> {
         if seat as usize >= MAX_VEHICLE_SEATS {
             return Err(format!("seat {seat} is out of range"));
         }
@@ -362,7 +377,7 @@ impl VehicleStore {
             .get(&vehicle_id)
             .ok_or_else(|| format!("vehicle {vehicle_id} does not exist"))?;
         let distance = player_pos.distance_sq(vehicle.position).sqrt();
-        let allowed = MAX_VEHICLE_ENTRY_DISTANCE + vehicle.speed() * 0.5;
+        let allowed = reach + vehicle.speed() * 0.5;
         if !distance.is_finite() || distance > allowed {
             return Err(format!(
                 "too far from vehicle {vehicle_id} ({distance:.1} m, limit {allowed:.1} m)"

@@ -18,6 +18,11 @@
 //!   crowd costs a few more, not ten times.
 //! * Who did not move or do anything since the last frame is left out and
 //!   repeated only now and then.
+//! * Who sits in a car is where the car is. Its record comes with every frame,
+//!   his own with one in four (0.5.0): in traffic that is a third less.
+//! * What a receiver was told is not said again (0.5.0). The states of a game's
+//!   pedestrians come ten times a second and frames sixty times: each state is
+//!   sent once, in the first frame there is after it. See [`Span`].
 //! * Nothing refers to an earlier frame. A lost datagram costs one update of
 //!   the players in it; there are no keyframes, confirmations or baselines, and
 //!   the server remembers nothing per receiver but a frame counter.
@@ -33,7 +38,9 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::game_protocol::{NpcSnapshot, Vec3, VehicleSnapshot, WorldSnapshot, NPC_KIND_PED, NPC_KIND_VEHICLE};
+use crate::game_protocol::{
+    NpcSnapshot, Vec3, VehicleSnapshot, WorldSnapshot, FLAG_AIMING, FLAG_SHOOTING, NPC_KIND_PED, NPC_KIND_VEHICLE,
+};
 use crate::npcs;
 use crate::packet::MAX_PLAIN;
 use crate::proto10::{
@@ -70,8 +77,10 @@ const ORIGIN: i32 = 32_768;
 /// The slowest ring is sent once in this many frames.
 const PHASES: u32 = 64;
 const MAX_LOG: u32 = 6;
-/// Who does not move is repeated once in this many frames (1 << 3).
+/// Who does not move is repeated once in this many frames (1 << 3), and who
+/// rides along once in 1 << 2.
 const STILL_LOG: u32 = 3;
+const RIDE_LOG: u32 = 2;
 
 const HEADER: usize = 18;
 const BLOCK_HEADER: usize = 5;
@@ -87,7 +96,6 @@ const PLAYERS: u8 = 0;
 const VEHICLES: u8 = 1;
 const NPCS: u8 = 2;
 const TAG_NAMES: u8 = 0x80;
-const STILL: u8 = 0x80;
 /// In a block's tag: these did not move, and will not until a record in another
 /// kind of block says so.
 const TAG_STILL: u8 = 8;
@@ -97,6 +105,9 @@ const OWN_VEHICLE: u8 = 2;
 /// The players he watches follow. Only for a client that asked for it: one
 /// that does not know of it could not read on.
 const OWN_WATCHED: u8 = 4;
+/// Nothing follows for this one: the server takes the client's states packed
+/// (`moves`, 0.5.0). Older clients pass over it.
+const OWN_PACKS: u8 = 8;
 
 /// Entities one request may name, and requests remembered per session.
 pub const MAX_WANT: usize = 120;
@@ -109,6 +120,12 @@ pub struct CellView {
     pub vehicle_radius: f32,
     /// Bytes of other players, cars and NPCs per frame.
     pub bytes: usize,
+    /// How many times more rarely than usual everybody comes who is not near,
+    /// as a power of two (`throttle::Stage::thin`).
+    pub thin: u32,
+    /// Frames from one of the receiver's to his next, as a power of two. Filled
+    /// in by [`CellSession::encode`], which knows which ones he got.
+    pub missed: u32,
 }
 
 impl Default for CellView {
@@ -117,6 +134,8 @@ impl Default for CellView {
             player_radius: 350.0,
             vehicle_radius: 450.0,
             bytes: 2_600,
+            thin: 0,
+            missed: 0,
         }
     }
 }
@@ -617,18 +636,81 @@ fn get_npc(r: &mut Reader, region: (u32, u32)) -> Option<(NpcQ, u8)> {
 // The shared frame
 // ---------------------------------------------------------------------------
 
-/// The records of one cell: first who moved lately, then who did not.
+/// The records of one cell, in parts. First who moved lately, by how many frames
+/// ago his state came up: part 0 is this one, part `n` those from `1 << (n - 1)`
+/// to `1 << n`. A ring that is sent once in `1 << n` frames leaves out everybody
+/// behind part `n`, since it had its turn while his state was here already.
+/// Then who only rides along, and last who did not move.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Span {
     from: u32,
-    still: u32,
+    ends: [u32; STILL],
     to: u32,
+    /// Bytes a frame of those who move, when everybody is sent no more often
+    /// than he has something new.
+    own: u32,
 }
+
+/// The parts of a cell behind those who move.
+const RIDING: usize = 7;
+const STILL: usize = 8;
+/// From here on a state is so old that the next one is late: it is sent again as
+/// seldom as those who stand, so that nobody takes the entity for gone.
+const OVERDUE: usize = 4;
 
 impl Span {
     fn is_empty(&self) -> bool {
         self.to == self.from
     }
+
+    fn part(&self, n: usize) -> (u32, u32) {
+        (
+            if n == 0 { self.from } else { self.ends[n - 1] },
+            if n == STILL { self.to } else { self.ends[n] },
+        )
+    }
+}
+
+/// The part for a state that came up so many frames ago.
+fn part_of(frames: u32) -> usize {
+    ((u32::BITS - frames.leading_zeros()) as usize).min(RIDING - 1)
+}
+
+/// Bytes of a ring or a cell in one frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Cost {
+    /// When everybody is in every frame.
+    all: usize,
+    /// And when he is only as often as he has something new.
+    own: usize,
+}
+
+impl Cost {
+    /// For a ring that is sent once in `1 << log` frames.
+    fn at(&self, log: u32) -> usize {
+        (self.all >> log).min(self.own)
+    }
+
+    /// With a cell's share of the headers.
+    fn with_header(self) -> Self {
+        Self {
+            all: self.all + 2,
+            own: self.own + 2,
+        }
+    }
+
+    fn add(&mut self, other: Cost) {
+        self.all += other.all;
+        self.own += other.own;
+    }
+}
+
+/// An entity's state: the frame that had it first, and how many frames lie
+/// between two of them, as a power of two.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Since {
+    serial: u32,
+    pace: u8,
 }
 
 /// Cell -> range of records. Cells come in Morton order, so the 64 cells of an
@@ -737,7 +819,7 @@ struct Level {
 
 impl Level {
     /// The part of `from..to` that is due in these slots.
-    fn due(&self, from: u32, to: u32, slots: (u8, u8)) -> (u32, u32) {
+    fn due(&self, (from, to): (u32, u32), slots: (u8, u8)) -> (u32, u32) {
         if slots == (0, PHASES as u8) || from == to {
             return (from, to);
         }
@@ -752,8 +834,13 @@ impl Level {
     }
 
     /// Bytes a frame of the full rate has from this cell.
-    fn cost(&self, span: Span) -> usize {
-        self.len(span.from, span.still) + (self.len(span.still, span.to) >> STILL_LOG)
+    fn cost(&self, span: Span) -> Cost {
+        let len = |(from, to)| self.len(from, to);
+        let seldom = (len(span.part(RIDING)) >> RIDE_LOG) + (len(span.part(STILL)) >> STILL_LOG);
+        Cost {
+            all: self.len(span.from, span.ends[RIDING - 1]) + seldom,
+            own: span.own as usize + seldom,
+        }
     }
 }
 
@@ -770,8 +857,10 @@ struct Layer {
     /// The records in the order of the source list.
     bytes: Vec<u8>,
     off: Vec<u32>,
-    /// Frame slot, and `STILL` for who did not change lately.
-    phase: Vec<u8>,
+    /// Part of the cell (see [`Span`]) `<< 6`, and frame slot.
+    phase: Vec<u16>,
+    /// See [`Since::pace`].
+    pace: Vec<u8>,
     /// `finest cell << 32 | index`, sorted: every cell of every grid is a run.
     order: Vec<u64>,
     levels: [OnceLock<Level>; LEVELS],
@@ -785,14 +874,16 @@ impl Layer {
         at: impl Fn(&E) -> Vec3 + Sync,
         // Whether anybody is sent this one.
         there: impl Fn(&E) -> bool + Sync,
-        // Whether the entity at this index changed lately.
-        moved: impl Fn(usize) -> bool + Sync,
+        // The part of a cell that the entity at this index belongs to, and how
+        // often its states come.
+        tells: impl Fn(usize) -> (usize, u8) + Sync,
         write: impl Fn(&mut Vec<u8>, &E, [i32; 3]) + Sync,
     ) -> Self {
         struct Piece {
             bytes: Vec<u8>,
             ends: Vec<u32>,
-            phase: Vec<u8>,
+            phase: Vec<u16>,
+            pace: Vec<u8>,
             order: Vec<u64>,
         }
         let encode = |first: usize, part: &[E]| {
@@ -800,13 +891,16 @@ impl Layer {
                 bytes: Vec::with_capacity(part.len() * 26),
                 ends: Vec::with_capacity(part.len()),
                 phase: Vec::with_capacity(part.len()),
+                pace: Vec::with_capacity(part.len()),
                 order: Vec::with_capacity(part.len()),
             };
             for (i, e) in part.iter().enumerate() {
                 let pos = quant_pos(at(e));
                 write(&mut piece.bytes, e, pos);
                 piece.ends.push(piece.bytes.len() as u32);
-                piece.phase.push(phase_of(id(e)) | if moved(first + i) { 0 } else { STILL });
+                let (section, pace) = tells(first + i);
+                piece.phase.push((section as u16) << 6 | phase_of(id(e)) as u16);
+                piece.pace.push(pace);
                 if !there(e) {
                     continue;
                 }
@@ -843,6 +937,7 @@ impl Layer {
             layer.bytes = piece.bytes;
             layer.off.extend(piece.ends);
             layer.phase = piece.phase;
+            layer.pace = piece.pace;
             layer.order = piece.order;
             return layer;
         }
@@ -851,6 +946,7 @@ impl Layer {
             layer.bytes.extend_from_slice(&piece.bytes);
             layer.off.extend(piece.ends.iter().map(|end| base + end));
             layer.phase.extend_from_slice(&piece.phase);
+            layer.pace.extend_from_slice(&piece.pace);
         }
         // Sorted runs: merge them two by two.
         let mut runs: Vec<Vec<u64>> = pieces.into_iter().map(|piece| piece.order).collect();
@@ -881,7 +977,7 @@ impl Layer {
             };
             out.off.push(0);
             let mut cells: Vec<(u32, Span)> = Vec::new();
-            let mut inside: Vec<(u8, u32)> = Vec::new();
+            let mut inside: Vec<(u16, u32)> = Vec::new();
             let mut from = 0;
             while from < n {
                 let key = (self.order[from] >> shift) as u32;
@@ -897,18 +993,28 @@ impl Layer {
                 if inside.len() > 1 {
                     inside.sort_unstable();
                 }
-                let still = inside.partition_point(|(phase, _)| *phase < STILL);
-                for &(phase, index) in &inside {
+                let mut span = Span {
+                    from: from as u32,
+                    ends: [from as u32; STILL],
+                    to: to as u32,
+                    own: 0,
+                };
+                // In 1/32 bytes: a small record that comes seldom is not nothing.
+                let mut own = 0u64;
+                for (n, &(phase, index)) in inside.iter().enumerate() {
                     let (a, b) = (self.off[index as usize], self.off[index as usize + 1]);
                     out.bytes.extend_from_slice(&self.bytes[a as usize..b as usize]);
                     out.off.push(out.bytes.len() as u32);
-                    out.phase.push(phase & !STILL);
+                    out.phase.push((phase & 63) as u8);
+                    let section = (phase >> 6) as usize;
+                    if section < RIDING {
+                        own += u64::from(b - a) << 5 >> self.pace[index as usize];
+                    }
+                    for end in &mut span.ends[section.min(STILL)..] {
+                        *end = (from + n + 1) as u32;
+                    }
                 }
-                let span = Span {
-                    from: from as u32,
-                    still: (from + still) as u32,
-                    to: to as u32,
-                };
+                span.own = (own >> 5) as u32;
                 cells.push((key, span));
                 from = to;
             }
@@ -938,14 +1044,33 @@ fn merge(a: &[u64], b: &[u64]) -> Vec<u64> {
 /// How long somebody who stopped still counts as moving: until every ring has
 /// had its turn once, those from 128 m on with one frame in four. Before
 /// 0.4.0 who was far away heard of it with the still ones, once in eight.
-/// `interval_ms`: between two frames of a receiver, `beat_ms`: between two of
-/// the server's.
-pub fn moved_window_ms(interval_ms: u64, beat_ms: u64) -> u64 {
-    interval_ms * 4 + beat_ms + 10
+/// `interval_ms`: between two frames of a receiver, `thin`: as in [`CellView`],
+/// `beat_ms`: between two of the server's.
+pub fn moved_window_ms(interval_ms: u64, thin: u32, beat_ms: u64) -> u64 {
+    (interval_ms * 4 << thin) + beat_ms + 10
 }
 
-/// When each entity of a list sorted by id last changed: now, unless the list
-/// before had the same.
+/// Something about each entity of a list sorted by id, made from what it was in
+/// the list before, if it was in there.
+fn carry<E, S: Copy>(
+    list: &[E],
+    before: Option<(&[E], &[S])>,
+    id: impl Fn(&E) -> u64,
+    next: impl Fn(Option<(&E, S)>, &E) -> S,
+) -> Vec<S> {
+    let (old, had) = before.unwrap_or((&[], &[]));
+    let mut at = 0;
+    list.iter()
+        .map(|e| {
+            while at < old.len() && id(&old[at]) < id(e) {
+                at += 1;
+            }
+            next(old.get(at).filter(|was| id(was) == id(e)).map(|was| (was, had[at])), e)
+        })
+        .collect()
+}
+
+/// When each entity last changed: now, unless the list before had the same.
 fn changes<E>(
     list: &[E],
     before: Option<(&[E], &[u64])>,
@@ -953,21 +1078,61 @@ fn changes<E>(
     id: impl Fn(&E) -> u64,
     same: impl Fn(&E, &E) -> bool,
 ) -> Vec<u64> {
-    let Some((old, at)) = before else {
-        return vec![now; list.len()];
-    };
-    let mut next = 0;
-    list.iter()
-        .map(|e| {
-            while next < old.len() && id(&old[next]) < id(e) {
-                next += 1;
-            }
-            match old.get(next) {
-                Some(was) if id(was) == id(e) && same(was, e) => at[next].min(now),
-                _ => now,
-            }
-        })
-        .collect()
+    carry(list, before, id, |was, e| match was {
+        Some((was, at)) if same(was, e) => at.min(now),
+        _ => now,
+    })
+}
+
+/// Since which frame each entity's state is here, and how far apart its states
+/// come: at the pace of the last two, unless that was a pause.
+fn states<E>(
+    list: &[E],
+    before: Option<(&[E], &[Since])>,
+    serial: u32,
+    id: impl Fn(&E) -> u64,
+    same: impl Fn(&E, &E) -> bool,
+) -> Vec<Since> {
+    carry(list, before, id, |was, e| match was {
+        Some((was, since)) if same(was, e) => since,
+        Some((_, since)) => {
+            let frames = serial.wrapping_sub(since.serial);
+            // The nearest power of two: 7 frames are nearly 8. After a pause it is
+            // what it was before.
+            let pace = if frames <= 24 { (frames * 7 / 5).max(1).ilog2() as u8 } else { since.pace };
+            Since { serial, pace }
+        }
+        None => Since { serial, pace: 0 },
+    })
+}
+
+/// The same state as before, and nothing that the server itself changed.
+fn same_player_state(a: &PlayerState, b: &PlayerState) -> bool {
+    a.seq == b.seq
+        && a.position == b.position
+        && a.velocity == b.velocity
+        && (a.health, a.armor) == (b.health, b.armor)
+        && (a.flags, a.weapon, a.vehicle_id, a.seat) == (b.flags, b.weapon, b.vehicle_id, b.seat)
+        && (a.model, a.character_hash, a.level, a.xp) == (b.model, b.character_hash, b.level, b.xp)
+        && Arc::ptr_eq(&a.name, &b.name)
+}
+
+fn same_vehicle_state(a: &VehicleSnapshot, b: &VehicleSnapshot) -> bool {
+    a.seq == b.seq
+        && a.position == b.position
+        && a.velocity == b.velocity
+        && a.rotation == b.rotation
+        && a.health == b.health
+        && (a.doors, a.honk, a.engine, a.flags) == (b.doors, b.honk, b.engine, b.flags)
+        && (a.driver, a.owner, a.model) == (b.driver, b.owner, b.model)
+        && a.occupants == b.occupants
+}
+
+fn same_npc_state(a: &NpcSnapshot, b: &NpcSnapshot) -> bool {
+    a.position == b.position
+        && a.velocity == b.velocity
+        && (a.yaw, a.pitch) == (b.yaw, b.pitch)
+        && (a.flags, a.vehicle, a.seat, a.owner, a.model, a.kind) == (b.flags, b.vehicle, b.seat, b.owner, b.model, b.kind)
 }
 
 /// Who moves is never the same, however little it was since the last frame:
@@ -1014,6 +1179,28 @@ fn same_npc(a: &NpcSnapshot, b: &NpcSnapshot) -> bool {
         && stands(b.velocity)
         && close_by(a.position, b.position, 0.02)
         && close_by(a.velocity, b.velocity, 0.05)
+        && (a.flags, a.vehicle, a.seat, a.owner, a.model) == (b.flags, b.vehicle, b.seat, b.owner, b.model)
+}
+
+/// Nothing new about somebody in a car but where it is. Who aims or shoots out
+/// of it has more to tell.
+fn same_ride(a: &PlayerState, b: &PlayerState) -> bool {
+    const BUSY: u32 = FLAG_AIMING | FLAG_SHOOTING;
+    b.vehicle_id != 0
+        && b.flags & BUSY == 0
+        && (a.vehicle_id, a.seat, a.flags, a.weapon) == (b.vehicle_id, b.seat, b.flags, b.weapon)
+        && a.health == b.health
+        && a.armor == b.armor
+        && a.model == b.model
+        && a.character_hash == b.character_hash
+        && a.level == b.level
+        && Arc::ptr_eq(&a.name, &b.name)
+}
+
+fn same_npc_ride(a: &NpcSnapshot, b: &NpcSnapshot) -> bool {
+    const BUSY: u32 = FLAG_AIMING | FLAG_SHOOTING;
+    b.vehicle != 0
+        && b.flags & BUSY == 0
         && (a.flags, a.vehicle, a.seat, a.owner, a.model) == (b.flags, b.vehicle, b.seat, b.owner, b.model)
 }
 
@@ -1114,7 +1301,7 @@ fn near_limit(level: usize, near: usize) -> usize {
 struct Ring<'a> {
     level: usize,
     cells: Cells<'a>,
-    bytes: usize,
+    bytes: Cost,
     log: u32,
     /// Its rate when there is room, and how far away it begins, in finest cells.
     least: u32,
@@ -1132,7 +1319,7 @@ const NEAREST: f32 = 0.125;
 /// 0.3.0 it was the one that cost most. In a crowd those were the farthest,
 /// and when they could not get any slower everybody else had to.)
 fn choose_rates(rings: &mut Vec<Ring>, budget: usize) {
-    let cost = |ring: &Ring, log: u32| (ring.bytes >> log) + BLOCK_HEADER;
+    let cost = |ring: &Ring, log: u32| ring.bytes.at(log) + BLOCK_HEADER;
     // The farthest are too many even at the slowest rate: the view gets
     // shorter, and those who are in it stay fresh.
     while rings.len() > 1 {
@@ -1151,7 +1338,7 @@ fn choose_rates(rings: &mut Vec<Ring>, budget: usize) {
             .filter(|(_, ring)| ring.log < MAX_LOG)
             .min_by(|(_, a), (_, b)| {
                 let old = |ring: &Ring| (1u32 << ring.log) as f32 / ring.away;
-                old(a).total_cmp(&old(b)).then(b.bytes.cmp(&a.bytes))
+                old(a).total_cmp(&old(b)).then(b.bytes.all.cmp(&a.bytes.all))
             })
             .map(|(at, _)| at);
         let Some(at) = freshest else {
@@ -1182,8 +1369,8 @@ fn choose_rates(rings: &mut Vec<Ring>, budget: usize) {
 /// Cells that hold somebody: where, who, and their bytes at the full rate.
 #[derive(Default)]
 struct RingCells {
-    cells: Vec<(u32, u32, Span, u32)>,
-    bytes: usize,
+    cells: Vec<(u32, u32, Span, Cost)>,
+    bytes: Cost,
     /// On the last grid: how many cells out it goes.
     far: i32,
 }
@@ -1207,7 +1394,8 @@ impl Cells<'_> {
 /// in a crowd looked through the same large ones around it.
 #[derive(Default)]
 struct Anchor {
-    /// Bytes in the nine cells around, plus one; zero: not known yet.
+    /// Bytes a frame of those in the nine cells around, plus one; zero: not
+    /// known yet.
     nine: [AtomicU32; 3],
     ring: [OnceLock<Box<RingCells>>; 3],
 }
@@ -1219,6 +1407,12 @@ pub struct CellFrame {
     base: u32,
     /// When each player, vehicle and NPC last changed, in server time.
     changed: [Vec<u64>; 3],
+    /// Since when each player and NPC only rides along. Now, for everybody else.
+    rides: [Vec<u64>; 2],
+    /// Counts the frames that were built one after another, and the one that had
+    /// each player's, vehicle's and NPC's state first.
+    serial: u32,
+    news: [Vec<Since>; 3],
     layers: [Layer; 3],
     /// NPCs on foot and cars, per 64 m cell and per owner.
     npc_cells: IdMap<u32, (u16, u16)>,
@@ -1247,15 +1441,38 @@ impl CellFrame {
             .min()
             .unwrap_or(0);
         let now = raw.server_time_ms;
-        let old = before.map(|frame| (&*frame.raw, &frame.changed));
+        let old = before.map(|frame| (&*frame.raw, &frame.changed, &frame.rides));
+        let serial = before.map_or(0, |frame| frame.serial.wrapping_add(1));
+        let had = before.map(|frame| (&*frame.raw, &frame.news));
+        let news = [
+            states(&raw.players, had.map(|(raw, at)| (&raw.players[..], &at[0][..])), serial, |p| p.id, same_player_state),
+            states(&raw.vehicles, had.map(|(raw, at)| (&raw.vehicles[..], &at[1][..])), serial, |v| v.id, same_vehicle_state),
+            states(&raw.npcs, had.map(|(raw, at)| (&raw.npcs[..], &at[2][..])), serial, |n| n.id as u64, same_npc_state),
+        ];
         let changed = [
-            changes(&raw.players, old.map(|(raw, at)| (&raw.players[..], &at[0][..])), now, |p| p.id, same_player),
-            changes(&raw.vehicles, old.map(|(raw, at)| (&raw.vehicles[..], &at[1][..])), now, |v| v.id, same_vehicle),
-            changes(&raw.npcs, old.map(|(raw, at)| (&raw.npcs[..], &at[2][..])), now, |n| n.id as u64, same_npc),
+            changes(&raw.players, old.map(|(raw, at, _)| (&raw.players[..], &at[0][..])), now, |p| p.id, same_player),
+            changes(&raw.vehicles, old.map(|(raw, at, _)| (&raw.vehicles[..], &at[1][..])), now, |v| v.id, same_vehicle),
+            changes(&raw.npcs, old.map(|(raw, at, _)| (&raw.npcs[..], &at[2][..])), now, |n| n.id as u64, same_npc),
+        ];
+        let rides = [
+            changes(&raw.players, old.map(|(raw, _, at)| (&raw.players[..], &at[0][..])), now, |p| p.id, same_ride),
+            changes(&raw.npcs, old.map(|(raw, _, at)| (&raw.npcs[..], &at[1][..])), now, |n| n.id as u64, same_npc_ride),
         ];
         let lately = |kind: usize| {
-            let at = &changed[kind];
-            move |index: usize| now.saturating_sub(at[index]) <= window_ms
+            let (at, ride) = (&changed[kind], [Some(&rides[0]), None, Some(&rides[1])][kind]);
+            let news = &news[kind];
+            move |index: usize| {
+                let old = |at: &Vec<u64>| now.saturating_sub(at[index]) > window_ms;
+                let Since { serial: first, pace } = news[index];
+                let part = if old(at) {
+                    STILL
+                } else if ride.is_some_and(old) {
+                    RIDING
+                } else {
+                    part_of(serial.wrapping_sub(first))
+                };
+                (part, pace)
+            }
         };
         let players = Layer::build(
             &raw.players,
@@ -1312,6 +1529,9 @@ impl CellFrame {
             built_us: 0,
             base,
             changed,
+            rides,
+            serial,
+            news,
             raw,
         };
         // The grids every open place uses. The finer ones are built by the
@@ -1393,7 +1613,7 @@ impl CellFrame {
         let mut bytes = 0;
         for (cx, cy) in around(at.0 >> level, at.1 >> level, level) {
             let span = table.get(code(cx, cy));
-            bytes += if span.is_empty() { 0 } else { grid.cost(span) };
+            bytes += if span.is_empty() { 0 } else { grid.cost(span).at(0) };
         }
         if let Some(anchor) = anchor {
             anchor.nine[kind].store(bytes as u32 + 1, Relaxed);
@@ -1435,7 +1655,7 @@ impl CellFrame {
         let mut table = grid.table.cursor();
         let mut ring = RingCells {
             cells: Vec::with_capacity(27),
-            bytes: 0,
+            bytes: Cost::default(),
             far,
         };
         let most = 0xffff >> level;
@@ -1445,9 +1665,9 @@ impl CellFrame {
             }
             let span = table.get(code(cx as u32, cy as u32));
             if !span.is_empty() {
-                let bytes = grid.cost(span) + 2;
-                ring.bytes += bytes;
-                ring.cells.push((cx as u32, cy as u32, span, bytes as u32));
+                let bytes = grid.cost(span).with_header();
+                ring.bytes.add(bytes);
+                ring.cells.push((cx as u32, cy as u32, span, bytes));
             }
         };
         let (x, y) = (at.0 >> level, at.1 >> level);
@@ -1491,8 +1711,6 @@ impl CellFrame {
         if layer.order.is_empty() {
             return Vec::new();
         }
-        // NPCs come every second frame at most, as in protocol 10.
-        let base = (kind == NPCS) as u32;
         // Distance from the middle of the receiver's own cell to the nearest
         // point of another cell, in finest cells.
         let reach = radius / (FINE as f32 * crate::proto10::POS_STEP) + (1 << near) as f32;
@@ -1518,19 +1736,19 @@ impl CellFrame {
                         ..RingCells::default()
                     };
                     for cell in all.cells.iter().filter(|(cx, cy, ..)| close(*cx, *cy, level)) {
-                        some.bytes += cell.3 as usize;
+                        some.bytes.add(cell.3);
                         some.cells.push(*cell);
                     }
                     cells = Cells::Own(some);
                 }
             }
             let bytes = cells.get().bytes;
-            if bytes > 0 {
-                let least = base.max(match distance {
+            if bytes.all > 0 {
+                let least = match distance {
                     ..16 => 0,
-                    16..32 => 1,
-                    _ => 2,
-                });
+                    16..32 => 1 + view.thin,
+                    _ => 2 + view.thin,
+                };
                 rings.push(Ring {
                     level,
                     cells,
@@ -1551,9 +1769,9 @@ impl CellFrame {
         for (cx, cy) in around(at.0 >> near, at.1 >> near, near) {
             let span = table.get(code(cx, cy));
             if !span.is_empty() {
-                let bytes = grid.cost(span) + 2;
-                nine.bytes += bytes;
-                nine.cells.push((cx, cy, span, bytes as u32));
+                let bytes = grid.cost(span).with_header();
+                nine.bytes.add(bytes);
+                nine.cells.push((cx, cy, span, bytes));
             }
         }
         add(near, 0, Cells::Own(nine));
@@ -1577,8 +1795,8 @@ impl CellFrame {
         // must leave room for the others.
         if let Some(first) = rings.first_mut().filter(|ring| ring.level == near) {
             let limit = near_limit(near, near_bytes(kind, view)) * 3 / 2;
-            while first.log < MAX_LOG && first.bytes >> first.log > limit && budget > 0 {
-                if first.bytes >> first.log <= budget / 3 {
+            while first.log < MAX_LOG && first.bytes.at(first.log) > limit && budget > 0 {
+                if first.bytes.at(first.log) <= budget / 3 {
                     break;
                 }
                 first.log += 1;
@@ -1587,6 +1805,14 @@ impl CellFrame {
             first.away = (1 << near) as f32 * NEAREST;
         }
         choose_rates(&mut rings, budget);
+        // Whoever has something new less often than his ring has a turn costs the
+        // same without waiting for it.
+        for ring in &mut rings {
+            let costs = ring.bytes.at(ring.log);
+            while ring.log > 0 && ring.bytes.at(ring.log - 1) <= costs + costs / 16 {
+                ring.log -= 1;
+            }
+        }
         rings
     }
 
@@ -1596,22 +1822,34 @@ impl CellFrame {
         let mut copy = |blocks: &mut Blocks, kind: u8, rings: &[Ring]| {
             for ring in rings {
                 let grid = self.layers[kind as usize].level(ring.level);
-                let still = ring.log.max(STILL_LOG);
-                let (now, seldom) = (slots(ring.log, pass), slots(still, pass));
+                let still = ring.log.max(STILL_LOG + view.thin);
+                let ride = ring.log.max(RIDE_LOG + view.thin);
+                let (now, along, seldom) = (slots(ring.log, pass), slots(ride, pass), slots(still, pass));
+                // His last turn in this ring was that many frames ago: whose
+                // state is older than that was in it.
+                let news = (ring.log + view.missed) as usize;
+                // An NPC's states are far apart. How long he is kept without
+                // another one goes by the rate a block says it has.
+                let rate = if kind == NPCS { still } else { ring.log };
                 let up = COARSEST - ring.level;
                 for &(cx, cy, span, _) in &ring.cells.get().cells {
                     if kind == PLAYERS {
                         in_range += span.to - span.from;
                     }
                     let region = (cx >> up, cy >> up);
-                    let due = grid.due(span.from, span.still, now);
-                    if due.0 != due.1 {
-                        blocks.copy(kind << 4 | ring.log as u8, region, grid, due);
+                    if ring.log == 0 && news < RIDING {
+                        // Everybody with something new, in one piece.
+                        blocks.copy(kind << 4 | rate as u8, region, grid, (span.from, span.ends[news]));
+                    } else {
+                        for part in 0..=news.min(RIDING - 1) {
+                            blocks.copy(kind << 4 | rate as u8, region, grid, grid.due(span.part(part), now));
+                        }
                     }
-                    let due = grid.due(span.still, span.to, seldom);
-                    if due.0 != due.1 {
-                        blocks.copy(kind << 4 | TAG_STILL | still as u8, region, grid, due);
+                    for part in OVERDUE.max(news + 1)..RIDING {
+                        blocks.copy(kind << 4 | still as u8, region, grid, grid.due(span.part(part), seldom));
                     }
+                    blocks.copy(kind << 4 | ride as u8, region, grid, grid.due(span.part(RIDING), along));
+                    blocks.copy(kind << 4 | TAG_STILL | still as u8, region, grid, grid.due(span.part(STILL), seldom));
                 }
             }
         };
@@ -1624,7 +1862,7 @@ impl CellFrame {
         };
         let npcs = rings(NPCS, npcs::NPC_INTEREST, view.bytes / 5);
         let cars = rings(VEHICLES, view.vehicle_radius, view.bytes * 3 / 10);
-        let used = |rings: &[Ring]| -> usize { rings.iter().map(|r| r.bytes >> r.log).sum() };
+        let used = |rings: &[Ring]| -> usize { rings.iter().map(|r| r.bytes.at(r.log)).sum() };
         let left = view.bytes.saturating_sub(used(&npcs) + used(&cars));
         let players = rings(PLAYERS, view.player_radius, left);
         copy(&mut blocks, PLAYERS, &players);
@@ -1668,7 +1906,12 @@ impl CellFrame {
             .min()
             .unwrap_or(OPEN_LEVEL);
         let cell = code((at.0 >> near) as u32, (at.1 >> near) as u32) as u64;
-        let key = cell << 32 | (near as u64) << 24 | (phase % PHASES) as u64 | ((view.bytes / 8) as u64 & 0xffff) << 6;
+        let key = cell << 32
+            | (view.thin as u64 & 3) << 30
+            | (view.missed as u64 & 7) << 27
+            | (near as u64) << 24
+            | ((view.bytes / 8) as u64 & 0xffff) << 6
+            | (phase % PHASES) as u64;
         let shard = &self.cache[(mix(key) >> 40) as usize % CACHE_SHARDS];
         if let Some(body) = shard.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
             return body.clone();
@@ -1831,6 +2074,49 @@ impl Phase {
     }
 }
 
+/// How far apart the frames are that a receiver gets, counted in those that were
+/// built. What came up since his last turn is news to him, so the widest gap of
+/// the last while counts: a state too often costs a few bytes, one too few is a
+/// jump on his screen.
+#[derive(Clone, Copy, Debug)]
+struct Gaps {
+    last: Option<u32>,
+    /// The widest of the frames that are counted now, and of those before them.
+    widest: [u32; 2],
+    counted: u32,
+}
+
+impl Default for Gaps {
+    fn default() -> Self {
+        Self {
+            last: None,
+            // Whoever comes was told nothing yet.
+            widest: [1, PHASES],
+            counted: 0,
+        }
+    }
+}
+
+impl Gaps {
+    /// The rings of an open place have their turn within so many frames.
+    const COUNT: u32 = 16;
+
+    /// For the frame that is sent now, as a power of two.
+    fn next(&mut self, serial: u32) -> u32 {
+        if let Some(last) = self.last {
+            self.widest[0] = self.widest[0].max(serial.wrapping_sub(last).clamp(1, PHASES));
+        }
+        self.last = Some(serial);
+        let widest = self.widest[0].max(self.widest[1]);
+        self.counted += 1;
+        if self.counted == Self::COUNT {
+            self.widest = [1, self.widest[0]];
+            self.counted = 0;
+        }
+        widest.next_power_of_two().ilog2()
+    }
+}
+
 /// All the server keeps per receiver.
 #[derive(Debug, Default)]
 pub struct CellSession {
@@ -1840,6 +2126,7 @@ pub struct CellSession {
     phase: Phase,
     /// The common count for the frame `is_turn` said yes to.
     common: Option<u32>,
+    gaps: Gaps,
     me: u32,
     wanted: Vec<(u8, u64)>,
     /// Whom he watches, each with his last place in a frame, and until when
@@ -1987,6 +2274,10 @@ impl CellSession {
         let player = &raw.players[me as usize];
         let pos = quant_pos(player.position);
         let at = (fine_cell(pos[0]), fine_cell(pos[1]));
+        let view = &CellView {
+            missed: self.gaps.next(frame.serial),
+            ..*view
+        };
         let body = frame.shared_body(at, phase, view);
 
         // Names and models he asked for: up to two datagrams a frame.
@@ -2052,7 +2343,7 @@ impl CellSession {
             .then(|| raw.vehicles.binary_search_by_key(&player.vehicle_id, |v| v.id).ok())
             .flatten();
         let flags_at = plain.len();
-        plain.push(if world { OWN_WORLD } else { 0 } | if car.is_some() { OWN_VEHICLE } else { 0 });
+        plain.push(OWN_PACKS | if world { OWN_WORLD } else { 0 } | if car.is_some() { OWN_VEHICLE } else { 0 });
         put_var(plain, raw.tick);
         if world {
             put_var(plain, raw.world.clock_seconds as u64);
@@ -2198,6 +2489,7 @@ pub struct CellDecoder {
     /// How often the server means to send, as its newest frame says.
     interval_ms: u32,
     last_sweep_ms: u64,
+    takes_moves: bool,
     pub stats: CellStats,
 }
 
@@ -2225,6 +2517,7 @@ impl Default for CellDecoder {
             spacing_ms: 0.0,
             interval_ms: 0,
             last_sweep_ms: 0,
+            takes_moves: false,
             stats: CellStats::default(),
         }
     }
@@ -2356,13 +2649,20 @@ impl CellDecoder {
     /// server that has to send its frames further apart cannot pass more of
     /// them on: what comes in between only costs it time. While there is some,
     /// a client is a little ahead of the frames, so what it says is not old
-    /// when the next one leaves.
+    /// when the next one leaves. Zero: as often as the client likes, for a server
+    /// with a frame for each of 60 states a second (0.5.0).
     pub fn input_spacing_ms(&self) -> u32 {
         match self.interval_ms {
-            0..=60 => 0,
+            0..=24 => 0,
+            25..=60 => self.interval_ms.min(33),
             61..=110 => self.interval_ms * 3 / 4,
             more => more,
         }
+    }
+
+    /// Whether this server takes a client's states packed ([`crate::moves`]).
+    pub fn takes_moves(&self) -> bool {
+        self.takes_moves
     }
 
     pub fn number(&self) -> u32 {
@@ -2464,6 +2764,7 @@ impl CellDecoder {
             let level = u16::try_from(r.var()?).ok()?;
             let xp = r.var32()?;
             if number == self.number {
+                self.takes_moves = flags & OWN_PACKS != 0;
                 self.tick = tick;
                 self.ped_density = ped_density;
                 self.vehicle_density = vehicle_density;

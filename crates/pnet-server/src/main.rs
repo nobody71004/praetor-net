@@ -35,6 +35,7 @@ mod admin;
 #[path = "legacy/auth.rs"]
 mod auth;
 mod backend;
+mod identity;
 #[path = "legacy/charstore.rs"]
 mod charstore;
 mod borders;
@@ -263,6 +264,10 @@ struct ServeArgs {
     /// Stop after this many seconds and write the report. 0 runs forever.
     #[arg(long, default_value_t = 0)]
     seconds: u64,
+    /// Save everything and end when the standard input ends. For a program that
+    /// starts the server and must not leave it behind, like the launcher.
+    #[arg(long)]
+    stop_with_input: bool,
     #[arg(long, default_value = "Praetor Official")]
     name: String,
     #[arg(long)]
@@ -341,6 +346,8 @@ struct ServeArgs {
     /// have their account username here too.
     #[arg(long, default_value = "")]
     owners: String,
+    #[command(flatten)]
+    identity: identity::IdentityArgs,
     #[arg(long, default_value_t = 0)]
     starting_balance: i64,
     /// Anti-cheat violations inside the window that kick a player. 0 logs only.
@@ -495,13 +502,18 @@ fn command(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Rendezvous { bind, port, cells } => run_rendezvous(&bind, port, &cells),
-        Command::Serve(args) => match supervise::legacy_reason(&args) {
-            Some(reason) => {
-                tracing::info!("legacy mode, one process with one world: {reason}");
-                run(args)
+        Command::Serve(args) => {
+            if args.stop_with_input {
+                lifecycle::exit_with_input();
             }
-            None => supervise::run(args),
-        },
+            match supervise::legacy_reason(&args) {
+                Some(reason) => {
+                    tracing::info!("legacy mode, one process with one world: {reason}");
+                    run(args)
+                }
+                None => supervise::run(args),
+            }
+        }
         Command::ClusterKeygen { out } => cluster::run_cluster_keygen(&out),
         Command::Zone(args) => cluster::run_zone(args),
         Command::Gateway(args) => cluster::run_gateway(args),
@@ -511,10 +523,11 @@ fn command(cli: Cli) -> Result<()> {
 /// Small blocking HTTP registry. It uses the same request handler as the unit
 /// tests, so the lookup rules are tested without sockets.
 fn run_rendezvous(bind: &str, port: u16, cells: &CellArgs) -> Result<()> {
-    use tiny_http::{Header, Response, Server};
+    use tiny_http::{Header, PoolConfig, Response, Server};
 
     let address: IpAddr = bind.parse().context("invalid rendezvous bind")?;
-    let server = Server::http((bind, port)).map_err(|error| anyhow::anyhow!("{error}"))?;
+    let threads = PoolConfig { max_threads: 512, max_queue: 1024, ..Default::default() };
+    let server = Server::http_with_pool((bind, port), threads).map_err(|error| anyhow::anyhow!("{error}"))?;
     if let Some(local) = server.server_addr().to_ip() {
         tracing::info!("rendezvous registry listening on http://{local}");
     } else {
@@ -976,6 +989,7 @@ fn run(mut args: ServeArgs) -> Result<()> {
         .validate()
         .map_err(|error| anyhow::anyhow!("interest settings: {error}"))?;
     let manifests = mods::load(&args.mods_dir);
+    let who = identity::Service::start(&args.identity, &server_key(&args.key, args.public_key.as_deref())?)?;
 
     // Supervisor loop: build the shard, run it, and either rebuild it at once
     // (restart) or wait, with the admin API still up, for a start.
@@ -1012,6 +1026,7 @@ fn run(mut args: ServeArgs) -> Result<()> {
         let backend = if protocol == Protocol::Game {
             let backend =
                 PraetorBackend::new(core.clone(), auth_cache.clone(), &manifests, args.voice_range)
+                    .with_identity(who.clone(), args.identity.require_account)
                     .with_extensions(extensions::ExtConfig {
                         appearance_store: Some(args.appearance_store.clone()),
                         resources_dir: Some(args.resources.clone()),
@@ -1125,6 +1140,8 @@ fn build_heartbeat(args: &ServeArgs) -> Result<Option<HeartbeatConfig>> {
         region: &args.region,
         interval_secs: args.master_interval,
         version: &args.registry_version,
+        identity: &args.identity,
+        database: database_url(args).is_some(),
     })
 }
 
@@ -1143,6 +1160,9 @@ pub(crate) struct HeartbeatInput<'a> {
     pub region: &'a str,
     pub interval_secs: u64,
     pub version: &'a str,
+    pub identity: &'a identity::IdentityArgs,
+    /// The accounts are in a database, so nobody plays without one.
+    pub database: bool,
 }
 
 pub(crate) fn heartbeat_from(args: &HeartbeatInput) -> Result<Option<HeartbeatConfig>> {
@@ -1176,19 +1196,7 @@ pub(crate) fn heartbeat_from(args: &HeartbeatInput) -> Result<Option<HeartbeatCo
             Ok(parsed.to_string())
         })
         .transpose()?;
-    let public_key_path = args
-        .public_key
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| args.key.with_file_name("server.pub"));
-    let public_key = std::fs::read(&public_key_path)
-        .with_context(|| format!("read pinned public key {}", public_key_path.display()))?;
-    if public_key.len() != pnet_core::crypto::SERVER_PK_LEN {
-        bail!(
-            "pinned public key must be {} bytes, got {}",
-            pnet_core::crypto::SERVER_PK_LEN,
-            public_key.len()
-        );
-    }
+    let public_key = server_key(args.key, args.public_key)?;
     let official_token = if args.master_official_token.trim().is_empty() {
         env_token(&[
             "PRAETOR_MASTER_OFFICIAL_TOKEN",
@@ -1215,10 +1223,25 @@ pub(crate) fn heartbeat_from(args: &HeartbeatInput) -> Result<Option<HeartbeatCo
         version: args.version.to_string(),
         transport: "pnet".into(),
         public_key: BASE64.encode(public_key),
+        sign_in: args.identity.said(args.database).into(),
     }))
 }
 
-#[allow(dead_code)]
-fn _path_is_absolute(path: &Path) -> bool {
-    path.is_absolute()
+/// The public key that players know this server by: `--public-key`, or `server.pub` beside the secret one.
+pub(crate) fn server_key(key: &Path, public_key: Option<&Path>) -> Result<Vec<u8>> {
+    let path = public_key.map_or_else(|| key.with_file_name("server.pub"), Path::to_path_buf);
+    let public_key = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        // Only the secret key was moved to this machine: the public one is inside it.
+        Err(_) if public_key.is_none() => crypto::public_of(&crypto::load_secret(key)?)?,
+        Err(error) => return Err(error).with_context(|| format!("read pinned public key {}", path.display())),
+    };
+    if public_key.len() != pnet_core::crypto::SERVER_PK_LEN {
+        bail!(
+            "pinned public key must be {} bytes, got {}",
+            pnet_core::crypto::SERVER_PK_LEN,
+            public_key.len()
+        );
+    }
+    Ok(public_key)
 }

@@ -612,6 +612,12 @@ mod tests {
         fn block(&self, _: &str) -> bool {
             false
         }
+        fn lift(&self, _: &str) -> bool {
+            false
+        }
+        fn policy(&self) -> crate::state::NamePolicy {
+            self.core.lock().policy().clone()
+        }
         fn set_allowlist(&self, _: bool) {}
         fn spawn_vehicle(&self, _: u64, _: crate::protocol::Vec3) -> Option<crate::protocol::VehicleSnapshot> {
             None

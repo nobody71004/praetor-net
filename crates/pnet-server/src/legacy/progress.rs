@@ -29,6 +29,10 @@ pub struct ProgressRecord {
     pub balance: i64,
     #[serde(default)]
     pub last_seen_ms: u64,
+    /// The LeonidaMP account that this name and its progress belong to (0.5.0). Only on a server without a database; there
+    /// the first account that joins with a name owns it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<u64>,
 }
 
 fn default_level() -> u16 {
@@ -207,6 +211,7 @@ mod tests {
 
     fn record(balance: i64, last_seen_ms: u64) -> ProgressRecord {
         ProgressRecord {
+            account: None,
             name: "X".into(),
             xp: 0,
             level: 1,

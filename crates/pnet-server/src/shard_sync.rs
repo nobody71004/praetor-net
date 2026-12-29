@@ -39,6 +39,8 @@ const RENEW_EVERY: Duration = Duration::from_secs(4);
 /// issued and ended; this also notices rows that were deleted, by hand or by a
 /// server older than 0.10.9 on the same database.
 const ALL_SESSIONS_EVERY: Duration = Duration::from_secs(20);
+/// How often a database without the tables of the account service is asked again.
+const SUSPENDED_AGAIN: Duration = Duration::from_secs(300);
 /// Read this much more than the time since the last round.
 const OVERLAP_SECONDS: u64 = 5;
 /// Without the database for this long, nobody is kept out because of it.
@@ -66,6 +68,8 @@ struct Round {
     renewed: Option<Instant>,
     /// When every session was last read; in between only the recent ones are.
     sessions_read: Option<Instant>,
+    /// When the database said that it knows no suspended accounts.
+    suspended_read: Option<Instant>,
     last_good: Instant,
     failing: bool,
 }
@@ -103,6 +107,18 @@ impl Round {
             let sessions = self.database.load_recent_sessions(behind)?;
             self.sessions.lock().update(sessions, read_ms)
         };
+        // With a database from before the account service there is nothing to read, and no need to ask every two seconds.
+        if self.suspended_read.is_none_or(|at| at.elapsed() >= SUSPENDED_AGAIN) {
+            match self.database.suspended_accounts()? {
+                Some(accounts) => {
+                    let gone = self.core.lock().set_suspended(accounts);
+                    if gone > 0 {
+                        info!("{gone} player(s) of suspended accounts had to go");
+                    }
+                }
+                None => self.suspended_read = Some(Instant::now()),
+            }
+        }
         let rows = self.database.load_recent_characters(behind)?;
         let elsewhere: HashSet<u64> = others.iter().map(|(account, ..)| *account).collect();
         let mut core = self.core.lock();
@@ -264,6 +280,7 @@ impl ShardSync {
             announced: HashMap::new(),
             renewed: None,
             sessions_read: None,
+            suspended_read: None,
             last_good: Instant::now(),
             failing: false,
         };

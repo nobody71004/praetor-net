@@ -231,6 +231,10 @@ The first plaintext byte is the kind.
 | 20 | State delta (Game v10) | S→C | see 3.5 |
 | 21 | State ACK (Game v10) | C→S | `frame number u32` |
 | 22 | State NACK (Game v10) | C→S | `frame number u32`, asks for a keyframe |
+| 23 | State datagram (Game v11) | S→C | see 3.6 |
+| 24 | Wanted names (Game v11) | C→S | up to 120 entity ids, see 3.6 |
+| 25 | Watched players (Game v11) | C→S | up to 6 player ids, see 3.6 |
+| 26 | Moves (Game v11, 0.5.0) | C→S | the player, his car and the NPCs his game runs, see 3.7 |
 
 19 to 22 hold in data records of the game protocol only. In the compact protocol
 19 is a prioritized snapshot; 20 in a type 0x12 record is a selective ack, and
@@ -354,6 +358,9 @@ work around: the world is encoded once per frame, and what a player gets is copi
   it is sent again while it is true. They come in the first datagram after the players of his car, as far as that has
   room. A server from before 0.4.0 passes over the message.
 * Who did not move or change since the last frame is left out and repeated every eighth frame.
+* Who sits in a car as a passenger moves with it, so his own record comes with one frame in four (0.5.0). In traffic with
+  full cars that is a third less.
+* A state goes out once (0.5.0): with 60 frames a second, a frame between two states of a player carries nothing of him.
 * Players in the same cell get the same bytes, so a crowd shares the work. On an open map a cell is 128 m wide. What lies
   further out is the same for everybody in a larger cell, and the first receiver there works it out for the others.
 * Which turn of the slow rings a frame carries is counted for everybody together. Who missed a frame goes on where he was
@@ -369,6 +376,19 @@ work around: the world is encoded once per frame, and what a player gets is copi
 * Positions are 2 cm steps, velocities 5 cm/s, yaw 16 bits. Health and armor are in halves; who is alive never rounds
   to dead.
 * An entity that has not been in a frame for longer than its ring allows is gone.
+
+### 3.7 Moves (0.5.0)
+
+What a client says about itself, its car and the pedestrians and traffic that its game runs, in one datagram: about 30, 30
+and 15 bytes. As messages of their own it was 78, 67 and 45, with 52 bytes around each. The byte layout is in
+[`moves.rs`](../crates/pnet-core/src/moves.rs).
+
+* The place of the player and of his car is exact; speeds count centimetres a second. An NPC's place counts centimetres
+  from a point that all of one datagram share.
+* Who the player is (model, character) comes with six datagrams after it changed and once a second otherwise.
+* Nothing else refers to an earlier datagram, so a lost one costs one state.
+* A server says with every state datagram that it understands this (flag 8 in the receiver's own part). To any other a
+  client talks as before, and an old client is understood as before.
 
 ## 4. Reliable frames
 

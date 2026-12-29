@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -35,7 +35,28 @@ use roam::{RoamBot, RoamConfig};
 
 mod fighter;
 mod mapper;
+mod partner;
 mod taxi;
+
+/// How a car stands that points along `yaw` (the game's heading in radians), in the adapter's form: a quaternion of the
+/// radians taken for degrees (`pnet_core::proto10::true_rotation`). A real one arrives as another heading altogether.
+fn upright(yaw: f32) -> pnet_core::game_protocol::Quat {
+    let (sin, cos) = (yaw / 2.0).sin_cos();
+    pnet_core::proto10::adapter_rotation(pnet_core::game_protocol::Quat { x: 0.0, y: 0.0, z: sin, w: cos })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_car_points_where_it_was_told_to() {
+        for yaw in [0.0f32, 0.3, 1.6, 3.0, -2.2] {
+            let q = pnet_core::proto10::true_rotation(super::upright(yaw));
+            let is = 2.0 * q.z.atan2(q.w);
+            let off = (is - yaw).rem_euclid(std::f32::consts::TAU);
+            assert!(off.min(std::f32::consts::TAU - off) < 0.01, "{yaw} arrives as {is}");
+        }
+    }
+}
 
 #[derive(Parser)]
 #[command(
@@ -189,6 +210,17 @@ struct Cli {
     /// takes a passenger for a round, then gets out for good.
     #[arg(long, value_name = "X,Y", allow_hyphen_values = true)]
     taxi: Option<String>,
+    /// One bot near X,Y with a car beside the player's own, for a test with one
+    /// real game (`partner.rs`): it drives, is run into, and leaves its car.
+    #[arg(long, value_name = "X,Y", allow_hyphen_values = true)]
+    partner: Option<String>,
+    /// What the partner is called.
+    #[arg(long, default_value = "Partner")]
+    partner_name: String,
+    /// With --taxi: the car stays, and wears what the player's car of the same
+    /// --car-model wears.
+    #[arg(long)]
+    mirror: bool,
     /// Armed bots at X,Y, one for every body in --model, for a test with one
     /// real game (`fighter.rs`): the first hits the nearest player every three
     /// seconds, and every answer and every hit taken is printed.
@@ -237,6 +269,10 @@ struct Cli {
     /// With --roam: nobody of the --crowd takes a car, whatever --drivers says.
     #[arg(long)]
     crowd_on_foot: bool,
+    /// With --roam: write every state that a bot sends into this file
+    /// (`RoamConfig::note`).
+    #[arg(long, value_name = "FILE")]
+    trace: Option<PathBuf>,
 }
 
 /// "127.0.0.1-8" or "127.0.0.1,127.0.0.2".
@@ -913,24 +949,27 @@ fn parse_models(text: Option<&str>) -> Result<Vec<u64>> {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    if let Some(text) = cli.taxi.as_ref().or(cli.fighter.as_ref()).or(cli.mapper.as_ref()) {
+    if let Some(text) = cli.taxi.as_ref().or(cli.fighter.as_ref()).or(cli.mapper.as_ref()).or(cli.partner.as_ref()) {
         let at: Vec<f32> = text
             .split(',')
             .map(|part| part.trim().parse::<f32>())
             .collect::<std::result::Result<_, _>>()
             .with_context(|| format!("bad place {text}"))?;
         let [x, y] = at[..] else {
-            bail!("--taxi, --fighter and --mapper need X,Y");
+            bail!("--taxi, --partner, --fighter and --mapper need X,Y");
         };
         let model = u64::from_str_radix(cli.car_model.trim_start_matches("0x"), 16).context("bad --car-model")?;
         let server = cli.server.split(',').next().unwrap_or("").trim().parse().context("bad --server")?;
         if cli.mapper.is_some() {
             return mapper::run(server, &cli.public_key, [x, y], cli.height, model, cli.mapper_spacing, &cli.mapper_tag, cli.seconds);
         }
+        if cli.partner.is_some() {
+            return partner::run(server, &cli.public_key, &cli.partner_name, [x, y], cli.height, cli.seconds);
+        }
         if cli.taxi.is_none() {
             return fighter::run(server, &cli.public_key, [x, y], cli.height, &parse_models(cli.model.as_deref())?, cli.seconds);
         }
-        return taxi::run(server, &cli.public_key, [x, y], cli.height, model, cli.seconds);
+        return taxi::run(server, &cli.public_key, [x, y], cli.height, model, cli.mirror, cli.seconds);
     }
     let protocol = Protocol::parse(&cli.protocol)?;
     let (preset_loss, preset_jitter) = profile_preset(&cli.profile)?;
@@ -1007,6 +1046,12 @@ fn main() -> Result<()> {
             }
             Some([parts[0], parts[1]])
         }
+    };
+    let trace = match &cli.trace {
+        Some(path) => Some(Mutex::new(std::io::LineWriter::new(
+            std::fs::File::create(path).with_context(|| format!("create {}", path.display()))?,
+        ))),
+        None => None,
     };
     if dip.is_some() && !cli.roam {
         bail!("--dip needs --roam");
@@ -1119,6 +1164,7 @@ fn main() -> Result<()> {
             crowd_radius: cli.crowd_radius.clamp(5.0, 2_000.0),
             crowd_on_foot: cli.crowd_on_foot,
             least_ms: 750 / cli.rate.max(1) as u64,
+            trace,
         }),
     });
 

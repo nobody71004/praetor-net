@@ -301,6 +301,21 @@ pub fn load_secret(path: &Path) -> Result<Vec<u8>> {
     Ok(sk)
 }
 
+/// The public key that belongs to a secret one. An X-Wing secret is an ML-KEM-768 key, which has its public half inside, and
+/// an X25519 key.
+pub fn public_of(server_sk: &[u8]) -> Result<Vec<u8>> {
+    const KEM_SECRET: usize = 2400;
+    const KEM_PUBLIC_AT: usize = 1152;
+    const KEM_PUBLIC: usize = 1184;
+    if server_sk.len() != SERVER_SK_LEN {
+        bail!("server secret key must be {SERVER_SK_LEN} bytes, got {}", server_sk.len());
+    }
+    let curve: [u8; 32] = server_sk[KEM_SECRET..].try_into().expect("checked length");
+    let mut public = server_sk[KEM_PUBLIC_AT..KEM_PUBLIC_AT + KEM_PUBLIC].to_vec();
+    public.extend(x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(curve)).as_bytes());
+    Ok(public)
+}
+
 pub fn load_join_public(path: &Path) -> Result<[u8; join::JOIN_PK_LEN]> {
     let pk = fs::read(path)?;
     if pk.len() != join::JOIN_PK_LEN {
@@ -593,6 +608,15 @@ pub fn sanitize_name(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_public_key_can_be_made_from_the_secret_one() {
+        for _ in 0..3 {
+            let (public, secret) = xwing::keygen();
+            assert_eq!(public_of(&secret).unwrap(), public);
+        }
+        assert!(public_of(&[0; 32]).is_err());
+    }
 
     #[test]
     fn names_are_utf8_safe_and_bounded() {

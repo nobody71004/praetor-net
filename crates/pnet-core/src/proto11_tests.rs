@@ -1,5 +1,6 @@
 use super::*;
 use crate::game_protocol::{NpcSnapshot, Quat, SeatOccupant, VehicleSnapshot};
+use crate::proto10::unquant_pos;
 
 struct Rng(u64);
 impl Rng {
@@ -497,6 +498,247 @@ fn standing_players_cost_next_to_nothing() {
     let busy = line.bytes[1];
     let calm = line.bytes[60..140].iter().sum::<u64>() / 80;
     assert!(calm * 4 < busy, "{calm} bytes standing, {busy} moving");
+}
+
+/// Traffic: a car's record comes with every frame, that of who sits in it with one in four, unless he has something to
+/// tell. Getting in, getting out and aiming are there at once.
+#[test]
+fn who_rides_along_costs_less_and_tells_what_he_does_at_once() {
+    const CARS: usize = 12;
+    let scene = |tick: u32, busy: Option<usize>, out: Option<usize>| {
+        let mut world = raw(Vec::new(), tick as u64);
+        world.players.push(player((1 << 32) + 1, 0.0, 0.0, tick));
+        for n in 0..CARS {
+            let (id, car) = ((1 << 32) + 10 + n as u64, (1 << 32) + 500 + n as u64);
+            let at = Vec3::new(n as f32 * 4.0 - 24.0, tick as f32 * 0.9 - 40.0, 12.0);
+            let mut driver = player(id, at.x, at.y, tick);
+            (driver.velocity, driver.weapon, driver.flags) = (Vec3::new(0.0, 18.0, 0.0), 0, crate::game_protocol::FLAG_IN_VEHICLE);
+            if out != Some(n) {
+                (driver.vehicle_id, driver.seat) = (car, 1);
+            }
+            if busy == Some(n) {
+                driver.flags |= FLAG_AIMING;
+            }
+            world.players.push(driver);
+            world.vehicles.push(VehicleSnapshot {
+                id: car,
+                model: 0x77,
+                position: at,
+                rotation: Quat { x: 0.0, y: 0.0, z: 0.0, w: 1.0 },
+                velocity: Vec3::new(0.0, 18.0, 0.0),
+                health: 1_000.0,
+                engine: true,
+                honk: false,
+                doors: 0,
+                flags: 0,
+                driver: if out == Some(n) { 0 } else { id },
+                owner: id,
+                occupants: if out == Some(n) { Vec::new() } else { vec![SeatOccupant { seat: 1, player: id }] },
+                seq: 1_000 + tick,
+                age_ms: 20,
+            });
+        }
+        world
+    };
+    let mut names: HashMap<u64, Arc<str>> = HashMap::new();
+    let mut line = Line::new((1 << 32) + 1);
+    let mut before: Option<CellFrame> = None;
+    let mut records = Vec::new();
+    let mut heard = |line: &mut Line, world: RawState, before: &mut Option<CellFrame>, tick: u32| {
+        let mut world = world;
+        for p in &mut world.players {
+            // A server keeps one name for a player, and does not make a new one each time.
+            p.name = names.entry(p.id).or_insert_with(|| p.name.clone()).clone();
+        }
+        let frame = CellFrame::from_raw(world, 1, before.as_ref(), 75);
+        let was = line.decoder.stats.records;
+        line.step(&frame, 5 + tick, &CellView::default(), || false);
+        records.push(line.decoder.stats.records - was);
+        *before = Some(frame);
+    };
+    for tick in 0..80u32 {
+        heard(&mut line, scene(tick, None, None), &mut before, tick);
+        if tick >= 9 {
+            let state = line.decoder.state();
+            assert_eq!((state.players.len(), state.vehicles.len()), (CARS + 1, CARS), "frame {tick}");
+            assert!(state.vehicles.iter().all(|v| v.age == 20), "the cars are in every frame");
+            for p in state.players.iter().filter(|p| p.id != (1 << 32) + 1) {
+                assert!(p.age <= 20 + 3 * 50 && p.vehicle_id == p.id + 490 && p.seat == 1);
+            }
+        }
+    }
+    // He aims out of the window: in this frame, and in every one after it.
+    for tick in 80..90u32 {
+        heard(&mut line, scene(tick, Some(3), None), &mut before, tick);
+        let him = line.decoder.state().players.into_iter().find(|p| p.id == (1 << 32) + 13).unwrap();
+        assert!(him.flags & FLAG_AIMING != 0 && him.age == 20, "frame {tick}: {} ms old", him.age);
+    }
+    // And somebody gets out.
+    for tick in 90..100u32 {
+        heard(&mut line, scene(tick, None, Some(5)), &mut before, tick);
+        let him = line.decoder.state().players.into_iter().find(|p| p.id == (1 << 32) + 15).unwrap();
+        assert!(him.vehicle_id == 0 && him.age == 20, "frame {tick}: {} ms old", him.age);
+    }
+    let calm = records[20..80].iter().sum::<u64>() as f32 / 60.0;
+    let all = 1.0 + 2.0 * CARS as f32;
+    assert!(calm < 1.0 + 1.35 * CARS as f32 && calm > 1.0 + 1.15 * CARS as f32, "{calm:.1} records a frame of {all}");
+}
+
+fn walker_of(id: u32, at: Vec3, speed: Vec3, age_ms: u16) -> NpcSnapshot {
+    NpcSnapshot {
+        id,
+        kind: NPC_KIND_PED,
+        owner: (1 << 32) + 2,
+        model: 0xBEE1,
+        position: at,
+        velocity: speed,
+        yaw: 0.4,
+        pitch: 0.0,
+        flags: 257,
+        vehicle: 0,
+        seat: 0,
+        age_ms,
+    }
+}
+
+/// A game tells of its pedestrians nine times a second, and there are sixty frames. Each state goes out once, in the first
+/// frame that has it, however often frames are left out for somebody, and nobody is taken for gone when none comes for a while.
+#[test]
+fn what_is_no_news_is_not_said_again() {
+    const FRAME_MS: u64 = 17;
+    const WALKERS: u32 = 40;
+    // `gets`: which frames this receiver gets.
+    let run = |gets: &dyn Fn(u32) -> bool| {
+        let mut line = Line::new((1 << 32) + 1);
+        let mut before: Option<CellFrame> = None;
+        let name: Arc<str> = "me".into();
+        let (mut worst, mut said, mut frames, mut news) = (0u64, 0u64, 0u32, 0u64);
+        for tick in 0..720u32 {
+            let now = tick as u64 * FRAME_MS;
+            let mut world = raw(Vec::new(), 0);
+            world.server_time_ms += now;
+            let mut me = player((1 << 32) + 1, 0.0, 0.0, tick);
+            me.name = name.clone();
+            me.age_ms = 0;
+            world.players.push(me);
+            for n in 0..WALKERS {
+                // From second 8 to 10 the owner's game hangs.
+                let heard = if (8_000..10_000).contains(&now) { 8_000 } else { now };
+                // Each has its own moment.
+                let state = heard.saturating_sub(n as u64 * 7) / 112 * 112 + n as u64 * 7;
+                let state = state.min(now);
+                let way = state as f32 / 1000.0;
+                let (sin, cos) = (n as f32 * 0.7).sin_cos();
+                let at = Vec3::new(sin * 30.0 + way * 1.2, cos * 30.0 + way * 0.5, 12.0);
+                world.npcs.push(walker_of(700 + n, at, Vec3::new(1.2, 0.5, 0.0), (now - state) as u16));
+            }
+            let frame = CellFrame::from_raw(world, 1, before.as_ref(), moved_window_ms(17, 1, 17));
+            if gets(tick) {
+                let was = line.decoder.stats.records;
+                line.step(&frame, 5 + tick, &CellView { thin: 1, bytes: 3_500, ..CellView::default() }, || false);
+                // Without his own part, and himself among those in his cell.
+                let records = line.decoder.stats.records - was - 2;
+                let state = line.decoder.state();
+                if tick > 60 {
+                    assert_eq!(state.npcs.len(), WALKERS as usize, "frame {tick}");
+                    // What he has is what there is.
+                    for npc in &state.npcs {
+                        let real = frame.raw().npcs.iter().find(|n| n.id as u64 == npc.id).unwrap();
+                        let off = (unquant_pos(npc.pos).x - real.position.x).hypot(unquant_pos(npc.pos).y - real.position.y);
+                        if off > 0.015 && std::env::var_os("SHOW").is_some() {
+                            println!("frame {tick} at {now} ms: {} is {off:.3} m off, state {} ms old", npc.id, real.age_ms);
+                        }
+                        worst = worst.max((off * 1000.0) as u64);
+                    }
+                }
+                if (120..460).contains(&tick) {
+                    said += records;
+                    frames += 1;
+                }
+            }
+            if (120..460).contains(&tick) {
+                news += frame.news[NPCS as usize].iter().filter(|since| since.serial == frame.serial).count() as u64;
+            }
+            before = Some(frame);
+        }
+        (worst, said, frames, news)
+    };
+    // Every frame: exactly what is new.
+    let (worst, said, frames, news) = run(&|_| true);
+    assert!(worst <= 15, "{worst} mm off");
+    assert_eq!(said, news, "records and states in {frames} frames");
+    // Every second and every third, as on a fuller server.
+    for every in [2, 3] {
+        let (worst, said, _, news) = run(&|tick| tick % every == 0);
+        assert!(worst <= 15, "one in {every}: {worst} mm off");
+        assert!(said <= news * 140 / 100, "one in {every}: {said} records for {news} states");
+    }
+    // And a line that gets them unevenly.
+    let (worst, _, _, _) = run(&|tick| (tick * 2_654_435_761) >> 30 != 0);
+    assert!(worst <= 15, "uneven: {worst} mm off");
+}
+
+/// The states of a client from before 0.5.0 come thirty times a second: near by each is sent once, not in both frames.
+#[test]
+fn thirty_states_a_second_are_thirty_records() {
+    let names: Vec<Arc<str>> = (0..20).map(|n| format!("p{n}").into()).collect();
+    let mut line = Line::new((1 << 32) + 1);
+    let mut before: Option<CellFrame> = None;
+    let mut said = 0;
+    for tick in 0..240u32 {
+        let mut world = raw(Vec::new(), 0);
+        world.server_time_ms += tick as u64 * 17;
+        for n in 0..20u32 {
+            // Half of them in the odd frames.
+            let state = if n == 0 { tick } else { (tick + n % 2) / 2 };
+            let mut p = player((1 << 32) + 1 + n as u64, n as f32 * 2.0 + state as f32 * 0.1, 3.0, state);
+            p.name = names[n as usize].clone();
+            p.age_ms = if n == 0 { 0 } else { ((tick + n % 2) % 2) as u16 * 17 };
+            world.players.push(p);
+        }
+        let frame = CellFrame::from_raw(world, 1, before.as_ref(), moved_window_ms(17, 1, 17));
+        let was = line.decoder.stats.records;
+        line.step(&frame, 5 + tick, &CellView { thin: 1, bytes: 3_500, ..CellView::default() }, || false);
+        if tick >= 120 {
+            said += line.decoder.stats.records - was - 1;
+            for p in line.decoder.state().players {
+                let real = frame.raw().players.iter().find(|q| q.id == p.id).unwrap();
+                assert_eq!(p.seq & 255, real.seq & 255, "frame {tick}: he has the newest state");
+            }
+        }
+        before = Some(frame);
+    }
+    // Himself in every frame, as he is new in every one, and the others in every other.
+    assert!((120 + 19 * 60..=120 + 19 * 62).contains(&said), "{said} records in 120 frames");
+}
+
+/// With sixty snapshots a second only those near by come twice as often as with thirty.
+#[test]
+fn twice_as_many_frames_are_for_those_near_by() {
+    let count = |thin: u32| {
+        let mut line = Line::new((1 << 32) + 1);
+        let mut heard = [0u32; 3];
+        for tick in 0..128u32 {
+            let players = crowd(100, 240.0, tick);
+            let me = players[0].clone();
+            let frame = CellFrame::from_raw(raw(players.clone(), tick as u64), 1, None, 0);
+            line.step(&frame, 5 + tick, &CellView { thin, bytes: 6_100, ..CellView::default() }, || false);
+            if tick < 32 {
+                continue;
+            }
+            for p in line.decoder.state().players.iter().filter(|p| p.id != me.id && p.age == 20) {
+                let at = players.iter().find(|q| q.id == p.id).unwrap().position;
+                let far = (at.x - me.position.x).hypot(at.y - me.position.y);
+                heard[if far < 55.0 { 0 } else if far > 280.0 { 2 } else { 1 }] += 1;
+            }
+        }
+        heard
+    };
+    let (usual, swift) = (count(0), count(1));
+    assert_eq!(usual[0], swift[0], "near: in every frame of both");
+    assert!(swift[0] > 96 && usual[2] > 0);
+    let less = swift[2] as f32 / usual[2] as f32;
+    assert!((0.4..0.62).contains(&less), "far: {usual:?} {swift:?}");
 }
 
 /// A receiver who misses a frame now and then is soon in step with the others,

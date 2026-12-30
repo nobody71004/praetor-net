@@ -153,36 +153,45 @@ impl Server {
         self.try_http(method, path, body).unwrap_or_else(|| panic!("{method} {path} has no answer"))
     }
 
-    /// Joins, says who the server thinks it is, and leaves. The reason when the server says no.
+    /// Joins, says who the server thinks it is and what he was told ("told"), and leaves. The reason when the server says no.
     fn join(&self, name: &str, token: &str) -> Result<Value, String> {
+        self.join_beside(name, token, 0)
+    }
+
+    /// The same while so many others are on, who have joined before.
+    fn join_beside(&self, name: &str, token: &str, others: usize) -> Result<Value, String> {
         let mut client = Client::new(&self.key, self.udp, name, Protocol::Game).unwrap();
         client.set_session_token(token);
         let start = Instant::now();
         let mut inside = false;
         let mut seen = None;
+        let mut told = Vec::new();
         while start.elapsed() < Duration::from_secs(20) && seen.is_none() {
             for event in client.tick(start.elapsed().as_millis() as u64) {
                 match event {
                     ClientEvent::App { kind, .. } if kind == KIND_WELCOME8 => inside = true,
-                    ClientEvent::App { kind, data } if kind == KIND_APP8 => {
-                        if let Ok(proto8::ServerMessage::Kick { reason }) = bincode::deserialize(&data) {
-                            return Err(reason);
-                        }
-                    }
+                    ClientEvent::App { kind, data } if kind == KIND_APP8 => match bincode::deserialize(&data) {
+                        Ok(proto8::ServerMessage::Kick { reason }) => return Err(reason),
+                        Ok(proto8::ServerMessage::Event(proto8::WorldEvent::Chat { from: 0, name, text })) if name == "SERVER" => told.push(text),
+                        _ => {}
+                    },
                     ClientEvent::Failed(reason) => return Err(reason),
                     _ => {}
                 }
             }
             if inside {
-                let players = self.http("GET", "/v1/players", Value::Null)["players"].clone();
-                seen = players.as_array().and_then(|players| players.first().cloned());
+                let players = self.http("GET", "/v1/players", Value::Null)["players"].as_array().cloned().unwrap_or_default();
+                if players.len() > others {
+                    seen = players.into_iter().max_by_key(|player| player["id"].as_u64());
+                }
             }
             std::thread::sleep(Duration::from_millis(2));
         }
         client.close();
-        let seen = seen.ok_or("no answer")?;
+        let mut seen = seen.ok_or("no answer")?;
+        seen["told"] = json!(told);
         let began = Instant::now();
-        while self.http("GET", "/v1/players", Value::Null)["players"].as_array().is_some_and(|players| !players.is_empty()) {
+        while self.http("GET", "/v1/players", Value::Null)["players"].as_array().is_some_and(|players| players.len() > others) {
             assert!(began.elapsed() < Duration::from_secs(20), "he does not leave");
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -201,6 +210,12 @@ fn signed_in_players(name: &str, shape: &[&str]) {
     let service = AccountService::start();
     let dir = folder(name);
     let args: Vec<&str> = [shape, &["--accounts-url", &service.url]].concat();
+    // A script that says who comes.
+    let who = dir.join("resources/who");
+    std::fs::create_dir_all(&who).unwrap();
+    std::fs::write(who.join("resource.json"), r#"{ "server_scripts": ["who.lua"] }"#).unwrap();
+    let script = r#"on("playerJoined", function(id, name) print("here is " .. name .. ", account " .. tostring(getPlayerAccount(id))) end)"#;
+    std::fs::write(who.join("who.lua"), script).unwrap();
     let server = Server::start(&dir, &args, None);
     let anna = service.ticket(41, "Anna", &server.key);
 
@@ -208,11 +223,53 @@ fn signed_in_players(name: &str, shape: &[&str]) {
     assert_eq!(server.join("Guest", "").unwrap()["account_id"], 0);
     let seen = server.join("Anna", &anna).unwrap();
     assert_eq!((&seen["name"], &seen["account_id"]), (&json!("Anna"), &json!(41)));
-    // The name is hers now: not for a guest, not for another account, and still for herself.
-    let taken = "this name belongs to an account; sign in to use it";
-    assert_eq!(server.join("ANNA", "").unwrap_err(), taken);
-    assert_eq!(server.join("Anna", &service.ticket(42, "Eve", &server.key)).unwrap_err(), taken);
-    assert_eq!(server.join("Anna", &anna).unwrap()["account_id"], 41);
+    let began = Instant::now();
+    while !(server.log().contains("here is Guest, account nil") && server.log().contains("here is Anna, account 41")) {
+        assert!(began.elapsed() < Duration::from_secs(5), "the script does not know who came");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // The name is hers now: not for a guest, and not for another account, which plays all the same and hears why it is called
+    // something else. Still for herself.
+    assert_eq!(server.join("ANNA", "").unwrap_err(), "this name belongs to an account; sign in to use it");
+    let eve = service.ticket(42, "Eve", &server.key);
+    let second = |others: usize| {
+        let seen = server.join_beside("Anna", &eve, others).unwrap();
+        assert_eq!((&seen["name"], &seen["account_id"]), (&json!("Anna2"), &json!(42)));
+        let told = seen["told"].to_string();
+        assert!(told.contains("Somebody else has the name Anna here, so you are Anna2."), "{told}");
+    };
+    second(0);
+    let seen = server.join("Anna", &anna).unwrap();
+    assert_eq!((&seen["name"], &seen["account_id"], &seen["told"]), (&json!("Anna"), &json!(41), &json!([])));
+    // The same while she is on, and nobody is on twice.
+    {
+        let (stop, mut client) = (Arc::new(AtomicU32::new(0)), Client::new(&server.key, server.udp, "Anna", Protocol::Game).unwrap());
+        client.set_session_token(&anna);
+        let flag = stop.clone();
+        let stays = std::thread::spawn(move || {
+            let start = Instant::now();
+            while flag.load(Ordering::SeqCst) == 0 {
+                client.tick(start.elapsed().as_millis() as u64);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            client.close();
+        });
+        let on = || server.http("GET", "/v1/players", Value::Null)["players"].as_array().map_or(0, Vec::len);
+        let began = Instant::now();
+        while on() == 0 {
+            assert!(began.elapsed() < Duration::from_secs(20), "she does not get in");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        second(1);
+        assert_eq!(server.join_beside("Anna", &anna, 1).unwrap_err(), "still on this server from before");
+        assert_eq!(server.join_beside("Anna", "", 1).map_err(|reason| reason.contains("name")), Err(true));
+        stop.store(1, Ordering::SeqCst);
+        stays.join().unwrap();
+        while on() > 0 {
+            assert!(began.elapsed() < Duration::from_secs(40), "she does not leave");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
 
     // Tickets that are not for this server, too old, changed, or made by somebody else.
     let elsewhere = service.ticket(41, "Anna", b"another server");
@@ -261,7 +318,8 @@ fn signed_in_players(name: &str, shape: &[&str]) {
 /// Before an update: whoever is on stays and is told, nobody new gets in, and the next start is open again.
 fn closed_for_a_while(name: &str, shape: &[&str]) {
     let dir = folder(name);
-    let args: Vec<&str> = [shape, &["--accounts-url", "off", "--admins", "Boss"]].concat();
+    // Names that begin with a dash are names as well, and not options (until 0.6.0 such a server did not start).
+    let args: Vec<&str> = [shape, &["--accounts-url", "off", "--admins", "-=Boss=-", "--name", "-=[ Door ]=-"]].concat();
     let server = Server::start(&dir, &args, None);
     let status = server.http("GET", "/v1/status", Value::Null);
     assert_eq!((&status["paused"], &status["version"]), (&json!(""), &json!(env!("CARGO_PKG_VERSION"))));
@@ -298,7 +356,7 @@ fn closed_for_a_while(name: &str, shape: &[&str]) {
     assert_eq!(server.http("GET", "/v1/status", Value::Null)["paused"], "the server is being updated");
     assert_eq!(server.http("GET", "/v1/joins", Value::Null)["paused"], "the server is being updated");
     // An admin has to look at the server before the others do.
-    let mut boss = Client::new(&server.key, server.udp, "Boss", Protocol::Game).unwrap();
+    let mut boss = Client::new(&server.key, server.udp, "-=Boss=-", Protocol::Game).unwrap();
     let begin = Instant::now();
     let mut inside = false;
     while !inside || on() < 2 {
@@ -405,10 +463,13 @@ fn a_server_with_a_database_takes_tickets_and_sessions() {
         assert_eq!(server.join(&name, "").unwrap_err(), "sign in to a LeonidaMP account");
         let first = server.join(&name, &session).unwrap();
         let account = first["account_id"].as_u64().unwrap();
-        // The ticket of the same account loads the same character, whatever name comes with it.
+        // The ticket of the same account loads the same character. It gets the name that its player has chosen in the launcher.
         let ticket = service.ticket(account, &name, &server.key);
-        let second = server.join("Another Name", &ticket).unwrap();
-        assert_eq!((&second["name"], &second["account_id"]), (&first["name"], &first["account_id"]));
+        let other = format!("Other {stamp}x{}", shape.len());
+        for chosen in [&other, &name] {
+            let second = server.join(chosen, &ticket).unwrap();
+            assert_eq!((&second["name"], &second["account_id"]), (&json!(chosen), &first["account_id"]));
+        }
         assert_eq!(server.join(&name, &service.ticket(account, &name, b"elsewhere")).unwrap_err(), "sign in for this server: press Play on it again");
 
         // The owners of the account service close the account: within seconds it is out everywhere.

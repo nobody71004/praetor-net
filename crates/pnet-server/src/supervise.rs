@@ -370,6 +370,7 @@ pub fn run(args: ServeArgs) -> Result<()> {
             set("--progression", text(&args.progression));
             set("--starting-balance", args.starting_balance.to_string());
             set("--admins", args.admins.clone());
+            set("--owners", args.owners.clone());
             set("--ac-strikes", args.ac_strikes.to_string());
             set("--ac-window-seconds", args.ac_window_seconds.to_string());
             set("--cluster-id", cluster_id.clone());

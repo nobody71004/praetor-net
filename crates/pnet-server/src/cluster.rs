@@ -74,7 +74,7 @@ const RPC_MAGIC: [u8; 4] = *b"PNZ1";
 // 6: zone load balancing by player id (0.10.8).
 // 7 (0.10.9): encrypted frames; `SetMap` moves the borders (replaces 6's
 // `Balance` and `BalanceBatch`); client messages say how they reach the zone.
-const RPC_VERSION: u8 = 10;
+const RPC_VERSION: u8 = 11;
 /// Magic, version, length and sequence: authenticated, not encrypted.
 const RPC_HEADER_LEN: usize = 17;
 const RPC_TAG_LEN: usize = 16;
@@ -147,8 +147,11 @@ pub struct ZoneArgs {
     #[arg(long, default_value_t = 0)]
     pub starting_balance: i64,
     /// Comma-separated names that get admin menus.
-    #[arg(long, default_value = "")]
+    #[arg(long, default_value = "", allow_hyphen_values = true)]
     pub admins: String,
+    /// Comma-separated account usernames of the server's owners: only they can take a name of --admins that nobody has yet.
+    #[arg(long, default_value = "", allow_hyphen_values = true)]
+    pub owners: String,
     /// Anti-cheat violations inside the window that kick a player. 0 logs only.
     #[arg(long, default_value_t = 5)]
     pub ac_strikes: u32,
@@ -159,7 +162,7 @@ pub struct ZoneArgs {
     pub no_pvp: bool,
     /// Shared account-database name for this cluster. Every zone in one
     /// cluster must use the same id. Default: cluster.
-    #[arg(long, default_value = "cluster")]
+    #[arg(long, default_value = "cluster", allow_hyphen_values = true)]
     pub cluster_id: String,
     /// Loopback account/admin HTTP API port. When the admin token is set the
     /// default is 39002 + (zone id - 1); pass this to override it.
@@ -266,7 +269,7 @@ pub struct GatewayArgs {
     pub snapshot_hz: u32,
     #[arg(long, default_value_t = 0)]
     pub seconds: u64,
-    #[arg(long, default_value = "Praetor Cluster")]
+    #[arg(long, default_value = "Praetor Cluster", allow_hyphen_values = true)]
     pub name: String,
     #[arg(long)]
     pub quiet: bool,
@@ -325,10 +328,10 @@ pub struct GatewayArgs {
     /// Public IP and UDP port written to the registry.
     #[arg(long)]
     pub public_address: Option<String>,
-    #[arg(long, default_value = "Community")]
+    #[arg(long, default_value = "Community", allow_hyphen_values = true)]
     pub region: String,
     /// Registry display name. Defaults to --name.
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub registry_name: Option<String>,
     #[arg(long, default_value = env!("CARGO_PKG_VERSION"))]
     pub registry_version: String,
@@ -377,10 +380,10 @@ pub struct GatewayArgs {
     #[command(flatten)]
     pub hot_reload: crate::extensions::hotreload::HotReloadArgs,
     /// Comma-separated player names with the admin menu.
-    #[arg(long, default_value = "")]
+    #[arg(long, default_value = "", allow_hyphen_values = true)]
     pub admins: String,
     /// Comma-separated account usernames that may use the website owner panel.
-    #[arg(long, default_value = "")]
+    #[arg(long, default_value = "", allow_hyphen_values = true)]
     pub owners: String,
     #[command(flatten)]
     pub identity: crate::identity::IdentityArgs,
@@ -482,6 +485,8 @@ struct JoinItem {
     slot: u32,
     name: String,
     token: String,
+    /// Somebody plays under this name already, wherever in the cluster.
+    taken: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1331,6 +1336,18 @@ fn frame_kind(data: &[u8]) -> &'static str {
     }
 }
 
+/// A zone fills its Welcome up to what one frame may hold, with its own short name in it. The gateway's name may be longer: then a few
+/// of the players and vehicles in it have to go, which come with the snapshots anyway. Until 0.15.0 it could go out too long, and
+/// the server turned the player away: in a zone with about fifteen players, on a server whose name has more than 34 letters.
+fn renamed_welcome(bytes: Vec<u8>, name: &str, tick_hz: u16, snapshot_hz: u16) -> Vec<u8> {
+    let Ok(ServerMessage::Welcome { player_id, admin, peers, vehicles, world, .. }) = bincode::deserialize::<ServerMessage>(&bytes) else {
+        return bytes;
+    };
+    let server_name = name.to_string();
+    crate::backend::fit_welcome(ServerMessage::Welcome { player_id, tick_hz, snapshot_hz, server_name, admin, peers, vehicles, world })
+        .unwrap_or(bytes)
+}
+
 /// The bincode prefix of a `leonida:population` script event.
 fn population_prefix() -> &'static [u8] {
     static PREFIX: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
@@ -1978,7 +1995,8 @@ impl ZoneContext {
     }
 
     fn join_many(&self, items: Vec<JoinItem>) -> Vec<JoinResultWire> {
-        let (keys, asked): (Vec<_>, Vec<_>) = items.into_iter().map(|item| (item.key, (item.name, item.token))).unzip();
+        let (keys, asked): (Vec<_>, Vec<_>) =
+            items.into_iter().map(|item| (item.key, (item.name, item.token, item.taken))).unzip();
         keys.into_iter()
             .zip(self.backend.join_many(&asked))
             .map(|(key, outcome)| JoinResultWire { key, outcome: self.joined(outcome) })
@@ -2290,6 +2308,7 @@ pub fn run_zone(args: ZoneArgs) -> Result<()> {
 
     let mut initial_core = Core::new(format!("zone-{}", args.id), args.starting_balance);
     initial_core.set_admins(&args.admins);
+    initial_core.set_owners(&args.owners);
     initial_core.set_ac(args.ac_strikes, args.ac_window_seconds.saturating_mul(1_000));
     initial_core.set_zone_id(zone_id);
     // 62 ids a second since the last start, and it starts over after two
@@ -2317,6 +2336,10 @@ pub fn run_zone(args: ZoneArgs) -> Result<()> {
             progression = %args.progression.display(),
             "character database not configured; using progression file"
         );
+    }
+    // The zones of a cluster have the same list: one of them says it.
+    if args.id == 1 {
+        initial_core.tell_admin_names_of_nobody();
     }
 
     let core = Arc::new(Mutex::new(initial_core));
@@ -3674,8 +3697,9 @@ struct Joined {
 }
 
 enum JoinState {
-    /// Queued for, or in flight on, the join thread.
-    Waiting { requested: String },
+    /// Queued for, or in flight on, the join thread. `requested`: the name that this join keeps free until it is over, if nobody
+    /// plays under it.
+    Waiting { requested: Option<String> },
     Done {
         outcome: Result<Joined, String>,
         at: Instant,
@@ -3861,7 +3885,8 @@ struct ClusterBackend {
     /// gets it again without a zone round trip on the packet loop.
     welcomes: Mutex<HashMap<u64, Vec<u8>>>,
     joins: Mutex<HashMap<JoinKey, JoinState>>,
-    join_queue: Mutex<Vec<(JoinKey, String, String)>>,
+    /// With the name, the token, and whether somebody plays under this name.
+    join_queue: Mutex<Vec<(JoinKey, String, String, bool)>>,
     /// The account service whose tickets count, and whether everybody needs one. Set once at the start.
     who: OnceLock<(Option<Arc<crate::identity::Service>>, bool)>,
     join_ready: Condvar,
@@ -4161,28 +4186,7 @@ impl ClusterBackend {
 
     /// Replace zone-local Welcome metadata with the gateway's name and rates.
     fn patch_welcome(&self, bytes: Vec<u8>) -> Vec<u8> {
-        let Ok(ServerMessage::Welcome {
-            player_id,
-            admin,
-            peers,
-            vehicles,
-            world,
-            ..
-        }) = bincode::deserialize::<ServerMessage>(&bytes)
-        else {
-            return bytes;
-        };
-        bincode::serialize(&ServerMessage::Welcome {
-            player_id,
-            tick_hz: self.tick_hz,
-            snapshot_hz: self.snapshot_hz,
-            server_name: self.server_name.clone(),
-            admin,
-            peers,
-            vehicles,
-            world,
-        })
-        .unwrap_or(bytes)
+        renamed_welcome(bytes, &self.server_name, self.tick_hz, self.snapshot_hz)
     }
 
     fn admin_players(&self) -> Result<Vec<PlayerAdminView>, String> {
@@ -4353,23 +4357,24 @@ impl ClusterBackend {
         if self.routes.read().len() + self.joins.lock().len() >= self.plan.max_players {
             return Err(FULL.to_string());
         }
-        let lower = name.to_lowercase();
-        if !self.taken_names.lock().insert(lower.clone()) {
-            return Err("name already in use".to_string());
-        }
         if !self.zones.iter().any(|(zone, _)| self.zone_healthy(*zone)) {
-            self.taken_names.lock().remove(&lower);
             return Err(NO_ZONE.to_string());
+        }
+        let lower = name.to_lowercase();
+        let taken = !self.taken_names.lock().insert(lower.clone());
+        // Whoever is signed in gets another name from the zone, or has one there already.
+        if taken && token.trim().is_empty() {
+            return Err(JoinError::NameTaken.to_string());
         }
         self.joins.lock().insert(
             key.clone(),
             JoinState::Waiting {
-                requested: lower,
+                requested: (!taken).then_some(lower),
             },
         );
         self.join_queue
             .lock()
-            .push((key, name.to_string(), token.to_string()));
+            .push((key, name.to_string(), token.to_string(), taken));
         // Every zone's join thread: only some may take the next batch.
         self.join_ready.notify_all();
         self.stats.joins_queued.fetch_add(1, Ordering::Relaxed);
@@ -4426,23 +4431,34 @@ impl ClusterBackend {
     }
 
     fn finish_join(&self, zone: ZoneId, key: JoinKey, outcome: Result<JoinedWire, String>) {
-        let requested = match self.joins.lock().get(&key) {
+        let mut requested = match self.joins.lock().get(&key) {
             Some(JoinState::Waiting { requested }) => requested.clone(),
-            _ => key.name.to_lowercase(),
+            _ => None,
         };
+        let outcome = outcome.and_then(|joined| {
+            let mut taken = self.taken_names.lock();
+            if let Some(requested) = requested.take() {
+                taken.remove(&requested);
+            }
+            if taken.insert(joined.name.to_lowercase()) {
+                return Ok(joined);
+            }
+            // Somebody plays under it in a zone that this one has not heard of: he himself, from another place, or a guest.
+            if let Some(cache) = self.caches.get(&zone) {
+                cache.enqueue_leave(joined.player_id);
+            }
+            let himself = joined.account.is_some_and(|account| self.accounts_of.lock().values().any(|on| *on == account));
+            Err(if himself { JoinError::StillOn } else { JoinError::NameTaken }.to_string())
+        });
         let outcome = match outcome {
             Ok(joined) => {
                 let welcome = self.patch_welcome(joined.welcome);
                 self.routes.write().insert(joined.player_id, zone);
-                {
-                    let mut taken = self.taken_names.lock();
-                    taken.remove(&requested);
-                    taken.insert(joined.name.to_lowercase());
-                }
-                self.names.lock().insert(joined.player_id, joined.name.clone());
+                // Before the name: whoever is seen has his account already.
                 if let Some(account) = joined.account {
                     self.accounts_of.lock().insert(joined.player_id, account);
                 }
+                self.names.lock().insert(joined.player_id, joined.name.clone());
                 self.welcomes.lock().insert(joined.player_id, welcome.clone());
                 self.stats.joins_ok.fetch_add(1, Ordering::Relaxed);
                 // A frame for everyone (a world event the join drained) must
@@ -4460,7 +4476,9 @@ impl ClusterBackend {
                 })
             }
             Err(reason) => {
-                self.taken_names.lock().remove(&requested);
+                if let Some(requested) = requested {
+                    self.taken_names.lock().remove(&requested);
+                }
                 self.stats.joins_failed.fetch_add(1, Ordering::Relaxed);
                 Err(reason)
             }
@@ -5382,7 +5400,7 @@ fn join_thread(
             }
         }
         let share = shared.join_share(zone);
-        let batch: Vec<(JoinKey, String, String)> = {
+        let batch: Vec<(JoinKey, String, String, bool)> = {
             let mut queue = shared.join_queue.lock();
             if share == 0 {
                 // Woken by a new join or by another zone's answer, which
@@ -5397,7 +5415,7 @@ fn join_thread(
                 {
                     let lost: Vec<_> = queue.drain(..).collect();
                     drop(queue);
-                    for (key, _, _) in lost {
+                    for (key, ..) in lost {
                         shared.finish_join(zone, key, Err(NO_ZONE.into()));
                     }
                 }
@@ -5414,8 +5432,8 @@ fn join_thread(
         }
         let mut keys: HashMap<u64, JoinKey> = HashMap::with_capacity(batch.len());
         let mut items = Vec::with_capacity(batch.len());
-        let taken = batch.len();
-        for (key, name, token) in batch {
+        let drained = batch.len();
+        for (key, name, token, taken) in batch {
             // The gateway has the key of the server, so it looks at the tickets. The zone gets told who this is.
             let token = match shared.token_for_zone(&token) {
                 Ok(token) => token,
@@ -5430,13 +5448,14 @@ fn join_thread(
                 slot: key.slot,
                 name,
                 token,
+                taken,
             });
             keys.insert(wire, key);
         }
         let count = items.len();
-        if count < taken {
+        if count < drained {
             if let Some(flying) = shared.joins_in_flight.lock().get_mut(&zone) {
-                *flying = flying.saturating_sub(taken - count);
+                *flying = flying.saturating_sub(drained - count);
             }
             if count == 0 {
                 shared.join_ready.notify_all();
@@ -6340,6 +6359,51 @@ mod tests {
         let tag = cipher.seal(seq, &header, &mut frame[RPC_HEADER_LEN..]).unwrap();
         frame.extend_from_slice(&tag);
         frame
+    }
+
+    /// What a full zone says to somebody new still goes into one frame when the gateway puts its own long name into it.
+    #[test]
+    fn a_full_welcome_has_room_for_a_long_server_name() {
+        use crate::protocol::{PlayerProfile, WorldSnapshot};
+        let peer = |id: u64| PlayerProfile {
+            id,
+            name: format!("Player {id}"),
+            admin: false,
+            balance: 0,
+            level: 1,
+            xp: 0,
+            character_hash: 0,
+            model: 0,
+        };
+        let long = "-=[ The longest name of a roleplay server in all of Leonida ]=-";
+        let mut cut = 0;
+        for crowd in 10..30 {
+            let zone = crate::backend::fit_welcome(ServerMessage::Welcome {
+                player_id: 1,
+                tick_hz: 20,
+                snapshot_hz: 20,
+                server_name: "PRAETOR zone 1".into(),
+                admin: false,
+                peers: (2..2 + crowd).map(peer).collect(),
+                vehicles: Vec::new(),
+                world: WorldSnapshot { clock_seconds: 1, day: 1, weather: 1, revision: 1 },
+            })
+            .unwrap();
+            let count = |bytes: &[u8]| match bincode::deserialize::<ServerMessage>(bytes) {
+                Ok(ServerMessage::Welcome { server_name, peers, snapshot_hz, .. }) => (server_name, peers.len(), snapshot_hz),
+                other => panic!("{other:?}"),
+            };
+            for name in ["Praetor Official", "A7 City - GTA6Vietnam [Beta]", long] {
+                let bytes = renamed_welcome(zone.clone(), name, 20, 60);
+                assert!(bytes.len() <= pnet_core::session::MAX_RELIABLE_BODY, "{name}: {} bytes", bytes.len());
+                let (shown, peers, hz) = count(&bytes);
+                assert_eq!((shown.as_str(), hz), (name, 60));
+                let had = count(&zone).1;
+                assert!(peers + 2 >= had, "{peers} of {had} are left");
+                cut += had - peers;
+            }
+        }
+        assert!(cut > 0, "the longest name does need the room of somebody");
     }
 
     #[test]

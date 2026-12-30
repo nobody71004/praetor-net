@@ -13,7 +13,7 @@ impl World for Two {
         (1..=2).filter_map(|id| self.player(id)).collect()
     }
     fn player(&self, id: u64) -> Option<WorldPlayer> {
-        Some(WorldPlayer { id, name: format!("p{id}"), admin: id == self.admin, rights: if id == self.admin { super::super::rights::WORLD } else { 0 }, position: Vec3::default(), health: 200.0, flags: 0 })
+        Some(WorldPlayer { id, name: format!("p{id}"), account: 0, admin: id == self.admin, rights: if id == self.admin { super::super::rights::WORLD } else { 0 }, position: Vec3::default(), health: 200.0, flags: 0 })
     }
     fn kick(&mut self, _: u64, _: &str) {}
 }

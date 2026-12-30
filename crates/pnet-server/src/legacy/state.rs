@@ -800,6 +800,8 @@ pub enum JoinError {
     AuthRequired,
     /// The account plays on another server that shares this database.
     OnAnotherServer,
+    /// He is on here already: his last visit has not ended yet, or he plays on another PC.
+    StillOn,
     /// The name belongs to an account, and this is not it.
     NameOfAccount,
     /// The owners of the account service have closed this account.
@@ -823,6 +825,8 @@ impl std::fmt::Display for JoinError {
             Self::AuthRequired => "account token required",
             // The server waits some seconds before the player sees this.
             Self::OnAnotherServer => "still on another server; leave there, then join again",
+            // The game asks again by itself at everything that begins with "still on".
+            Self::StillOn => "still on this server from before",
             // "sign in" and "banned" are what the game's bridge stops trying at.
             Self::NameOfAccount => "this name belongs to an account; sign in to use it",
             Self::Suspended => "banned: this account is suspended",
@@ -834,6 +838,47 @@ impl std::fmt::Display for JoinError {
 }
 
 impl std::error::Error for JoinError {}
+
+/// Stands for the owner of a name that was given up. No account has this number.
+const NOBODY: u64 = 0;
+
+/// Somebody came with a name that is not his to have here. He plays all the same, under another one, and hears why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OtherName {
+    /// The name that he came with.
+    pub wanted: String,
+    /// The name that he has here.
+    pub is: String,
+    /// He had it before; otherwise it was made up for him just now.
+    pub before: bool,
+    pub why: WhyNot,
+}
+
+/// Why somebody does not have the name here that he came with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WhyNot {
+    /// Somebody else has it.
+    Taken,
+    /// Nobody has it, but not everybody can have it: it is on a list of the server.
+    Reserved,
+    /// The name that he has here makes him an admin, and he would not be one under another.
+    Admin,
+}
+
+impl std::fmt::Display for OtherName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.why {
+            WhyNot::Taken => write!(f, "Somebody else has the name {} here", self.wanted)?,
+            WhyNot::Reserved => write!(f, "The name {} is reserved here", self.wanted)?,
+            WhyNot::Admin => return write!(f, "As {} you are an admin here, so you keep this name.", self.is),
+        }
+        if self.before {
+            write!(f, ". You are still {}.", self.is)
+        } else {
+            write!(f, ", so you are {}. You can choose another name in the launcher, under Names and account.", self.is)
+        }
+    }
+}
 
 pub struct Core {
     pub server_name: String,
@@ -848,6 +893,8 @@ pub struct Core {
     policy: NamePolicy,
     /// Names the server marks as admins. The client never sets this.
     admin_names: HashSet<String>,
+    /// Usernames of `--owners`, in small letters.
+    owner_names: HashSet<String>,
     pending_disconnects: Vec<u64>,
     /// Violations in one window that kick a player (0 = detect only).
     ac_strikes: u32,
@@ -890,6 +937,9 @@ pub struct Core {
     legacy_characters: Vec<CharacterRow>,
     /// Every known character name -> owner. `None` is a legacy, unowned row.
     character_names: HashMap<String, Option<u64>>,
+    /// Accounts whose name somebody else wanted. The thread that asks the database looks whether they still have a character
+    /// (`shard_sync.rs`): nobody tells a server about an account that was deleted.
+    asked_owners: HashSet<u64>,
     /// Writer thread. Enqueue only; the game loop never calls MariaDB.
     character_store: Option<CharacterStore>,
     accounts_enabled: bool,
@@ -926,6 +976,7 @@ impl Core {
             vehicles: IdMap::default(),
             policy: NamePolicy::default(),
             admin_names: HashSet::new(),
+            owner_names: HashSet::new(),
             pending_disconnects: Vec::new(),
             ac_strikes: 0,
             ac_window_ms: 60_000,
@@ -952,6 +1003,7 @@ impl Core {
             handoff_imported: HashSet::new(),
             legacy_characters: Vec::new(),
             character_names: HashMap::new(),
+            asked_owners: HashSet::new(),
             character_store: None,
             accounts_enabled: false,
             stats: AntiCheatStats::default(),
@@ -1146,6 +1198,9 @@ impl Core {
             .collect();
         if name.is_empty() {
             None
+        } else if ["server", "broadcast"].contains(&name.trim().to_lowercase().as_str()) {
+            // The game shows these two as the server's own words.
+            Some(format!("{} (web)", name.trim()))
         } else {
             Some(name)
         }
@@ -1748,7 +1803,7 @@ impl Core {
                     level: player.level,
                     balance: player.profile.balance,
                     last_seen_ms: now,
-                    account: player.account_id.filter(|_| !self.accounts_enabled),
+                    account: player.account_id,
                 },
             );
             self.progress_changed.insert(key);
@@ -1818,8 +1873,7 @@ impl Core {
                 level: player.level,
                 balance: player.profile.balance,
                 last_seen_ms: now_ms(),
-                // With a database the characters say who owns a name.
-                account: player.account_id.filter(|_| !self.accounts_enabled),
+                account: player.account_id,
             },
         );
     }
@@ -1847,13 +1901,19 @@ impl Core {
         new.into_iter().filter(|id| self.kick_with_reason(*id, "banned: this account is suspended")).count()
     }
 
-    fn check_name_policy(&self, key: &str, account_id: Option<u64>) -> Result<(), JoinError> {
+    /// Whether nobody at all may play under this name.
+    fn check_name(&self, key: &str) -> Result<(), JoinError> {
         if self.policy.banned.contains(key) {
             return Err(JoinError::Banned);
         }
         if self.policy.blocked.contains(key) {
             return Err(JoinError::Blocked);
         }
+        Ok(())
+    }
+
+    fn check_name_policy(&self, key: &str, account_id: Option<u64>) -> Result<(), JoinError> {
+        self.check_name(key)?;
         if self.policy.allowlist_only && !self.policy.allowed.contains(key) {
             return Err(JoinError::NotAllowlisted);
         }
@@ -1872,11 +1932,26 @@ impl Core {
     /// Characters and name ownership are in memory, so this does no database
     /// work and cannot stall on MariaDB. Without accounts the server keeps the
     /// name-based behaviour for local tests.
+    #[cfg(test)]
     pub fn join_account(
         &mut self,
         hello_name: &str,
         account: Option<&Identity>,
     ) -> Result<(u64, PlayerProfile), JoinError> {
+        self.join_as(hello_name, account, false).map(|(id, profile, _)| (id, profile))
+    }
+
+    /// The same, and what became of the name. `taken`: the gateway knows somebody who plays under this name in another zone.
+    ///
+    /// Whoever is signed in gets in, whatever he is called. Until 0.6.0 a server with a database turned a new player away whose
+    /// name somebody else had ("name already in use"), and a player who had a character already kept its first name for good,
+    /// whichever name he chose in the launcher.
+    pub fn join_as(
+        &mut self,
+        hello_name: &str,
+        account: Option<&Identity>,
+        taken: bool,
+    ) -> Result<(u64, PlayerProfile, Option<OtherName>), JoinError> {
         if self.players.len() >= MAX_PLAYERS {
             return Err(JoinError::Full);
         }
@@ -1885,8 +1960,11 @@ impl Core {
         };
         if let Some(identity) = account {
             self.check_account(identity.account_id)?;
+        } else if taken {
+            return Err(JoinError::NameTaken);
         }
-        let mut resolved_name = requested;
+        let mut resolved_name = requested.clone();
+        let mut other_name = None;
         let mut character: Option<CharacterRow> = None;
         if self.accounts_enabled {
             let Some(identity) = account else {
@@ -1895,34 +1973,34 @@ impl Core {
             if self.accounts_elsewhere.contains(&identity.account_id) {
                 return Err(JoinError::OnAnotherServer);
             }
-            match self.characters.get(&identity.account_id).cloned() {
-                Some(row) => {
-                    // The account owns this character. Ignore the requested
-                    // name so a client cannot choose someone else's row.
+            let row = match self.characters.get(&identity.account_id).cloned() {
+                Some(mut row) => {
                     debug!(
                         "account {} ({}) loads {}",
                         identity.username, identity.display_name, row.name
                     );
-                    resolved_name = row.name.clone();
-                    character = Some(row);
+                    other_name = self.name_character(&mut row, &requested, identity, taken)?;
+                    row
                 }
                 None => {
-                    let key = Self::normalized_name(&resolved_name);
+                    let key = Self::normalized_name(&requested);
                     // Check policy before the first-character insert, or a
                     // banned name would create an owned row that can never
                     // join.
                     self.check_name_policy(&key, Some(identity.account_id))?;
-                    // Legacy and owned rows both reserve their name. Keep the
-                    // reasons separate: an unowned legacy row is a linking
-                    // problem, not a live name collision.
-                    if let Some(owner) = self.character_names.get(&key) {
-                        return Err(if owner.is_none() {
-                            JoinError::LegacyNameReserved
-                        } else {
-                            JoinError::NameTaken
-                        });
+                    // An unowned legacy row is a linking problem, not somebody
+                    // else's name: an admin can give it to its player.
+                    if self.character_names.get(&key) == Some(&None) {
+                        return Err(JoinError::LegacyNameReserved);
                     }
-                    let saved = self.progress.get(&key).cloned();
+                    if !self.may_have_name(&key, identity, taken) {
+                        self.asked_owners.extend(self.character_names.get(&key).copied().flatten());
+                        resolved_name = self.another_name(&requested, identity).ok_or(JoinError::NameTaken)?;
+                        let why = self.why_not(&key, taken);
+                        other_name = Some(OtherName { wanted: requested, is: resolved_name.clone(), before: false, why });
+                    }
+                    let key = Self::normalized_name(&resolved_name);
+                    let saved = self.progress_of(&key, identity.account_id).cloned();
                     let xp = saved.as_ref().map(|record| record.xp).unwrap_or(0);
                     let balance = saved
                         .as_ref()
@@ -1950,9 +2028,27 @@ impl Core {
                     self.characters.insert(identity.account_id, row.clone());
                     self.character_names.insert(key, Some(identity.account_id));
                     // The writer upserts, so this is also the first insert.
-                    self.enqueue_save(&row);
-                    character = Some(row);
+                    self.enqueue_save(&row, true);
+                    row
                 }
+            };
+            resolved_name = row.name.clone();
+            character = Some(row);
+        } else if let Some(identity) = account {
+            let key = Self::normalized_name(&requested);
+            let theirs = self
+                .progress
+                .get(&key)
+                .is_some_and(|record| record.account.is_some_and(|owner| owner != identity.account_id && owner != NOBODY));
+            // Somebody plays under it now. Is it himself, from another place, he has to leave there first.
+            let mine = self.progress_of(&key, identity.account_id).is_some_and(|record| record.account.is_some());
+            if theirs || (!mine && (taken || self.online_names.contains_key(&key))) {
+                self.check_name_policy(&key, Some(identity.account_id))?;
+                resolved_name = self.another_name(&requested, identity).ok_or(JoinError::NameTaken)?;
+                other_name = Some(OtherName { wanted: requested, is: resolved_name.clone(), before: false, why: WhyNot::Taken });
+            } else if taken {
+                // It is his, so it is he who plays under it.
+                return Err(JoinError::StillOn);
             }
         }
         let Some(name) = Self::clean_name(&resolved_name) else {
@@ -1961,12 +2057,15 @@ impl Core {
         let key = Self::normalized_name(&name);
         self.check_name_policy(&key, account.map(|identity| identity.account_id))?;
         if self.online_names.contains_key(&key) {
-            return Err(JoinError::NameTaken);
+            let himself = account.is_some_and(|identity| {
+                self.players.values().any(|player| player.name_key == key && player.account_id == Some(identity.account_id))
+            });
+            return Err(if himself { JoinError::StillOn } else { JoinError::NameTaken });
         }
         let saved = self.progress.get(&key).cloned();
         if !self.accounts_enabled {
             // Without a database a name and its progress belong to the first account that plays with it.
-            let owner = saved.as_ref().and_then(|record| record.account);
+            let owner = saved.as_ref().and_then(|record| record.account).filter(|owner| *owner != NOBODY);
             if owner.is_some() && owner != account.map(|identity| identity.account_id) {
                 return Err(JoinError::NameOfAccount);
             }
@@ -2044,7 +2143,214 @@ impl Core {
                 input_count: 0,
             },
         );
-        Ok((id, profile))
+        Ok((id, profile, other_name))
+    }
+
+    /// What is known under this name, unless it is another account's.
+    fn progress_of(&self, key: &str, account_id: u64) -> Option<&ProgressRecord> {
+        self.progress.get(key).filter(|record| record.account.is_none_or(|owner| owner == account_id))
+    }
+
+    /// Whether this account can have this name here. Somebody else's name is his, also while he is away. A name of `--admins` that
+    /// nobody has yet is not for everybody, because whoever has it is an admin: only the owners of the server can take it, or, on a
+    /// server that names none, the account with this username.
+    fn may_have_name(&self, key: &str, identity: &Identity, taken: bool) -> bool {
+        if taken || self.online_names.contains_key(key) {
+            return false;
+        }
+        if self.accounts_enabled {
+            match self.character_names.get(key) {
+                Some(owner) => *owner == Some(identity.account_id),
+                None if self.admin_names.contains(key) => {
+                    let username = identity.username.to_lowercase();
+                    if self.owner_names.is_empty() { username == key } else { self.owner_names.contains(&username) }
+                }
+                None => true,
+            }
+        } else {
+            // Also not one that somebody has played with who was not signed in: his money hangs on it.
+            self.progress.get(key).is_none_or(|record| record.account == Some(identity.account_id) || record.account == Some(NOBODY))
+        }
+    }
+
+    /// Somebody else is Ghost: the first of Ghost2, Ghost3 and so on that this account can have.
+    fn another_name(&self, wanted: &str, identity: &Identity) -> Option<String> {
+        let between = if wanted.ends_with(|last: char| last.is_ascii_digit()) { "_" } else { "" };
+        (2..=99).find_map(|number| {
+            let end = format!("{between}{number}");
+            let begin: String = wanted.chars().take(MAX_NAME_LEN - end.len()).collect();
+            let name = format!("{}{end}", begin.trim_end());
+            let key = Self::normalized_name(&name);
+            let free = self.may_have_name(&key, identity, false) && self.check_name_policy(&key, Some(identity.account_id)).is_ok();
+            free.then_some(name)
+        })
+    }
+
+    /// Somebody who has a character here comes with a name: it gets this name, if he can have it. Otherwise he keeps the one that it has.
+    fn name_character(
+        &mut self,
+        row: &mut CharacterRow,
+        wanted: &str,
+        identity: &Identity,
+        taken: bool,
+    ) -> Result<Option<OtherName>, JoinError> {
+        let (key, own) = (Self::normalized_name(wanted), Self::normalized_name(&row.name));
+        // A new name does not take anybody past a ban or a block that goes by his old one.
+        self.check_name(&own)?;
+        // Two servers can give one name away in the same moment. The database keeps it for the first one.
+        let lost = self.character_names.get(&own).is_some_and(|owner| *owner != Some(identity.account_id));
+        if row.name == wanted && !lost {
+            return Ok(None);
+        }
+        if !lost && key != own && self.admin_by_name(&own, identity.account_id) {
+            return Ok(Some(OtherName { wanted: wanted.to_string(), is: row.name.clone(), before: true, why: WhyNot::Admin }));
+        }
+        let can = if key == own {
+            !lost
+        } else {
+            self.may_have_name(&key, identity, taken) && self.check_name_policy(&key, Some(identity.account_id)).is_ok()
+        };
+        if can {
+            self.rename_character(row, wanted.to_string());
+            return Ok(None);
+        }
+        self.asked_owners.extend(self.character_names.get(&key).copied().flatten().filter(|owner| *owner != identity.account_id));
+        if lost {
+            let name = self.another_name(&row.name, identity).ok_or(JoinError::NameTaken)?;
+            self.rename_character(row, name.clone());
+            return Ok(Some(OtherName { wanted: wanted.to_string(), is: name, before: false, why: WhyNot::Taken }));
+        }
+        Ok(Some(OtherName { wanted: wanted.to_string(), is: row.name.clone(), before: true, why: self.why_not(&key, taken) }))
+    }
+
+    /// Why a name is not to be had: a character has it, somebody plays under it, or it is on a list.
+    fn why_not(&self, key: &str, taken: bool) -> WhyNot {
+        if taken || self.online_names.contains_key(key) || self.character_names.contains_key(key) {
+            WhyNot::Taken
+        } else {
+            WhyNot::Reserved
+        }
+    }
+
+    /// Whether somebody is an admin because of his name, and not because of his account.
+    fn admin_by_name(&self, key: &str, account_id: u64) -> bool {
+        !self.policy.admins.contains_key(&AdminEntry::key(account_id, ""))
+            && (self.admin_names.contains(key) || self.policy.admins.contains_key(&format!("name:{key}")))
+    }
+
+    fn rename_character(&mut self, row: &mut CharacterRow, name: String) {
+        let account = row.account_id;
+        let (old, key) = (Self::normalized_name(&row.name), Self::normalized_name(&name));
+        info!("the character of account {} is called {name} now, not {}", account.unwrap_or(0), row.name);
+        if old != key {
+            if self.character_names.get(&old).is_some_and(|owner| *owner == account) {
+                self.character_names.remove(&old);
+            }
+            self.nobodys_progress(&old, account);
+        }
+        self.character_names.insert(key, account);
+        row.name = name;
+        // The other servers take over what is newer than what they know.
+        row.last_seen_ms = now_ms().max(row.last_seen_ms + 1);
+        if let Some(account) = account {
+            self.characters.insert(account, row.clone());
+        }
+        self.enqueue_save(row, true);
+    }
+
+    /// Money and experience of a character go with its account, not with the name that it has given up: whoever takes that name begins anew.
+    fn nobodys_progress(&mut self, key: &str, was: Option<u64>) {
+        let Some(record) = self.progress.get_mut(key) else {
+            return;
+        };
+        if record.account.is_some() && record.account != was {
+            return;
+        }
+        *record = ProgressRecord {
+            name: record.name.clone(),
+            xp: 0,
+            level: level_for_xp(0),
+            balance: self.starting_balance,
+            last_seen_ms: now_ms().max(record.last_seen_ms + 1),
+            account: Some(NOBODY),
+        };
+        self.progress_changed.insert(key.to_string());
+    }
+
+    /// The accounts whose name somebody else wanted since the last call.
+    pub fn take_asked_owners(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.asked_owners).into_iter().collect()
+    }
+
+    /// What the database says about these accounts now. One without a character there was deleted, and its name is free. Returns how
+    /// many names that are.
+    pub fn owners_looked_up(&mut self, asked: &[u64], rows: Vec<CharacterRow>) -> usize {
+        let there: HashSet<u64> = rows.iter().filter_map(|row| row.account_id).collect();
+        self.take_over(rows);
+        let here = self.accounts_here();
+        let mut free = 0;
+        // Somebody who plays here is in the database a moment later.
+        for account in asked.iter().filter(|account| !there.contains(account) && !here.contains_key(account)) {
+            let Some(row) = self.characters.remove(account) else {
+                continue;
+            };
+            let key = Self::normalized_name(&row.name);
+            if self.character_names.get(&key) == Some(&Some(*account)) {
+                self.character_names.remove(&key);
+                self.nobodys_progress(&key, Some(*account));
+                info!("the account of {} is gone: the name is free", row.name);
+                free += 1;
+            }
+        }
+        free
+    }
+
+    /// The names that did not get into the database: two servers gave one away in the same moment.
+    pub fn take_lost_names(&mut self) -> Vec<u64> {
+        self.character_store.as_ref().map(|store| store.take_lost_names()).unwrap_or_default()
+    }
+
+    /// These accounts have another name in the database than here, or none. Whoever plays goes on under the one that everybody sees
+    /// until he leaves; his character gets a name that nobody else has, so that it is saved.
+    pub fn names_lost(&mut self, accounts: &[u64], rows: Vec<CharacterRow>) {
+        let stored: HashMap<u64, String> = rows.into_iter().filter_map(|row| Some((row.account_id?, row.name))).collect();
+        for account in accounts {
+            let Some(mut row) = self.characters.get(account).cloned() else {
+                continue;
+            };
+            let key = Self::normalized_name(&row.name);
+            if self.character_names.get(&key) == Some(&Some(*account)) {
+                // Whose it is comes with the next look at the characters.
+                self.character_names.insert(key, Some(NOBODY));
+            }
+            let identity = Identity { account_id: *account, username: String::new(), display_name: String::new() };
+            let name = match stored.get(account) {
+                Some(name) => name.clone(),
+                None => match self.another_name(&row.name, &identity) {
+                    Some(name) => name,
+                    None => continue,
+                },
+            };
+            warn!("somebody else has the name {} in the database: the character of account {account} is {name}", row.name);
+            self.character_names.insert(Self::normalized_name(&name), Some(*account));
+            row.name = name;
+            self.characters.insert(*account, row.clone());
+            self.enqueue_save(&row, !stored.contains_key(account));
+        }
+    }
+
+    /// Names of `--admins` that nobody has here: whoever comes first with one of them is an admin, on a server without a database.
+    pub fn admin_names_of_nobody(&self) -> Vec<String> {
+        self.admin_name_list()
+            .into_iter()
+            .filter(|key| {
+                if self.accounts_enabled {
+                    !self.character_names.contains_key(key)
+                } else {
+                    self.progress.get(key).is_none_or(|record| record.account.is_none_or(|owner| owner == NOBODY))
+                }
+            })
+            .collect()
     }
 
     /// The only way into `players`: keeps `online_names` right.
@@ -3453,13 +3759,17 @@ impl Core {
         let key = Self::normalized_name(&row.name);
         if let Some(account_id) = row.account_id {
             self.character_names.insert(key.clone(), Some(account_id));
-            if let Some(saved) = self.progress.get(&key).cloned() {
+            // Until 0.6.0 the file did not say whose a record is when there was a database.
+            if let Some(record) = self.progress.get_mut(&key).filter(|record| record.account.is_none()) {
+                record.account = Some(account_id);
+            }
+            if let Some(saved) = self.progress_of(&key, account_id).cloned() {
                 if saved.last_seen_ms > row.last_seen_ms {
                     row.xp = saved.xp;
                     row.level = level_for_xp(saved.xp);
                     row.balance = saved.balance;
                     row.last_seen_ms = saved.last_seen_ms;
-                    self.enqueue_save(&row);
+                    self.enqueue_save(&row, false);
                 }
             }
             self.characters.insert(account_id, row);
@@ -3473,7 +3783,7 @@ impl Core {
     fn account_of(&self, player: &Player) -> Option<u64> {
         player
             .account_id
-            .or_else(|| self.character_names.get(&player.name_key).copied().flatten())
+            .or_else(|| self.character_names.get(&player.name_key).copied().flatten().filter(|owner| *owner != NOBODY))
     }
 
     /// True when this zone received the player by live handoff. Used by the
@@ -3493,14 +3803,19 @@ impl Core {
             return;
         };
         let key = player.name_key.clone();
-        if let Some(previous) = self.characters.get(&account_id) {
-            let previous_key = Self::normalized_name(&previous.name);
-            if previous_key != key {
-                self.character_names.remove(&previous_key);
+        let mut save = Self::character_save(player, account_id, now_ms());
+        let previous = self.characters.get(&account_id).map(|row| row.name.clone());
+        if self.character_names.get(&key).is_some_and(|owner| *owner != Some(account_id)) {
+            // Over his head is a name that he has lost to somebody else (`names_lost`).
+            save.name = previous.unwrap_or(save.name);
+        } else {
+            let previous_key = previous.map(|name| Self::normalized_name(&name));
+            save.named = previous_key.as_ref() != Some(&key);
+            if let Some(old) = previous_key.filter(|old| *old != key && self.character_names.get(old) == Some(&Some(account_id))) {
+                self.character_names.remove(&old);
             }
+            self.character_names.insert(key, Some(account_id));
         }
-        self.character_names.insert(key, Some(account_id));
-        let save = Self::character_save(player, account_id, now_ms());
         let row = CharacterRow {
             id: self.characters.get(&account_id).map(|row| row.id).unwrap_or(0),
             account_id: Some(account_id),
@@ -3534,6 +3849,7 @@ impl Core {
             health: player.health,
             armor: player.armor,
             saved_ms,
+            named: false,
         }
     }
 
@@ -3567,6 +3883,10 @@ impl Core {
         rows: Vec<CharacterRow>,
     ) -> usize {
         self.accounts_elsewhere = elsewhere;
+        self.take_over(rows)
+    }
+
+    fn take_over(&mut self, rows: Vec<CharacterRow>) -> usize {
         let here = self.accounts_here();
         let mut changed = 0;
         for row in rows {
@@ -3591,8 +3911,14 @@ impl Core {
                     player.profile.balance = row.balance;
                 }
             }
-            self.character_names
-                .insert(Self::normalized_name(&row.name), Some(account));
+            let key = Self::normalized_name(&row.name);
+            // He has another name on the other server: the one that he had is free here too.
+            let old = known.map(|known| Self::normalized_name(&known.name)).filter(|old| *old != key);
+            if let Some(old) = old.filter(|old| self.character_names.get(old) == Some(&Some(account))) {
+                self.character_names.remove(&old);
+                self.nobodys_progress(&old, Some(account));
+            }
+            self.character_names.insert(key, Some(account));
             self.characters.insert(account, row);
             changed += 1;
         }
@@ -3628,10 +3954,16 @@ impl Core {
             return None;
         }
         let account_id = self.account_of(player)?;
-        Some(Self::character_save(player, account_id, now_ms()))
+        let mut save = Self::character_save(player, account_id, now_ms());
+        // Not always the one over his head: see `names_lost`.
+        if let Some(row) = self.characters.get(&account_id) {
+            save.name.clone_from(&row.name);
+        }
+        Some(save)
     }
 
-    fn enqueue_save(&self, row: &CharacterRow) {
+    /// `named`: the database does not know the character under this name yet.
+    fn enqueue_save(&self, row: &CharacterRow, named: bool) {
         let (Some(account_id), Some(store)) = (row.account_id, &self.character_store) else {
             return;
         };
@@ -3647,11 +3979,14 @@ impl Core {
             health: row.health,
             armor: row.armor,
             saved_ms: row.last_seen_ms,
+            named,
         });
     }
 
-    fn apply_save(&mut self, save: CharacterSave) {
+    fn apply_save(&mut self, mut save: CharacterSave) {
         if let Some(row) = self.characters.get_mut(&save.account_id) {
+            // Newer than what it was made from, also when that came from a server whose clock is ahead: the newest one wins everywhere.
+            save.saved_ms = save.saved_ms.max(row.last_seen_ms + 1);
             row.xp = save.xp;
             row.level = save.level;
             row.balance = save.balance;
@@ -3705,6 +4040,11 @@ impl Core {
         // join picks the new list up.
     }
 
+    /// The accounts of `--owners`: usernames, separated by commas.
+    pub fn set_owners(&mut self, usernames: &str) {
+        self.owner_names = usernames.split(',').map(|name| name.trim().to_lowercase()).filter(|name| !name.is_empty()).collect();
+    }
+
     pub fn admin_names(&self) -> usize {
         self.admin_names.len()
     }
@@ -3714,6 +4054,21 @@ impl Core {
         let mut names: Vec<String> = self.admin_names.iter().cloned().collect();
         names.sort();
         names
+    }
+
+    /// Says at the start which names of `--admins` are still to be had, and by whom.
+    pub fn tell_admin_names_of_nobody(&self) {
+        for name in self.admin_names_of_nobody() {
+            if self.accounts_enabled {
+                let who = if self.owner_names.is_empty() { "the account with this username" } else { "an account of --owners" };
+                info!("--admins: nobody is called {name} here yet. Only {who} can take the name.");
+            } else {
+                warn!(
+                    "--admins: nobody who is signed in has played as {name} here yet, and whoever does is an admin. \
+                     Sign in in the launcher and join with this name before somebody else does."
+                );
+            }
+        }
     }
 
     /// What this player may do as an admin (`extensions::rights`).
@@ -4553,6 +4908,9 @@ mod tests {
             .expect("valid companion chat");
         assert_eq!(entry.text, "hello");
         assert!(!entry.from_game);
+        for (name, shown) in [("SERVER", "SERVER (web)"), (" Broadcast ", "Broadcast (web)"), ("Serverina", "Serverina")] {
+            assert_eq!(Core::clean_companion_name(name).as_deref(), Some(shown), "nobody writes as the server");
+        }
         assert_eq!(core.companion_chat_since(0).len(), 1);
         let events = core.take_events();
         assert!(matches!(
@@ -5611,8 +5969,15 @@ mod tests {
             let (id, profile) = core.join_account("Old Hand", Some(&alice)).unwrap();
             assert_eq!((profile.balance, core.player_account(id)), (900, Some(1)));
             core.leave(id);
-            assert_eq!(core.join_account("old hand", Some(&bob)), Err(JoinError::NameOfAccount));
             assert_eq!(core.join("OLD HAND"), Err(JoinError::NameOfAccount));
+            // Somebody who is signed in too gets in all the same, under a name that is free, and hears why.
+            let (id, profile, other) = core.join_as("old hand", Some(&bob), false).unwrap();
+            assert_eq!((profile.name.as_str(), profile.balance), ("old hand2", 7));
+            assert_eq!(
+                other.unwrap().to_string(),
+                "Somebody else has the name old hand here, so you are old hand2. You can choose another name in the launcher, under Names and account."
+            );
+            core.leave(id);
             let saved = core.progression_changes().unwrap();
             saved.store.lock().save(saved.changes).unwrap();
         }
@@ -5622,7 +5987,7 @@ mod tests {
         assert_eq!(core.join("Old Hand"), Err(JoinError::NameOfAccount));
         let (id, _) = core.join_account("Old Hand", Some(&alice)).unwrap();
         assert!(core.join_account("Second", Some(&alice)).is_ok());
-        assert_eq!(core.join_account("Old Hand", Some(&alice)), Err(JoinError::NameTaken), "he is in already");
+        assert_eq!(core.join_account("Old Hand", Some(&alice)), Err(JoinError::StillOn), "he is in already");
         core.leave(id);
         for text in [JoinError::NameOfAccount.to_string(), JoinError::Suspended.to_string()] {
             assert!(text.len() <= 58, "{text}");
@@ -5683,19 +6048,17 @@ mod tests {
         assert_eq!(alice_profile.balance, 7);
         core.leave(alice_id);
 
-        // A different Hello name still loads Alice's own character.
-        let (alice_id, alice_profile) = core.join_account("Somebody Else", Some(&alice)).unwrap();
-        assert_eq!(alice_profile.name, "Alice One");
-
-        // Bob cannot take the name or the row.
-        assert!(matches!(
-            core.join_account("Alice One", Some(&bob)),
-            Err(JoinError::NameTaken)
-        ));
-        core.leave(alice_id);
-        let (bob_id, bob_profile) = core.join_account("Bob One", Some(&bob)).unwrap();
-        assert_eq!(bob_profile.name, "Bob One");
-        core.leave(bob_id);
+        // Bob cannot take the name or the row, whether she is on or not.
+        for she_is_on in [true, false] {
+            let mut core = core_with(&core);
+            if she_is_on {
+                core.join_account("Alice One", Some(&alice)).unwrap();
+                assert_eq!(core.join_account("Alice One", Some(&alice)), Err(JoinError::StillOn), "she is in already");
+            }
+            let (_, profile, other) = core.join_as("Alice One", Some(&bob), false).unwrap();
+            assert_eq!((profile.name.as_str(), profile.balance), ("Alice One2", 7));
+            assert_eq!(other.map(|name| (name.wanted, name.before)), Some(("Alice One".to_string(), false)));
+        }
 
         // Accounts are mandatory when the store is enabled.
         assert!(matches!(
@@ -5729,7 +6092,7 @@ mod tests {
             core.merge_characters(HashSet::new(), vec![row(1, "Alice One", 100, 50)]),
             1
         );
-        let (id, profile) = core.join_account("Whatever", Some(&alice)).unwrap();
+        let (id, profile) = core.join_account("Alice One", Some(&alice)).unwrap();
         assert_eq!((profile.name.as_str(), profile.balance), ("Alice One", 100));
         assert_eq!(core.accounts_here(), HashMap::from([(1, id)]));
         // She is here. Values older than the ones she came with do not count,
@@ -5753,14 +6116,14 @@ mod tests {
         );
         // She plays on the other server now, and spends there.
         core.merge_characters(HashSet::from([1]), Vec::new());
-        let refused = core.join_account("x", Some(&alice)).unwrap_err();
+        let refused = core.join_account("Alice One", Some(&alice)).unwrap_err();
         assert_eq!(refused, JoinError::OnAnotherServer);
         assert!(refused.to_string().len() < 58, "fits on the kick card");
         assert_eq!(
             core.merge_characters(HashSet::new(), vec![row(1, "Alice One", 40, later)]),
             1
         );
-        let (_, profile) = core.join_account("x", Some(&alice)).unwrap();
+        let (_, profile) = core.join_account("Alice One", Some(&alice)).unwrap();
         assert_eq!(profile.balance, 40);
         // On both servers at once: she goes here, and nothing of it is saved.
         let id = *core.accounts_here().get(&1).unwrap();
@@ -5770,10 +6133,206 @@ mod tests {
         assert_eq!(core.characters[&1].balance, 40);
         // A name taken on the other server is taken here.
         core.merge_characters(HashSet::new(), vec![row(3, "Carol", 1, 5)]);
-        assert!(matches!(
-            core.join_account("Carol", Some(&test_identity(2))),
-            Err(JoinError::NameTaken)
-        ));
+        assert_eq!(core.join_account("Carol", Some(&test_identity(2))).unwrap().1.name, "Carol2");
+        assert_eq!(core.take_asked_owners(), vec![3]);
+        // She is called something else over there now: her old name is free here too, and without her money.
+        core.merge_characters(HashSet::new(), vec![row(3, "Caroline", 90, 6)]);
+        assert_eq!(core.character_names.get("carol"), None);
+        assert_eq!(core.join_account("Caroline", Some(&test_identity(3))).unwrap().1.balance, 90);
+    }
+
+    /// Whichever name somebody chooses in the launcher, others see it, and nothing of his is lost.
+    #[test]
+    fn a_character_gets_the_name_that_its_player_chooses() {
+        let mut core = Core::new("test", 7);
+        core.enable_test_accounts();
+        let (alice, bob) = (test_identity(1), test_identity(2));
+        let play = |core: &mut Core, name: &str, who: &Identity, earns: i64| {
+            let (id, profile, other) = core.join_as(name, Some(who), false).unwrap();
+            core.economy_grant(id, earns);
+            core.leave(id);
+            (profile.name, profile.balance, other.map(|other| other.to_string()))
+        };
+        assert_eq!(play(&mut core, "Alice", &alice, 100), ("Alice".into(), 7, None));
+        assert_eq!(play(&mut core, "Night Owl", &alice, 50), ("Night Owl".into(), 107, None));
+        assert_eq!(play(&mut core, "night owl", &alice, 0), ("night owl".into(), 157, None), "small letters are a choice too");
+        // The name that she has given up is free, and nothing of hers comes with it.
+        assert_eq!(play(&mut core, "Alice", &bob, 1), ("Alice".into(), 7, None));
+        let still = "Somebody else has the name ALICE here. You are still night owl.";
+        assert_eq!(play(&mut core, "ALICE", &alice, 0), ("night owl".into(), 157, Some(still.into())));
+        assert_eq!(play(&mut core, "Alice", &bob, 0), ("Alice".into(), 8, None));
+        // Not a name that is banned, and not one that an old character without an account holds.
+        core.policy.banned.insert("mallory".into());
+        core.character_names.insert("legacy".into(), None);
+        for (name, why) in [("Mallory", "The name Mallory is reserved here"), ("Legacy", "Somebody else has the name Legacy here")] {
+            assert_eq!(play(&mut core, name, &alice, 0), ("night owl".into(), 157, Some(format!("{why}. You are still night owl."))));
+        }
+        // And nobody gets past a ban by its name with a new one.
+        core.policy.banned.insert("night owl".into());
+        assert!(matches!(core.join_as("Somebody New", Some(&alice), false), Err(JoinError::Banned)));
+        core.policy.banned.remove("night owl");
+        core.policy.block("night owl");
+        assert!(matches!(core.join_as("Somebody New", Some(&alice), false), Err(JoinError::Blocked)));
+        core.policy.lift("night owl");
+        assert_eq!(play(&mut core, "night owl", &alice, 0), ("night owl".into(), 157, None));
+        // The names are the same after a restart: whose the money of a name was stands in the file.
+        let rows: Vec<CharacterRow> = core.characters.values().cloned().collect();
+        let mut again = Core::new("test", 7);
+        again.progress = core.progress.clone();
+        again.set_test_characters(rows);
+        assert_eq!(play(&mut again, "night owl", &alice, 0), ("night owl".into(), 157, None));
+        assert_eq!(play(&mut again, "Alice", &bob, 0), ("Alice".into(), 8, None));
+        assert_eq!(play(&mut again, "Alice", &test_identity(3), 0).1, 7);
+    }
+
+    #[test]
+    fn a_name_that_is_taken_gets_a_number() {
+        let mut core = Core::new("test", 0);
+        core.enable_test_accounts();
+        let mut names = |name: &str, first: u64| -> Vec<String> {
+            (first..first + 3).map(|id| core.join_account(name, Some(&test_identity(id))).unwrap().1.name).collect()
+        };
+        assert_eq!(names("Ghost", 1), ["Ghost", "Ghost2", "Ghost3"]);
+        assert_eq!(names("Player1", 11), ["Player1", "Player1_2", "Player1_3"]);
+        let long = "ABCDEFGHIJKLMNOPQRSTUVWX";
+        assert_eq!(long.len(), MAX_NAME_LEN);
+        assert_eq!(names(long, 21), [long, "ABCDEFGHIJKLMNOPQRSTUVW2", "ABCDEFGHIJKLMNOPQRSTUVW3"]);
+        assert_eq!(names("Ünï Çödé Ünï Çödé Ünï Çö", 31)[1], "Ünï Çödé Ünï Çödé Ünï Ç2");
+        assert_eq!(names("A B C D E F G H I J K  L", 41)[1], "A B C D E F G H I J K2", "no blank before the number");
+    }
+
+    /// `--admins` names players, and whoever has such a name is an admin. On a server with a database not everybody can take one that
+    /// is still free.
+    #[test]
+    fn the_name_of_an_admin_waits_for_its_account() {
+        let mut core = Core::new("test", 0);
+        core.enable_test_accounts();
+        core.set_admins("Boss, Chief");
+        let boss = Identity { account_id: 9, username: "BOSS".into(), display_name: "Somebody".into() };
+        assert_eq!(core.admin_names_of_nobody(), ["boss", "chief"]);
+        let (id, thief, other) = core.join_as("Boss", Some(&test_identity(1)), false).unwrap();
+        assert_eq!((thief.name.as_str(), thief.admin), ("Boss2", false));
+        assert_eq!(
+            other.unwrap().to_string(),
+            "The name Boss is reserved here, so you are Boss2. You can choose another name in the launcher, under Names and account."
+        );
+        core.leave(id);
+        // Nor can somebody who is here already.
+        let (id, thief) = core.join_account("Chief", Some(&test_identity(1))).unwrap();
+        assert_eq!((thief.name.as_str(), core.player_rights(id)), ("Boss2", 0));
+        core.leave(id);
+        let (id, profile) = core.join_account("Boss", Some(&boss)).unwrap();
+        assert_eq!((profile.name.as_str(), profile.admin), ("Boss", true));
+        core.leave(id);
+        assert_eq!(core.admin_names_of_nobody(), ["chief"]);
+        // With owners it is theirs, whatever somebody else is called: anybody can sign up with a username that is free.
+        core.set_owners("Marisol, , nico");
+        let chief = Identity { account_id: 10, username: "chief".into(), display_name: "Chief".into() };
+        let (id, profile) = core.join_account("Chief", Some(&chief)).unwrap();
+        assert_eq!((profile.name.as_str(), profile.admin), ("Chief2", false));
+        core.leave(id);
+        let marisol = Identity { account_id: 11, username: "marisol".into(), display_name: "M".into() };
+        let (id, profile) = core.join_account("Chief", Some(&marisol)).unwrap();
+        assert_eq!((profile.name.as_str(), profile.admin), ("Chief", true));
+        core.leave(id);
+        // Who had the name before it was in the list keeps it, and is the one that was meant.
+        let (id, _) = core.join_account("Old Boss", Some(&test_identity(4))).unwrap();
+        core.leave(id);
+        core.set_admins("Old Boss");
+        // Another name in the launcher does not take his rights away. They hang on the name that he has here.
+        let (id, profile, other) = core.join_as("New Boss", Some(&test_identity(4)), false).unwrap();
+        assert_eq!((profile.name.as_str(), profile.admin), ("Old Boss", true));
+        assert_eq!(other.unwrap().to_string(), "As Old Boss you are an admin here, so you keep this name.");
+        core.leave(id);
+        // Once his account is an admin he can be called what he likes.
+        let entry = AdminEntry { name: "Old Boss".into(), account_id: 4, rights: rights::IN_GAME, ..AdminEntry::default() };
+        core.policy.admins.insert(AdminEntry::key(4, ""), entry);
+        let (_, profile, other) = core.join_as("New Boss", Some(&test_identity(4)), false).unwrap();
+        assert_eq!((profile.name.as_str(), profile.admin, other), ("New Boss", true, None));
+
+        // Without a database there is nobody who could say whose it is: the server tells its owner when it starts.
+        let mut core = Core::new("test", 0);
+        core.set_admins("Boss, Chief");
+        assert_eq!(core.admin_names_of_nobody(), ["boss", "chief"]);
+        let (id, profile) = core.join_account("Boss", Some(&test_identity(1))).unwrap();
+        assert!(profile.admin);
+        core.leave(id);
+        assert_eq!(core.admin_names_of_nobody(), ["chief"]);
+    }
+
+    /// What a gateway knows and its zones do not: somebody plays under this name in another zone.
+    #[test]
+    fn a_name_that_is_on_in_another_zone() {
+        let (alice, bob) = (test_identity(1), test_identity(2));
+        for database in [true, false] {
+            let mut core = Core::new("test", 0);
+            if database {
+                core.enable_test_accounts();
+            } else {
+                assert_eq!(core.join_as("Ghost", None, true).unwrap_err(), JoinError::NameTaken, "a guest");
+            }
+            let (id, _) = core.join_account("Alice", Some(&alice)).unwrap();
+            core.leave(id);
+            assert_eq!(core.join_as("Ghost", Some(&bob), true).unwrap().1.name, "Ghost2");
+            if !database {
+                // It is she herself who is on there.
+                assert_eq!(core.join_as("Alice", Some(&alice), true).unwrap_err(), JoinError::StillOn);
+            }
+        }
+        // A guest plays under it here, and his money stays his.
+        let mut core = Core::new("test", 5);
+        let (guest, _) = core.join("Ghost").unwrap();
+        assert_eq!(core.join_account("Ghost", Some(&bob)).unwrap().1.name, "Ghost2");
+        core.leave(guest);
+        assert!(core.join("Ghost").is_ok());
+    }
+
+    /// Accounts that were deleted, and two servers that gave one name away in the same moment.
+    #[test]
+    fn the_database_has_the_last_word_about_names() {
+        let mut core = Core::new("test", 7);
+        core.enable_test_accounts();
+        let (alice, bob, carol) = (test_identity(1), test_identity(2), test_identity(3));
+        for (name, who) in [("Alice", &alice), ("Bob", &bob)] {
+            let (id, _) = core.join_account(name, Some(who)).unwrap();
+            core.economy_grant(id, 100);
+            core.leave(id);
+        }
+        assert_eq!(core.join_account("Alice", Some(&carol)).unwrap().1.name, "Alice2");
+        assert_eq!(core.take_asked_owners(), vec![1]);
+        assert!(core.take_asked_owners().is_empty());
+        // She is still there: nothing changes. Then her account is gone.
+        let row = core.characters[&1].clone();
+        assert_eq!(core.owners_looked_up(&[1], vec![row]), 0);
+        assert_eq!(core.join_account("Alice", Some(&test_identity(4))).unwrap().1.name, "Alice3");
+        assert_eq!(core.owners_looked_up(&[1], Vec::new()), 1);
+        let (_, profile) = core.join_account("Alice", Some(&test_identity(5))).unwrap();
+        assert_eq!((profile.name.as_str(), profile.balance), ("Alice", 7), "without her money");
+        // Whoever plays here is not gone, only not saved yet.
+        assert_eq!(core.owners_looked_up(&[5], Vec::new()), 0);
+        assert!(core.characters.contains_key(&5));
+
+        // Bob's name went to somebody else on another server a moment before. He has none there yet, then one from earlier.
+        core.names_lost(&[2], Vec::new());
+        assert_eq!(core.characters[&2].name, "Bob2");
+        assert_eq!(core.character_names.get("bob"), Some(&Some(NOBODY)));
+        assert_eq!(core.join_account("Bob", Some(&test_identity(6))).unwrap().1.name, "Bob3");
+        core.names_lost(&[2], vec![CharacterRow { name: "Bobby".into(), ..core.characters[&2].clone() }]);
+        assert_eq!((core.characters[&2].name.as_str(), core.characters[&2].balance), ("Bobby", 107));
+        let (id, profile) = core.join_account("Bobby", Some(&bob)).unwrap();
+        assert_eq!(profile.name, "Bobby");
+        core.leave(id);
+        // What a server knew wrongly it puts right when he comes: the name over his head is another one's by now.
+        core.character_names.insert("bobby".into(), Some(77));
+        let (_, profile, other) = core.join_as("Bobby", Some(&bob), false).unwrap();
+        assert_eq!((profile.name.as_str(), profile.balance, other.is_some()), ("Bobby2", 107, true));
+    }
+
+    /// The same characters and names in another server's memory.
+    fn core_with(core: &Core) -> Core {
+        let mut other = Core::new("test", core.starting_balance);
+        other.set_test_characters(core.characters.values().cloned().collect());
+        other
     }
 
     #[test]

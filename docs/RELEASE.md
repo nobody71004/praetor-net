@@ -1,8 +1,22 @@
 # Release status — PRAETOR NET/1
 
-This page records what is built in version 0.6.0, how it is tested, and what is
+This page records what is built in version 0.6.1, how it is tested, and what is
 still open. Every code item below is in this build. Two gates are external: an
 independent audit and human soak runs.
+
+Changes in 0.6.1, all about names. On a server with a character database a character kept the name that it had begun with, whatever its player
+chose later, and a new player whose name somebody else had there was turned away. Now a character is renamed at the next join when the name
+is free, whoever comes with a taken one plays as Ghost2 and is told so in the chat, and the names of deleted accounts come free within two
+seconds. Servers that share a database agree on who has which name, also when two give one away in the same moment. A name in `--admins`
+that nobody has yet is an open door to the admin menu for whoever takes it: with a database it is now kept for the accounts in `--owners`
+(or, without owners, for the account with this username), and any other server says in its log which of these names are still free. An admin
+by name keeps his. Scripts know a player by `getPlayerAccount(id)`, and `getPlayers()` has `account`: keep what belongs to somebody under it
+and not under his name. Whoever is on already is told "still on this server from before", so that a client can wait. Names of servers, regions,
+admins and owners may begin with a dash. On a cluster whose name has more than 34 letters, the welcome of a zone with about fifteen players
+could be too big for one message, and the player was turned away: now as many of the others go into it as fit. A gateway and its zones must be
+of the same version (internal protocol 11). Two tests that need a database waited for a sentence that the server no longer says; without a
+database they pass without looking, so nobody saw it.
+`cargo test --release --workspace` with a MySQL database: 605 passed, 0 failed, 9 ignored (they measure cost or print a table).
 
 Changes in 0.6.0: other maps than the game's own ([README](../README.md#other-maps)): a folder of them that a running server
 watches, their files over HTTP (TCP, on the game's port), one shared world of coordinates, menus, admins and scripts that send people

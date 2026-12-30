@@ -14,7 +14,7 @@
 //! commit per character took minutes for one round of saves.
 
 use crate::database::{CharacterSave, Database, Saved};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -38,6 +38,8 @@ struct Pending {
 struct Queue {
     pending: Mutex<Pending>,
     signal: Condvar,
+    /// Accounts whose character did not get the name that this server has given it (`Core::names_lost`).
+    lost: Mutex<Vec<u64>>,
 }
 
 /// Handle for the character writer threads. `save` only updates a pending map
@@ -54,8 +56,39 @@ fn lock_pending(queue: &Queue) -> std::sync::MutexGuard<'_, Pending> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Writes one batch; returns what must be tried again.
-fn write(database: &Database, mut batch: Vec<CharacterSave>) -> Vec<CharacterSave> {
+/// Writes one batch, the names that are new to the database first. Returns what must be tried again, and the accounts whose name somebody
+/// else has there.
+fn write(database: &Database, batch: Vec<CharacterSave>) -> (Vec<CharacterSave>, Vec<u64>) {
+    let named: Vec<(u64, String)> = batch.iter().filter(|save| save.named).map(|save| (save.account_id, save.name.clone())).collect();
+    for (account, name) in &named {
+        if let Err(error) = database.rename_character(*account, name) {
+            warn!("the character of account {account} could not be called {name}: {error}");
+            return (batch, Vec::new());
+        }
+    }
+    let failed = write_values(database, batch);
+    if named.is_empty() {
+        return (failed, Vec::new());
+    }
+    let accounts: Vec<u64> = named.iter().map(|(account, _)| *account).collect();
+    let stored = match database.character_names(&accounts) {
+        Ok(stored) => stored,
+        Err(error) => {
+            warn!("the names of {} characters could not be read back: {error}", accounts.len());
+            return (failed, Vec::new());
+        }
+    };
+    let again: HashSet<u64> = failed.iter().map(|save| save.account_id).collect();
+    let lost = named
+        .into_iter()
+        .filter(|(account, _)| !again.contains(account))
+        .filter(|(account, name)| stored.get(account).is_none_or(|there| there.trim().to_lowercase() != name.trim().to_lowercase()))
+        .map(|(account, _)| account)
+        .collect();
+    (failed, lost)
+}
+
+fn write_values(database: &Database, mut batch: Vec<CharacterSave>) -> Vec<CharacterSave> {
     if batch.len() <= SMALL {
         batch.retain(|save| match database.save(save) {
             Ok(Saved::Stored) => false,
@@ -121,7 +154,10 @@ fn run(database: Database, queue: Arc<Queue>, number: usize) {
         };
         let count = batch.len();
         let started = Instant::now();
-        let failed = write(&database, batch);
+        let (failed, lost) = write(&database, batch);
+        if !lost.is_empty() {
+            queue.lost.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).extend(lost);
+        }
         if started.elapsed() > Duration::from_secs(1) {
             warn!("the character database is slow: {count} characters took {:.1} s", started.elapsed().as_secs_f32());
         }
@@ -131,7 +167,8 @@ fn run(database: Database, queue: Arc<Queue>, number: usize) {
         // stops: then progression.json has the values.
         if !failed.is_empty() && !pending.closed {
             for save in failed {
-                pending.saves.entry(save.account_id).or_insert(save);
+                let named = save.named;
+                pending.saves.entry(save.account_id).or_insert(save).named |= named;
             }
             drop(
                 queue
@@ -150,6 +187,7 @@ impl CharacterStore {
                 Arc::new(Queue {
                     pending: Mutex::new(Pending::default()),
                     signal: Condvar::new(),
+                    lost: Mutex::new(Vec::new()),
                 })
             })
             .collect();
@@ -178,11 +216,21 @@ impl CharacterStore {
         accounts
     }
 
-    /// Queue the newest row for this account. Older queued rows are replaced.
-    pub fn save(&self, save: CharacterSave) {
+    /// The accounts whose name somebody else has in the database, since the last call.
+    pub fn take_lost_names(&self) -> Vec<u64> {
+        let mut lost = Vec::new();
+        for queue in &self.queues {
+            lost.append(&mut queue.lost.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+        }
+        lost
+    }
+
+    /// Queue the newest row for this account. Older queued rows are replaced; that one of them had a new name is not forgotten.
+    pub fn save(&self, mut save: CharacterSave) {
         let queue = &self.queues[(save.account_id % self.queues.len() as u64) as usize];
         let mut pending = lock_pending(queue);
         let idle = pending.saves.is_empty();
+        save.named |= pending.saves.get(&save.account_id).is_some_and(|waiting| waiting.named);
         pending.saves.insert(save.account_id, save);
         if idle {
             queue.signal.notify_one();

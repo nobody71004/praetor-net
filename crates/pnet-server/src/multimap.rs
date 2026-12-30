@@ -1,4 +1,4 @@
-//! Other maps than the game's own (0.15.0): whatever `multimap build` has made
+//! Other maps than the game's own (0.6.0): whatever `multimap build` has made
 //! a package of (../../multimap) and somebody has put into the server's `maps`
 //! folder. docs/MULTIMAP.md is for whoever runs a server.
 //!

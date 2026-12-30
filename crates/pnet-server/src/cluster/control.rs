@@ -333,6 +333,7 @@ impl ClusterWorld {
         let bits = self.0.rights_of(player.id, &name);
         WorldPlayer {
             id: player.id,
+            account: self.0.account_of(player.id),
             admin: bits & rights::IN_GAME != 0,
             rights: bits,
             name,
@@ -364,6 +365,7 @@ impl World for ClusterWorld {
             // Joined, and not in a snapshot yet.
             None => Some(WorldPlayer {
                 id,
+                account: self.0.account_of(id),
                 admin: self.0.rights_of(id, &name) & rights::IN_GAME != 0,
                 rights: self.0.rights_of(id, &name),
                 name,
@@ -567,6 +569,11 @@ impl ClusterBackend {
             Ok(other) => Err(format!("zone {zone}: unexpected answer to an order: {other:?}")),
             Err(error) => Err(format!("zone {zone}: {error}")),
         }
+    }
+
+    /// The account that somebody has signed in with. 0: none.
+    fn account_of(&self, player_id: u64) -> u64 {
+        self.accounts_of.lock().get(&player_id).copied().unwrap_or(0)
     }
 
     fn rights_of(&self, player_id: u64, name: &str) -> u16 {

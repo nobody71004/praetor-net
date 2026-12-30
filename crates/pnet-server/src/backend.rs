@@ -84,6 +84,7 @@ impl World for CoreWorld<'_> {
             .map(|p| WorldPlayer {
                 id: p.id,
                 name: p.name,
+                account: p.account_id,
                 admin: p.admin,
                 rights: p.rights,
                 position: p.position,
@@ -101,6 +102,7 @@ impl World for CoreWorld<'_> {
             .map(|p| WorldPlayer {
                 id,
                 name: p.profile.name.clone(),
+                account: p.account_id.unwrap_or(0),
                 admin: self.0.player_rights(id) & crate::extensions::rights::IN_GAME != 0,
                 rights: self.0.player_rights(id),
                 position: p.position,
@@ -112,6 +114,7 @@ impl World for CoreWorld<'_> {
                 self.0.guest().filter(|guest| guest.id == id).map(|guest| WorldPlayer {
                     id,
                     name: String::new(),
+                    account: 0,
                     admin: false,
                     rights: 0,
                     position: guest.position,
@@ -569,32 +572,34 @@ impl PraetorBackend {
     /// Several joins with the world locked once (a zone's `JoinBatch`): with
     /// one lock per join each of them waited behind the messages of everybody
     /// who is already in, 0.6 ms a join when thousands arrive at once.
-    pub fn join_many(&self, items: &[(String, String)]) -> Vec<Result<JoinTicket, String>> {
-        let accounts: Vec<_> = items.iter().map(|(_, token)| self.account(token)).collect();
+    /// An item is a name, a token, and whether the gateway knows somebody who plays under this name.
+    pub fn join_many(&self, items: &[(String, String, bool)]) -> Vec<Result<JoinTicket, String>> {
+        let accounts: Vec<_> = items.iter().map(|(_, token, _)| self.account(token)).collect();
         let mut out = Vec::with_capacity(items.len());
         let mut left = items.iter().zip(accounts).peekable();
         while left.peek().is_some() {
             let mut core = self.core.lock();
-            for ((name, _), account) in left.by_ref().take(JOINS_PER_LOCK) {
-                out.push(account.and_then(|account| self.join_with(&mut core, account, name)));
+            for ((name, _, taken), account) in left.by_ref().take(JOINS_PER_LOCK) {
+                out.push(account.and_then(|account| self.join_with(&mut core, account, name, *taken)));
             }
         }
         out
     }
 
-    fn join_with(&self, core: &mut Core, account: Option<Identity>, name: &str) -> Result<JoinTicket, String> {
-        let (player_id, profile) = core
-            .join_account(name, account.as_ref())
+    fn join_with(&self, core: &mut Core, account: Option<Identity>, name: &str, taken: bool) -> Result<JoinTicket, String> {
+        let (player_id, profile, other_name) = core
+            .join_as(name, account.as_ref(), taken)
             .map_err(|error| error.to_string())?;
         let welcome = core
             .welcome(player_id)
             .and_then(fit_welcome)
             .ok_or_else(|| "could not build Welcome".to_string())?;
         let mut frames = Vec::new();
-        for text in &self.mod_welcome {
-            if let Some(data) = encode(ServerMessage::Event(WorldEvent::Announcement {
-                text: text.clone(),
-            })) {
+        let greeting = self.mod_welcome.iter().map(|text| WorldEvent::Announcement { text: text.clone() });
+        // A line of the chat, which games before 0.6.1 show on the screen as well: they keep an announcement for whoever opens the chat.
+        let name = other_name.map(|name| WorldEvent::Chat { from: 0, name: "SERVER".into(), text: name.to_string() });
+        for event in greeting.chain(name) {
+            if let Some(data) = encode(ServerMessage::Event(event)) {
                 frames.push(AppFrame::to(player_id, data, true));
             }
         }
@@ -631,7 +636,7 @@ impl GameBackend for PraetorBackend {
 
     fn join(&self, _slot: u32, name: &str, token: &str) -> Result<JoinTicket, String> {
         let account = self.account(token)?;
-        self.join_with(&mut self.core.lock(), account, name)
+        self.join_with(&mut self.core.lock(), account, name, false)
     }
 
     fn leave(&self, player_id: u64) -> Vec<AppFrame> {
@@ -914,7 +919,7 @@ impl PraetorBackend {
 /// Keep Welcome to one Praetor reliable frame. Snapshots carry the full player
 /// and vehicle view, so this convenience list may be cut: vehicles come first,
 /// then as many players as still fit.
-fn fit_welcome(mut message: ServerMessage) -> Option<Vec<u8>> {
+pub(crate) fn fit_welcome(mut message: ServerMessage) -> Option<Vec<u8>> {
     let ServerMessage::Welcome {
         peers, vehicles, ..
     } = &mut message

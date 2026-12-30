@@ -470,7 +470,7 @@ fn account_character_survives_crossing_zones_and_reconnect() {
     let mut nobody = Client::new(&public, address, "Nobody", Protocol::Game).expect("nobody client");
     assert_eq!(
         wait_kick(&mut nobody, Duration::from_secs(10)).as_deref(),
-        Some("sign in to a game account")
+        Some("sign in to a LeonidaMP account")
     );
     drop(nobody);
 

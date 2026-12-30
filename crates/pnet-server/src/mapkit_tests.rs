@@ -13,6 +13,7 @@ impl Town {
                 let player = WorldPlayer {
                     id,
                     name: format!("Player{id}"),
+                    account: 0,
                     admin: false,
                     rights: 0,
                     position: Vec3::new((id - 1) as f32 * 1_000.0, 0.0, 10.0),

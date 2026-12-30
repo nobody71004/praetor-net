@@ -764,6 +764,11 @@ server. Since 0.10.9 an owner also adds admins on the website's Owners page (or
 with the routes below), for people who are online or not. They are kept in the
 `--moderation` file and work at once, in the game and on the page.
 
+Whoever has a name of `--admins` is an admin, so each of these names should belong
+to somebody. With a database, one that nobody has yet is kept for the accounts in
+`--owners` (without owners, for the account with this username). Any other server
+says at its start which of them are still free: join once under each of them.
+
 | Role | Rights it starts with |
 | --- | --- |
 | `moderator` | `players` (kick, ban), `joins` (allowlist, blocks), `console` (the Owners page) |

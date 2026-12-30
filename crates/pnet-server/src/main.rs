@@ -274,7 +274,7 @@ struct ServeArgs {
     /// starts the server and must not leave it behind, like the launcher.
     #[arg(long)]
     stop_with_input: bool,
-    #[arg(long, default_value = "Praetor Official")]
+    #[arg(long, default_value = "Praetor Official", allow_hyphen_values = true)]
     name: String,
     #[arg(long)]
     report: Option<PathBuf>,
@@ -303,10 +303,10 @@ struct ServeArgs {
     /// public IP is detected automatically and this server's UDP port is used.
     #[arg(long)]
     public_address: Option<String>,
-    #[arg(long, default_value = "Community")]
+    #[arg(long, default_value = "Community", allow_hyphen_values = true)]
     region: String,
     /// Registry display name. Defaults to --name.
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     registry_name: Option<String>,
     /// Version shown in the master list. Defaults to the pnet-server version.
     #[arg(long, default_value = env!("CARGO_PKG_VERSION"))]
@@ -348,13 +348,13 @@ struct ServeArgs {
     #[command(flatten)]
     hot_reload: crate::extensions::hotreload::HotReloadArgs,
     /// Comma-separated names that get admin menus. Never taken from a client.
-    #[arg(long, default_value = "")]
+    #[arg(long, default_value = "", allow_hyphen_values = true)]
     admins: String,
     /// Comma-separated account usernames that may manage this server from
     /// the website owner panel. Display names and player names are never
     /// matched; an in-game admin (--admins) who needs the owner panel must
     /// have their account username here too.
-    #[arg(long, default_value = "")]
+    #[arg(long, default_value = "", allow_hyphen_values = true)]
     owners: String,
     #[command(flatten)]
     identity: identity::IdentityArgs,
@@ -1012,6 +1012,7 @@ fn run(mut args: ServeArgs) -> Result<()> {
     loop {
         let mut initial_core = state::Core::new(args.name.clone(), args.starting_balance);
         initial_core.set_admins(&args.admins);
+        initial_core.set_owners(&args.owners);
         initial_core.set_snapshot_hz(args.snapshot_hz.clamp(1, 60) as u16);
         initial_core.set_view(state_limits);
         initial_core.set_vehicle_orphan_ms(args.vehicle_orphan_seconds.saturating_mul(1_000));
@@ -1025,6 +1026,7 @@ fn run(mut args: ServeArgs) -> Result<()> {
         if let Some(database) = &auth_db {
             apply_account_store(database, &mut initial_core)?;
         }
+        initial_core.tell_admin_names_of_nobody();
         *core.lock() = initial_core;
         let shard_sync = match (&auth_db, &auth_cache) {
             (Some(database), Some(sessions)) => Some(shard_sync::ShardSync::start(

@@ -8,7 +8,10 @@
 //! - reads which accounts play on another server: they cannot join here until
 //!   they have left there and their character is saved,
 //! - takes over sessions that another server issued or ended,
-//! - takes over characters that another server saved.
+//! - takes over characters that another server saved,
+//! - looks whether the account is still there whose name somebody wanted here
+//!   (nobody tells a server that an account was deleted), and gives a character
+//!   another name when the database has its name for somebody else.
 //!
 //! The order matters. A server keeps an account in its list until the last save
 //! is in the database, and the list is read before the characters. So when an
@@ -70,6 +73,8 @@ struct Round {
     sessions_read: Option<Instant>,
     /// When the database said that it knows no suspended accounts.
     suspended_read: Option<Instant>,
+    /// Accounts whose name somebody else has in the database: their characters need another one.
+    lost_names: Vec<u64>,
     last_good: Instant,
     failing: bool,
 }
@@ -146,7 +151,18 @@ impl Round {
                 info!("account {account} is on {shard} already; player {player} leaves");
             }
         }
+        let asked = core.take_asked_owners();
+        self.lost_names.extend(core.take_lost_names());
         drop(core);
+        // Somebody wanted a name that another account has: is that one still there?
+        if !asked.is_empty() {
+            let rows = self.database.load_characters_of(&asked)?;
+            self.core.lock().owners_looked_up(&asked, rows);
+        }
+        if !self.lost_names.is_empty() {
+            let rows = self.database.load_characters_of(&self.lost_names)?;
+            self.core.lock().names_lost(&std::mem::take(&mut self.lost_names), rows);
+        }
         if new + gone + changed + sent_off > 0 {
             info!(
                 "other servers: {new} new session(s), {gone} ended, {changed} character(s) updated, {} account(s) online there",
@@ -281,6 +297,7 @@ impl ShardSync {
             renewed: None,
             sessions_read: None,
             suspended_read: None,
+            lost_names: Vec::new(),
             last_good: Instant::now(),
             failing: false,
         };
@@ -326,6 +343,113 @@ mod tests {
     use crate::database::CharacterSave;
     use crate::protocol::Vec3;
 
+    /// Two servers on one database: a name that somebody chooses on one is his on the other, a name that both give away in the same
+    /// moment stays with the first one and nobody loses anything, and the name of a deleted account is free.
+    #[test]
+    fn names_on_two_servers() {
+        let Ok(url) = std::env::var("PRAETOR_TEST_DATABASE_URL") else {
+            return;
+        };
+        let database = Database::connect(&url).expect("connect");
+        let stamp = now_ms() % 10_000_000;
+        let first = 4_000_000_000 + stamp * 10;
+        let who = |n: u64| crate::auth::Identity { account_id: first + n, username: format!("u{stamp}n{n}"), display_name: String::new() };
+        let name = |text: &str| format!("{text}{stamp}");
+        let server = |shard: &str| {
+            let mut core = Core::new(shard, 7);
+            core.set_character_store(database.load_all_characters().expect("load"), CharacterStore::start(database.clone()));
+            Round {
+                database: database.clone(),
+                core: Arc::new(Mutex::new(core)),
+                sessions: Arc::new(Mutex::new(SessionCache::from_stored(Vec::new()))),
+                shard: format!("{shard}{stamp}"),
+                cluster_group: None,
+                since: HashMap::new(),
+                announced: HashMap::new(),
+                renewed: None,
+                sessions_read: None,
+                suspended_read: None,
+                lost_names: Vec::new(),
+                last_good: Instant::now(),
+                failing: false,
+            }
+        };
+        // Joins, earns something, and leaves. What he is called, and what he had.
+        let play = |round: &Round, n: u64, wanted: &str, earns: i64| {
+            let mut core = round.core.lock();
+            let (id, profile, _) = core.join_as(wanted, Some(&who(n)), false).unwrap_or_else(|error| panic!("{n} as {wanted}: {error}"));
+            core.economy_grant(id, earns);
+            core.leave(id);
+            (profile.name, profile.balance)
+        };
+        let settle = |rounds: &mut [&mut Round]| {
+            for _ in 0..3 {
+                for round in rounds.iter_mut() {
+                    while round.core.lock().accounts_here().values().any(|player| *player == 0) {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    round.sync().expect("a round");
+                }
+            }
+        };
+        let (mut one, mut two) = (server("one"), server("two"));
+        settle(&mut [&mut one, &mut two]);
+
+        assert_eq!(play(&one, 1, &name("Ann"), 100), (name("Ann"), 7));
+        settle(&mut [&mut one, &mut two]);
+        assert_eq!(play(&two, 1, &name("Beth"), 10), (name("Beth"), 107));
+        settle(&mut [&mut one, &mut two]);
+        let row = database.load_character_for_account(first + 1).unwrap().unwrap();
+        assert_eq!((row.name, row.balance), (name("Beth"), 117), "the database has the new name");
+        assert_eq!(play(&one, 1, &name("Beth"), 0), (name("Beth"), 117));
+        // Her old name is free on both, and her new one on neither.
+        assert_eq!(play(&two, 2, &name("Ann"), 1), (name("Ann"), 7));
+        settle(&mut [&mut one, &mut two]);
+        assert_ne!(play(&one, 3, &name("Beth"), 0).0, name("Beth"));
+
+        // The same name on both servers before either has heard of the other: for two new players, and for one who has something to lose.
+        assert_eq!(play(&one, 4, &name("Cleo"), 40), (name("Cleo"), 7));
+        assert_eq!(play(&two, 5, &name("Cleo"), 50), (name("Cleo"), 7), "the other one cannot know it yet");
+        settle(&mut [&mut one, &mut two]);
+        let stored = |n: u64| database.load_character_for_account(first + n).unwrap().map(|row| (row.name, row.balance)).unwrap();
+        let (four, five) = (stored(4), stored(5));
+        assert_eq!((four.1, five.1), (47, 57), "nobody loses anything");
+        assert!((four.0 == name("Cleo")) != (five.0 == name("Cleo")), "{four:?} {five:?}");
+        assert_eq!(play(&one, 1, &name("Dora"), 0).0, name("Dora"));
+        assert_eq!(play(&two, 2, &name("Dora"), 5).0, name("Dora"));
+        settle(&mut [&mut one, &mut two]);
+        let (rich, other) = (stored(1), stored(2));
+        assert_eq!((rich.1, other.1), (117, 13));
+        assert!((rich.0 == name("Dora")) != (other.0 == name("Dora")), "{rich:?} {other:?}");
+        // From then on both servers agree about who is who.
+        for round in [&one, &two] {
+            for n in [1, 2, 4, 5] {
+                let (is, has) = stored(n);
+                assert_eq!(play(round, n, &is, 0), (is, has), "player {n}");
+            }
+        }
+        settle(&mut [&mut one, &mut two]);
+
+        // Letters that the database takes for the same: until 0.6.0 nothing of the second one was ever saved.
+        assert_eq!(play(&one, 6, &name("Jose"), 0).0, name("Jose"));
+        settle(&mut [&mut one, &mut two]);
+        play(&two, 7, &name("José"), 70);
+        settle(&mut [&mut one, &mut two]);
+        assert_eq!(stored(7).1, 77);
+
+        // The account service deletes an account: the name is free as soon as somebody has asked for it.
+        database.delete_character_for_test(first + 6);
+        assert_ne!(play(&one, 8, &name("Jose"), 0).0, name("Jose"));
+        settle(&mut [&mut one, &mut two]);
+        let (is, _) = play(&one, 8, &name("Jose"), 0);
+        settle(&mut [&mut one, &mut two]);
+        assert_eq!(stored(8).0, is);
+        assert_eq!(is, name("Jose"));
+        for n in 1..9 {
+            database.delete_character_for_test(first + n);
+        }
+    }
+
     /// How the database copes with a full cluster. Not part of the normal run:
     /// `PRAETOR_TEST_DATABASE_URL=... PNET_DB_PLAYERS=60000 cargo test --release
     /// -p pnet-server --bin pnet-server -- --ignored database_with_a_full_cluster --nocapture`
@@ -354,6 +478,7 @@ mod tests {
             health: 100.0,
             armor: 0.0,
             saved_ms,
+            named: false,
         };
         let drain = |store: &CharacterStore| {
             while !store.unsaved().is_empty() {

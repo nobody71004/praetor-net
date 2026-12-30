@@ -14,7 +14,7 @@ use anyhow::{bail, Context, Result};
 use mysql::prelude::*;
 use mysql::{Opts, Pool};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 #[cfg(test)]
 use std::time::{SystemTime, UNIX_EPOCH};
 use tracing::info;
@@ -183,6 +183,8 @@ pub struct CharacterSave {
     /// When the game loop took these values. The newest one wins in the
     /// database, whichever server wrote it.
     pub saved_ms: u64,
+    /// The database does not know the character under this name yet: it is new, or it is called something else there.
+    pub named: bool,
 }
 
 /// What became of a character that was to be saved.
@@ -385,6 +387,29 @@ impl Database {
         })
     }
 
+    /// Gives a character another name. Nothing happens to one that is not there, and when another character has the name.
+    pub fn rename_character(&self, account_id: u64, name: &str) -> Result<()> {
+        let mut conn = self.pool.get_conn()?;
+        conn.exec_drop(
+            "UPDATE IGNORE characters SET name = ?, name_key = ?, last_seen = CURRENT_TIMESTAMP WHERE account_id = ? AND BINARY name <> ?",
+            (name, name.trim().to_lowercase(), account_id, name),
+        )?;
+        Ok(())
+    }
+
+    /// What the characters of these accounts are called here.
+    pub fn character_names(&self, accounts: &[u64]) -> Result<HashMap<u64, String>> {
+        let mut conn = self.pool.get_conn()?;
+        let mut names = HashMap::with_capacity(accounts.len());
+        for part in accounts.chunks(ROWS_PER_STATEMENT) {
+            let marks = vec!["?"; part.len()].join(", ");
+            let rows: Vec<(u64, String)> =
+                conn.exec(format!("SELECT account_id, name FROM characters WHERE account_id IN ({marks})"), part.to_vec())?;
+            names.extend(rows);
+        }
+        Ok(names)
+    }
+
     /// Many characters in one transaction: one commit (one disk flush) for a
     /// thousand players instead of a thousand. The same guards as `save`, per
     /// row. All or nothing: after an error every row may be sent again.
@@ -441,6 +466,25 @@ impl Database {
             (seconds,),
         )?;
         Ok(rows.into_iter().map(CharacterDbRow::into_row).collect())
+    }
+
+    /// The characters of these accounts, of those that have one.
+    pub fn load_characters_of(&self, accounts: &[u64]) -> Result<Vec<CharacterRow>> {
+        let mut conn = self.pool.get_conn()?;
+        let mut rows = Vec::with_capacity(accounts.len());
+        for part in accounts.chunks(ROWS_PER_STATEMENT) {
+            let marks = vec!["?"; part.len()].join(", ");
+            let found: Vec<CharacterDbRow> = conn.exec(
+                format!(
+                    "SELECT id, name, xp, level, balance, character_hash, model,
+                            position_x, position_y, position_z, health, armor, last_seen_ms, account_id
+                     FROM characters WHERE account_id IN ({marks})"
+                ),
+                part.to_vec(),
+            )?;
+            rows.extend(found.into_iter().map(CharacterDbRow::into_row));
+        }
+        Ok(rows)
     }
 
     /// Say which accounts came to this server and which left since the last
@@ -899,6 +943,7 @@ mod tests {
                 health: 88.0,
                 armor: 12.0,
                 saved_ms: now_ms(),
+                named: false,
             })
             .expect("save test character");
         assert_eq!(saved, Saved::Stored);
@@ -931,6 +976,7 @@ mod tests {
                 health: 70.0,
                 armor: 30.0,
                 saved_ms: now_ms(),
+                named: false,
             })
             .expect("recreate test character");
         assert_eq!(recreated, Saved::Stored);
@@ -981,6 +1027,7 @@ mod tests {
             health: 100.0,
             armor: 0.0,
             saved_ms: 2_000,
+            named: false,
         };
         assert_eq!(database.save(&save).expect("first save"), Saved::Stored);
         // The zones of a cluster load a character together and save it together: the same values once more are no loss.
@@ -1061,6 +1108,7 @@ mod tests {
                 health: 100.0,
                 armor: 0.0,
                 saved_ms: 5_000,
+                named: false,
             })
             .collect();
         database.save_many(&saves).expect("a new batch");

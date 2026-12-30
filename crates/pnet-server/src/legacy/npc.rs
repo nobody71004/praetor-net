@@ -37,7 +37,7 @@ pub const NPC_MAX_TOTAL: usize = 4_000;
 pub const NPC_CLAIMS_PER_SECOND: u32 = 64;
 pub const NPC_TIMEOUT_MS: u64 = 3_000;
 /// A player from whose game nothing at all has come for so long stands still: a hiccup of his PC, a hole in his line. Whoever is
-/// nearest to his NPCs runs them from then on (0.15.0; they were taken away from everybody before).
+/// nearest to his NPCs runs them from then on (0.6.0; they were taken away from everybody before).
 pub const NPC_STALL_MS: u64 = 1_500;
 /// With nobody else near they wait this long for him.
 pub const NPC_STALL_KEEP_MS: u64 = 12_000;

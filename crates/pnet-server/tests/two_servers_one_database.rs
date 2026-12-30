@@ -230,7 +230,7 @@ fn an_account_moves_between_two_servers_with_its_money() {
     for shard in [&one, &two] {
         assert_eq!(
             shard.join("Nobody", "").err().as_deref(),
-            Some("sign in to a game account")
+            Some("sign in to a LeonidaMP account")
         );
         assert!(shard.join("Nobody", &"ab".repeat(32)).is_err());
     }

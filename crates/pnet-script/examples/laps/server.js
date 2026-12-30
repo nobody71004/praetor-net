@@ -14,6 +14,11 @@ const there = new Map(); // player -> { name, since }
 const clock = (ms) => Math.floor(ms / 60000) + ":" + ((ms % 60000) / 1000).toFixed(3).padStart(6, "0");
 const board = (name) => kvpGet("laps:" + name) ?? [];
 const metres = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+// Whose lap it is: the account's, because names change. Without one, and in what was kept before 0.6.1, there is only the name.
+const his = (player) => {
+  const account = getPlayerAccount(player), name = getPlayerName(player);
+  return (lap) => (lap.account && account ? lap.account === account : !lap.account && lap.who === name);
+};
 
 function read() {
   tracks = new Map();
@@ -34,7 +39,7 @@ function read() {
 
 // What the HUD of somebody who is there says of the best ones.
 function tell(player, name) {
-  const all = board(name), own = all.find((lap) => lap.who === getPlayerName(player));
+  const all = board(name), own = all.find(his(player));
   emitClient("laps:best", player, own ? own.ms : null, all.length ? all[0].ms : null, all.length ? all[0].who : null);
 }
 function begin(player, name) {
@@ -73,16 +78,17 @@ onNet("laps:lap", (player, name, ms) => {
     return;
   }
   at.since = Date.now();
-  const who = getPlayerName(player), all = board(name), old = all.find((lap) => lap.who === who), first = all[0];
+  const who = getPlayerName(player), all = board(name), old = all.find(his(player)), first = all[0];
   if (old && old.ms <= ms) return;
-  const now = [...all.filter((lap) => lap !== old), { who, ms }].sort((a, b) => a.ms - b.ms).slice(0, KEPT);
+  const lap = { who, ms, account: getPlayerAccount(player) };
+  const now = [...all.filter((one) => one !== old), lap].sort((a, b) => a.ms - b.ms).slice(0, KEPT);
   kvpSet("laps:" + name, now);
-  if (now[0].who === who && now[0].ms === ms) {
-    const before = first && first.who !== who ? ", " + ((first.ms - ms) / 1000).toFixed(3) + " s faster than " + first.who : "";
+  if (now[0] === lap) {
+    const before = first && first !== old ? ", " + ((first.ms - ms) / 1000).toFixed(3) + " s faster than " + first.who : "";
     sendChat(-1, who + " has driven " + track.title + " in " + clock(ms) + ": the fastest lap on this server" + before);
     for (const [other, { name: on_ }] of there) if (on_ === name) tell(other, name);
   } else {
-    if (now.some((lap) => lap.who === who)) sendChat(player, "Your best lap on " + track.title + ": " + clock(ms) + ", place " + (now.findIndex((lap) => lap.who === who) + 1));
+    if (now.includes(lap)) sendChat(player, "Your best lap on " + track.title + ": " + clock(ms) + ", place " + (now.indexOf(lap) + 1));
     tell(player, name);
   }
 });

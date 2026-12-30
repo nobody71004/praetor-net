@@ -117,6 +117,8 @@ pub struct WorldHold {
 pub struct WorldPlayer {
     pub id: u64,
     pub name: String,
+    /// The account that somebody has signed in with. 0: none.
+    pub account: u64,
     /// Has any of the rights in the game.
     pub admin: bool,
     /// `rights`.
@@ -959,6 +961,7 @@ fn script_thread(rx: mpsc::Receiver<ToScripts>, link: WorldLink, data_dir: Optio
 pub const SERVER_FUNCTIONS: &[&str] = &[
     "getPlayers",
     "getPlayerName",
+    "getPlayerAccount",
     "getPlayerPosition",
     "getPlayerHealth",
     "isPlayerAdmin",
@@ -1091,6 +1094,11 @@ fn clean_text(text: &str, limit: usize) -> String {
     text.chars().filter(|c| !c.is_control()).take(limit).collect::<String>().trim().to_string()
 }
 
+/// A player's account for a script: text, as it is a name for things and not a number to calculate with. Nothing without one.
+fn account_of(player: &WorldPlayer) -> Value {
+    if player.account == 0 { Value::Null } else { Value::String(player.account.to_string()) }
+}
+
 impl Host for ServerHost<'_> {
     fn log(&mut self, resource: &str, level: Level, message: &str) {
         match level {
@@ -1105,13 +1113,14 @@ impl Host for ServerHost<'_> {
             "getPlayers" => Ok(Value::Array(
                 self.roster
                     .values()
-                    .map(|p| serde_json::json!({"id": p.id, "name": p.name, "admin": p.admin}))
+                    .map(|p| serde_json::json!({"id": p.id, "name": p.name, "account": account_of(p), "admin": p.admin}))
                     .collect(),
             )),
             "getPlayerName" => Ok(arg_u64(args, 0)
                 .and_then(|id| self.known(id))
                 .map(|p| Value::String(p.name))
                 .unwrap_or(Value::Null)),
+            "getPlayerAccount" => Ok(arg_u64(args, 0).and_then(|id| self.known(id)).map(|p| account_of(&p)).unwrap_or(Value::Null)),
             "getPlayerPosition" => Ok(arg_u64(args, 0)
                 .and_then(|id| self.live(id))
                 .map(|p| serde_json::json!({"x": p.position.x, "y": p.position.y, "z": p.position.z}))
@@ -1606,6 +1615,7 @@ impl Extensions {
             let here = world.player(player).unwrap_or_else(|| WorldPlayer {
                 id: player,
                 name: name.to_string(),
+                account: 0,
                 admin: false,
                 rights: 0,
                 position: Vec3::default(),

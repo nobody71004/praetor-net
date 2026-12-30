@@ -36,6 +36,7 @@ impl FakeWorld {
                 .map(|(id, name, admin, x)| WorldPlayer {
                     id: *id,
                     name: name.to_string(),
+                    account: if *id == 1 { 4242 } else { 0 },
                     admin: *admin,
                     rights: if *admin { rights::IN_GAME } else { 0 },
                     position: Vec3::new(*x, 0.0, 0.0),
@@ -590,6 +591,27 @@ fn scripted(tag: &str, lua: &str, world: &mut FakeWorld) -> Extensions {
     ext.start_resources(world);
     assert_eq!(ext.resource_names(), vec!["test".to_string()]);
     ext
+}
+
+/// Names change, and somebody else may have them then: a script keeps what belongs to a player under his account.
+#[test]
+fn scripts_know_a_player_by_his_account() {
+    let mut world = FakeWorld::with(&[(1, "Alpha", false, 0.0), (2, "Beta", false, 3.0)]);
+    let mut ext = scripted(
+        "account",
+        r#"
+        registerCommand("who", function(source)
+            local all = {}
+            for _, p in ipairs(getPlayers()) do all[#all + 1] = p.name .. "=" .. type(p.account) .. ":" .. tostring(p.account) end
+            sendChat(source, table.concat(all, " ") .. " " .. tostring(getPlayerAccount(1)) .. " " .. tostring(getPlayerAccount(2))
+                .. " " .. tostring(getPlayerAccount(99)) .. " " .. (getPlayerAccount(2) or getPlayerName(2)))
+        end)
+        "#,
+        &mut world,
+    );
+    let (handled, out) = ext.on_message(&mut world, 1, &ClientMessage::Event(ClientEvent::Chat { text: "/who".into() }));
+    assert!(handled);
+    assert_eq!(chat_texts(&out), vec![(Some(1), "Alpha=string:4242 Beta=nil:nil 4242 nil nil Beta".into())]);
 }
 
 /// A rush of joins used to stop the server: each one copied every player and

@@ -622,6 +622,8 @@ struct Track {
     since: Instant,
     /// The board that `/laps` has opened.
     board: Value,
+    /// What the player is called, and his account.
+    who: (&'static str, Option<&'static str>),
 }
 impl Host for Track {
     fn log(&mut self, resource: &str, level: Level, message: &str) {
@@ -644,6 +646,8 @@ impl Host for Track {
             "__maps" => serde_json::json!([]),
             "getLocalPlayer" => serde_json::json!({"id": 1, "name": "Alpha", "ped": "1:2", "position": {"x": x, "y": y, "z": z}, "health": 200, "dead": false}),
             "getTime" => serde_json::json!(self.since.elapsed().as_secs_f64() * 1000.0),
+            "getPlayerName" => Value::from(self.who.0),
+            "getPlayerAccount" => self.who.1.map_or(Value::Null, Value::from),
             "getPlayerPosition" => serde_json::json!({"x": x, "y": y, "z": z}),
             "kvpGet" => self.kvp.get(args[0].as_str().unwrap()).cloned().unwrap_or(Value::Null),
             "kvpSet" => {
@@ -670,8 +674,9 @@ impl Host for Track {
 
 #[test]
 fn the_example_laps_measures_and_keeps_the_fastest() {
-    let mut host = Track { inner: TestHost::default(), kvp: BTreeMap::new(), at: [20.0, -8.0, 5.0], since: Instant::now(), board: Value::Null };
-    let mut server = Runtime::new(Side::Server, &["__maps", "__ui", "getPlayerName", "getPlayerPosition", "kvpGet", "kvpSet", "sendChat"], Duration::from_millis(250));
+    let mut host = Track { inner: TestHost::default(), kvp: BTreeMap::new(), at: [20.0, -8.0, 5.0], since: Instant::now(), board: Value::Null, who: ("Alpha", Some("41")) };
+    let functions = ["__maps", "__ui", "getPlayerName", "getPlayerAccount", "getPlayerPosition", "kvpGet", "kvpSet", "sendChat"];
+    let mut server = Runtime::new(Side::Server, &functions, Duration::from_millis(250));
     let mut game = Runtime::new(Side::Client, &["__ui", "getLocalPlayer", "getTime", "notify"], Duration::from_millis(250));
     server.start(&mut host, "laps", &[ScriptFile::new("server.js", include_str!("../examples/laps/server.js"))]).expect("the server's script");
     game.start(&mut host, "laps", &[ScriptFile::new("client/laps.lua", include_str!("../examples/laps/client/laps.lua"))]).expect("the game's script");
@@ -737,5 +742,24 @@ fn the_example_laps_measures_and_keeps_the_fastest() {
     assert_eq!(host.kvp["laps:ring"][0]["ms"].as_i64(), Some(first), "he is not there any more");
     assert!(server.run_command(&mut host, 1, "laps", "/laps"));
     assert!(host.board.to_string().contains("The Ring") && host.board["title"] == "Lap times", "{}", host.board);
+
+    // Whose lap it is says the account. He can be called something else, and somebody else what he was called.
+    assert_eq!((&host.kvp["laps:ring"][0]["who"], &host.kvp["laps:ring"][0]["account"]), (&Value::from("Alpha"), &Value::from("41")));
+    let mut own = |host: &mut Track, who: (&'static str, Option<&'static str>)| {
+        host.who = who;
+        host.inner.sent.clear();
+        server.emit(host, "mapEntered", &[Value::from(1), Value::from("ring")]);
+        let best = host.inner.sent.iter().find(|(_, event, ..)| event == "laps:best").expect("he hears of the best laps").3.clone();
+        assert_eq!(best[1].as_i64(), host.kvp["laps:ring"][0]["ms"].as_i64());
+        best[0].as_i64()
+    };
+    assert_eq!(own(&mut host, ("Alpha", Some("41"))), Some(first));
+    assert_eq!(own(&mut host, ("Omega", Some("41"))), Some(first));
+    assert_eq!(own(&mut host, ("Alpha", Some("42"))), None);
+    assert_eq!(own(&mut host, ("Alpha", None)), None);
+    // A lap that was kept before 0.6.1 has only the name.
+    host.kvp.insert("laps:ring".into(), serde_json::json!([{ "who": "Alpha", "ms": 1500 }]));
+    assert_eq!(own(&mut host, ("Alpha", Some("41"))), Some(1500));
+    assert_eq!(own(&mut host, ("Omega", Some("41"))), None);
     assert_eq!(wrong(&host), None);
 }

@@ -7,7 +7,9 @@
 //!
 //! With `--mirror` it stays where it is, and its car wears what the car of the
 //! same model wears that the player drives, preset and parts:
-//! his game has to make the copy of this car the same as his own.
+//! his game has to make the copy of this car the same as his own. With
+//! `--open-doors S` as well its front doors stand open for S seconds, are shut
+//! for as long, and so on.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -42,6 +44,7 @@ pub fn run(
     height: f32,
     model: u64,
     mirror: bool,
+    open_doors: u64,
     seconds: u64,
 ) -> Result<()> {
     let key = pnet_core::crypto::load_public(public_key)?;
@@ -57,6 +60,7 @@ pub fn run(
     let mut welcomed = false;
     let mut asked = Instant::now();
     let mut wears = String::new();
+    let mut doors_were = 0u8;
     let script_event = |name: &str, payload: String| {
         game::encode(&game::ClientMessage::ScriptEvent {
             name: name.into(),
@@ -204,6 +208,12 @@ pub fn run(
             });
             if driving {
                 vehicle_seq = vehicle_seq.wrapping_add(1);
+                let open = open_doors > 0 && step == Step::Wait && since.elapsed().as_secs() / open_doors % 2 == 1;
+                let doors = if open { 0b101 } else { 0 };  // front left and front right, by the title's numbers
+                if doors != doors_were {
+                    doors_were = doors;
+                    say(format!("its doors {}", if open { "open" } else { "shut" }));
+                }
                 let input = game::ClientMessage::Vehicle(game::VehicleInput {
                     seq: vehicle_seq,
                     vehicle_id: car,
@@ -211,7 +221,7 @@ pub fn run(
                     rotation: crate::upright(yaw),
                     velocity,
                     health: 1000.0,
-                    doors: 0,
+                    doors,
                     honk: false,
                     engine: true,
                     flags: 1,

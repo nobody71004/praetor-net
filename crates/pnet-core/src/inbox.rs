@@ -21,9 +21,19 @@ use crossbeam_channel::{Receiver, TrySendError};
 /// Packets waiting for the packet loop: 200 ms at 8,000 players and 20 inputs
 /// a second each.
 const QUEUE: usize = 32_768;
-/// Between two looks at an empty socket, while packets come and when quiet.
+/// Between two looks at an empty socket: while packets come, when it is quiet,
+/// and when nobody has been there for a while.
 const BUSY_WAIT: Duration = Duration::from_micros(200);
 const QUIET_WAIT: Duration = Duration::from_millis(1);
+const EMPTY_WAIT: Duration = Duration::from_millis(5);
+
+fn wait_after(quiet: Duration) -> Duration {
+    match quiet.as_secs() {
+        0 => BUSY_WAIT,
+        1..=9 => QUIET_WAIT,
+        _ => EMPTY_WAIT,
+    }
+}
 
 pub struct Packet {
     pub data: Vec<u8>,
@@ -65,8 +75,7 @@ fn receive_many(
     while !state.stop.load(Ordering::Relaxed) {
         match crate::sendbatch::recv_many(socket, &mut bufs, &mut got) {
             Ok(0) => {
-                let quiet = last_packet.elapsed() > Duration::from_secs(1);
-                thread::sleep(if quiet { QUIET_WAIT } else { BUSY_WAIT });
+                thread::sleep(wait_after(last_packet.elapsed()));
             }
             Ok(count) => {
                 last_packet = Instant::now();
@@ -129,8 +138,7 @@ fn receive_each(
                 }
             }
             Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                let quiet = last_packet.elapsed() > Duration::from_secs(1);
-                thread::sleep(if quiet { QUIET_WAIT } else { BUSY_WAIT });
+                thread::sleep(wait_after(last_packet.elapsed()));
             }
             // Windows reports an earlier send to a closed port here.
             Err(error)
@@ -215,6 +223,18 @@ impl Drop for Inbox {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_empty_socket_is_looked_at_less_and_less() {
+        let ms = Duration::from_millis;
+        assert_eq!(wait_after(ms(0)), BUSY_WAIT);
+        assert_eq!(wait_after(ms(999)), BUSY_WAIT);
+        assert_eq!(wait_after(ms(1_000)), QUIET_WAIT);
+        assert_eq!(wait_after(ms(9_999)), QUIET_WAIT);
+        assert_eq!(wait_after(ms(10_000)), EMPTY_WAIT);
+        // Whoever comes then waits no longer than a frame.
+        assert!(EMPTY_WAIT < ms(16));
+    }
 
     fn wait_for(done: impl Fn() -> bool) -> bool {
         let start = Instant::now();

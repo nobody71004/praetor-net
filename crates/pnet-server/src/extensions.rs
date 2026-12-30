@@ -5,7 +5,7 @@
 //! view of it and returns the messages to send as `Out`. Everything it does is
 //! logged with the `ext` target so a session can be followed from the log.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,9 +26,18 @@ use crate::protocol::{
 #[path = "mapkit.rs"]
 pub mod mapkit;
 use mapkit::{MapCall, MapKit, MapNews, Spot, MAP_EVENT};
+#[path = "multimap.rs"]
+pub mod multimap;
+use multimap::{Maps, MapsCall, MapsNews, MAPS_EVENT};
 #[path = "carlooks.rs"]
 pub mod carlooks;
 use carlooks::{CarLooks, VEHICLE_LOOKS_EVENT, VEHICLE_LOOK_EVENT};
+#[path = "npcabout.rs"]
+pub mod npcabout;
+use npcabout::{NpcAbout, NPC_ABOUT_EVENT, NPC_WHO_EVENT};
+#[path = "hotreload.rs"]
+pub mod hotreload;
+use hotreload::Watcher;
 
 /// The admin menu's request event (Eagle Eye, admins only). Its payload is a
 /// JSON array `[request_id, "op", ...args]`; the answer goes only to the
@@ -63,7 +72,7 @@ pub mod rights {
     pub const JOINS: u16 = 1 << 2;
     pub const MONEY: u16 = 1 << 3;
     pub const VEHICLES: u16 = 1 << 4;
-    /// Time and weather.
+    /// Time and weather, and which maps stand in the city.
     pub const WORLD: u16 = 1 << 5;
     pub const RESOURCES: u16 = 1 << 6;
     /// Restart, stop and start the server.
@@ -83,7 +92,7 @@ pub mod rights {
     pub fn needed(op: &str) -> Option<u16> {
         Some(match op {
             "where" => TOOLS,
-            "kick" | "ban" | "bring" => PLAYERS,
+            "kick" | "ban" | "bring" | "announce" => PLAYERS,
             "allow" | "block" | "allowlist" => JOINS,
             "grant" => MONEY,
             "spawn_vehicle" | "remove_vehicle" | "tidy_vehicles" => VEHICLES,
@@ -181,6 +190,10 @@ pub trait World {
     /// its game. Returns how many moved.
     fn npc_engage(&mut self, _player: u64, _ids: &[u32]) -> Result<usize, &'static str> {
         Err("NPCs are not handled here")
+    }
+    /// The player whose game runs this one of the shared people and cars.
+    fn npc_owner(&self, _id: u32) -> Option<u64> {
+        None
     }
     // ---- Admin menu (`ADMIN_EVENT`). Only called after the admin flag check.
     /// Server name for the overview.
@@ -301,6 +314,13 @@ pub const VEHICLE_DAMAGE_EVENT: &str = "leonida:vehicle:damage";
 /// the last one without speed. Older servers pass it to the scripts, which
 /// ignore it.
 pub const VEHICLE_MOVED_EVENT: &str = "leonida:vehicle:moved";
+/// Sent by the game client (0.14.3) when its player is out of his car though he
+/// did not press the key for it, or dies at the wheel. Only for this server's
+/// log: whoever is thrown out of his car asks its owner why. `[dead, seconds at
+/// the wheel, why, vehicle id, x, y, z, speed, engine, body, health, wanted
+/// level, the story's border, what else was true, killed by what]`. Older
+/// servers pass it to the scripts, which ignore it.
+pub const DRIVER_OUT_EVENT: &str = "leonida:driver:out";
 /// Sent by the game client (0.10.3) when its player fights, aims at or runs
 /// into NPCs another player's game runs: `[npc id, ...]` (at most 16). The
 /// server moves them to that player's game, so the hits land and the NPC
@@ -324,6 +344,8 @@ pub struct ExtConfig {
     pub resources_dir: Option<PathBuf>,
     /// Folder for the resources' saved key/value data.
     pub resource_data_dir: Option<PathBuf>,
+    /// A resource whose files change starts again by itself.
+    pub hot_reload: bool,
     /// Player versus player damage on or off.
     pub pvp: bool,
     /// The caller sends each look to the players who can see its owner (the
@@ -333,6 +355,8 @@ pub struct ExtConfig {
     pub audit_log: Option<PathBuf>,
     /// Markers of players and who sees them.
     pub map: mapkit::MapConfig,
+    /// Other maps than the game's own.
+    pub multimap: multimap::MultimapConfig,
 }
 
 impl Default for ExtConfig {
@@ -341,10 +365,12 @@ impl Default for ExtConfig {
             appearance_store: None,
             resources_dir: None,
             resource_data_dir: None,
+            hot_reload: false,
             pvp: true,
             looks_by_interest: false,
             audit_log: None,
             map: mapkit::MapConfig::default(),
+            multimap: multimap::MultimapConfig::default(),
         }
     }
 }
@@ -383,6 +409,10 @@ const MELEE_REFILL_PER_SEC: f32 = 2.5;
 const APPEARANCE_BUCKET: f32 = 4.0;
 const APPEARANCE_REFILL_PER_SEC: f32 = 0.4;
 const SCRIPT_EVENT_BUCKET: f32 = 60.0;
+/// So many reports of drivers who are out of their cars at once, and one more
+/// every ten seconds.
+const DRIVER_OUT_BUCKET: f32 = 6.0;
+const DRIVER_OUT_REFILL_PER_SEC: f32 = 0.1;
 const SCRIPT_EVENT_REFILL_PER_SEC: f32 = 40.0;
 /// A pushed car says where it is up to 15 times a second, and it may push a
 /// second one.
@@ -426,6 +456,8 @@ struct Limits {
     script: HashMap<u64, Bucket>,
     moves: HashMap<u64, Bucket>,
     cars: HashMap<u64, Bucket>,
+    npcs: HashMap<u64, Bucket>,
+    drivers: HashMap<u64, Bucket>,
     admin: HashMap<u64, Bucket>,
 }
 
@@ -441,6 +473,8 @@ impl Limits {
         self.script.remove(&player);
         self.moves.remove(&player);
         self.cars.remove(&player);
+        self.npcs.remove(&player);
+        self.drivers.remove(&player);
         self.admin.remove(&player);
     }
 }
@@ -546,12 +580,16 @@ struct ServerHost<'a> {
     out: &'a mut Vec<Out>,
     kicks: &'a mut Vec<(u64, String)>,
     maps: &'a mut Vec<MapCall>,
+    goes: &'a mut Vec<MapsCall>,
+    places: &'a SeenMaps,
     kvp: &'a mut KeyValues,
     appearances: &'a HashMap<u64, Appearance>,
 }
 
 /// A request to the script thread.
 enum Request {
+    /// Only reads the files; the answer is in `started`.
+    Check(String, Vec<ScriptFile>),
     Start(String, Vec<ScriptFile>),
     Stop(String),
     StopAll,
@@ -571,7 +609,11 @@ enum ToScripts {
     Joined(WorldPlayer),
     Left(u64),
     Look(u64, Appearance),
+    Places(SeenMaps),
 }
+
+/// The other maps, as `maps.list()` has them, and what has a name on each (`maps.places`).
+type SeenMaps = (Value, Value);
 
 /// What the script thread sends back.
 enum FromScripts {
@@ -602,6 +644,8 @@ struct Reply {
     kicks: Vec<(u64, String)>,
     /// What the scripts want on the map.
     maps: Vec<MapCall>,
+    /// Whom they send to another map.
+    goes: Vec<MapsCall>,
     /// Sent when they may have changed.
     commands: Option<BTreeMap<String, CommandInfo>>,
     resources: Option<Vec<String>>,
@@ -632,19 +676,21 @@ struct Scripts {
     outs: Vec<Out>,
     kicks: Vec<(u64, String)>,
     maps: Vec<MapCall>,
+    goes: Vec<MapsCall>,
     refused: u64,
     refused_logged: Option<Instant>,
 }
 
 impl Scripts {
-    fn new(data_dir: Option<PathBuf>) -> Self {
+    /// `places`: the other maps, as scripts see them.
+    fn new(data_dir: Option<PathBuf>, places: SeenMaps) -> Self {
         let (tx, jobs) = mpsc::channel::<ToScripts>();
         let (ask, rx) = mpsc::channel::<FromScripts>();
         let (seen, answers) = mpsc::channel::<Seen>();
         let link = WorldLink { ask, seen: answers };
         let thread = std::thread::Builder::new()
             .name("scripts".into())
-            .spawn(move || script_thread(jobs, link, data_dir))
+            .spawn(move || script_thread(jobs, link, data_dir, places))
             .ok();
         if thread.is_none() {
             warn!(target: "ext", "could not start the script thread; resources are off");
@@ -662,6 +708,7 @@ impl Scripts {
             outs: Vec::new(),
             kicks: Vec::new(),
             maps: Vec::new(),
+            goes: Vec::new(),
             refused: 0,
             refused_logged: None,
         }
@@ -745,6 +792,7 @@ impl Scripts {
                     reply.outs = std::mem::take(&mut self.outs).into_iter().chain(reply.outs).collect();
                     self.kicks.append(&mut reply.kicks);
                     self.maps.append(&mut reply.maps);
+                    self.goes.append(&mut reply.goes);
                     self.kick(world);
                     return reply;
                 }
@@ -787,6 +835,7 @@ impl Scripts {
                 self.outs.append(&mut reply.outs);
                 self.kicks.append(&mut reply.kicks);
                 self.maps.append(&mut reply.maps);
+                self.goes.append(&mut reply.goes);
             }
         }
     }
@@ -816,7 +865,7 @@ impl Drop for Scripts {
     }
 }
 
-fn script_thread(rx: mpsc::Receiver<ToScripts>, link: WorldLink, data_dir: Option<PathBuf>) {
+fn script_thread(rx: mpsc::Receiver<ToScripts>, link: WorldLink, data_dir: Option<PathBuf>, mut places: SeenMaps) {
     let mut runtime = Runtime::new(Side::Server, SERVER_FUNCTIONS, Duration::from_millis(250));
     let mut kvp = KeyValues {
         dir: data_dir,
@@ -846,6 +895,10 @@ fn script_thread(rx: mpsc::Receiver<ToScripts>, link: WorldLink, data_dir: Optio
                 appearances.insert(player, look);
                 continue;
             }
+            ToScripts::Places(now) => {
+                places = now;
+                continue;
+            }
         };
         let mut reply = Reply {
             keep: true,
@@ -862,10 +915,13 @@ fn script_thread(rx: mpsc::Receiver<ToScripts>, link: WorldLink, data_dir: Optio
                 out: &mut reply.outs,
                 kicks: &mut reply.kicks,
                 maps: &mut reply.maps,
+                goes: &mut reply.goes,
+                places: &places,
                 kvp: &mut kvp,
                 appearances: &appearances,
             };
             match request {
+                Request::Check(name, files) => reply.started = Some(runtime.check(&name, &files)),
                 Request::Start(name, files) => reply.started = Some(runtime.start(&mut host, &name, &files)),
                 Request::Stop(name) => {
                     runtime.stop(&mut host, &name);
@@ -915,6 +971,7 @@ pub const SERVER_FUNCTIONS: &[&str] = &[
     "kvpDelete",
     "__ui",
     "__map",
+    "__maps",
 ];
 
 /// The script event that carries a panel to a game, and what the player did in
@@ -1167,6 +1224,40 @@ impl Host for ServerHost<'_> {
                 }
                 other => Err(format!("map: no {other:?}")),
             },
+            // `maps.list`, `maps.places`, `maps.go` and `maps.place` (docs/MULTIMAP.md): op, then its arguments.
+            "__maps" => match arg_text(args, 0).as_str() {
+                "list" => Ok(self.places.0.clone()),
+                "places" => Ok(self.places.1.get(arg_text(args, 1).to_ascii_lowercase()).cloned().unwrap_or_else(|| Value::Array(Vec::new()))),
+                "go" => {
+                    let player = arg_u64(args, 1).ok_or("maps.go expects (player, map) or (player, map, { x, y, z, heading })")?;
+                    let at = args.get(3).filter(|v| v.is_object());
+                    let part = |name: &str| at.and_then(|a| a.get(name)).and_then(Value::as_f64).filter(|v| v.is_finite()).map(|v| v as f32);
+                    let place = match (part("x"), part("y"), part("z")) {
+                        (Some(x), Some(y), Some(z)) => Some(Vec3::new(x, y, z)),
+                        (None, None, None) => None,
+                        _ => return Err("maps.go: a place needs x, y and z".into()),
+                    };
+                    let map = args.get(2).map(|m| if m.is_null() { String::new() } else { arg_text(args, 2) }).unwrap_or_default();
+                    self.goes.push(MapsCall::Go { player, map, at: place, heading: part("heading").unwrap_or(0.0), by: resource.to_string() });
+                    Ok(Value::Null)
+                }
+                "place" => {
+                    let map = arg_text(args, 1);
+                    let to = args.get(2).filter(|v| !v.is_null());
+                    let part = |name: &str| to.and_then(|a| a.get(name)).and_then(Value::as_f64).filter(|v| v.is_finite()).map(|v| v as f32);
+                    let at = match (to, part("x"), part("y"), part("z")) {
+                        (None, ..) => None,
+                        (Some(_), Some(x), Some(y), Some(z)) => Some((Vec3::new(x, y, z), part("turn").unwrap_or(0.0))),
+                        _ => return Err("maps.place expects (map, { x, y, z, turn }) or (map)".into()),
+                    };
+                    if map.is_empty() {
+                        return Err("maps.place expects (map, { x, y, z, turn }) or (map)".into());
+                    }
+                    self.goes.push(MapsCall::Place { map, at, by: resource.to_string() });
+                    Ok(Value::Null)
+                }
+                other => Err(format!("maps: no {other:?}")),
+            },
             "kvpDelete" => {
                 self.kvp.set(resource, &arg_text(args, 0), Value::Null);
                 Ok(Value::Null)
@@ -1212,8 +1303,13 @@ pub struct Extensions {
     limits: Limits,
     scripts: Scripts,
     resources: Vec<LoadedResource>,
+    watcher: Option<Watcher>,
+    /// An admin has stopped these: a change in their files does not start them.
+    held: BTreeSet<String>,
     map: MapKit,
+    places: Maps,
     cars: CarLooks,
+    npcs: NpcAbout,
     pub stats: ExtStats,
 }
 
@@ -1233,6 +1329,8 @@ pub struct ExtStats {
     pub admin_requests: u64,
     pub admin_refused: u64,
     pub map: mapkit::MapStats,
+    /// How many players are in each of the other maps.
+    pub maps: BTreeMap<String, usize>,
 }
 
 impl Extensions {
@@ -1244,7 +1342,8 @@ impl Extensions {
             .and_then(|text| serde_json::from_str::<BTreeMap<String, Appearance>>(&text).ok())
             .unwrap_or_default();
         info!(target: "ext", "{} stored appearance(s); player damage {}", stored.len(), if config.pvp { "on" } else { "off" });
-        let scripts = Scripts::new(config.resource_data_dir.clone());
+        let places = Maps::new(config.multimap.clone());
+        let scripts = Scripts::new(config.resource_data_dir.clone(), (places.for_scripts(), places.marks_for_scripts()));
         info!(
             target: "ext",
             "map: players' markers {:?}, {} each; players on the map {}",
@@ -1252,7 +1351,9 @@ impl Extensions {
         );
         Self {
             map: MapKit::new(config.map.clone()),
+            places,
             cars: CarLooks::default(),
+            npcs: NpcAbout::default(),
             config,
             appearances: HashMap::new(),
             stored,
@@ -1262,6 +1363,8 @@ impl Extensions {
             limits: Limits::default(),
             scripts,
             resources: Vec::new(),
+            watcher: None,
+            held: BTreeSet::new(),
             stats: ExtStats::default(),
         }
     }
@@ -1282,6 +1385,10 @@ impl Extensions {
         let Some(dir) = self.config.resources_dir.clone() else {
             return out;
         };
+        if self.config.hot_reload {
+            // Before anything is read: what is saved from now on is a change.
+            self.watcher = Some(Watcher::start(dir.clone(), hotreload::EVERY));
+        }
         let mut names: Vec<String> = match fs::read_dir(&dir) {
             Ok(entries) => entries
                 .filter_map(Result::ok)
@@ -1295,7 +1402,14 @@ impl Extensions {
             }
         };
         names.sort();
-        info!(target: "ext", "{} resource(s) in {}: {}", names.len(), dir.display(), names.join(", "));
+        info!(
+            target: "ext",
+            "{} resource(s) in {}: {}{}",
+            names.len(),
+            dir.display(),
+            names.join(", "),
+            if self.watcher.is_some() { "; one whose files change starts again by itself" } else { "" }
+        );
         for name in names {
             out.extend(self.start_resource(world, &name));
         }
@@ -1316,6 +1430,15 @@ impl Extensions {
                 return out;
             }
         };
+        self.start_loaded(world, loaded, &mut out).ok();
+        out
+    }
+
+    /// Runs what has been read, in the place of what runs under that name.
+    fn start_loaded(&mut self, world: &mut dyn World, loaded: LoadedResource, out: &mut Vec<Out>) -> Result<(), String> {
+        let name = loaded.name.clone();
+        let name = name.as_str();
+        self.held.remove(name);
         if self.resources.iter().any(|r| r.name == name) {
             out.extend(self.stop_resource(world, name));
         }
@@ -1324,7 +1447,7 @@ impl Extensions {
         out.extend(reply.outs);
         if let Some(Err(error)) = reply.started {
             warn!(target: "ext", "resource {name} did not start: {error}");
-            return out;
+            return Err(error);
         }
         let client_bytes: usize = loaded.client.iter().map(|f| f.source.len()).sum();
         info!(
@@ -1339,7 +1462,89 @@ impl Extensions {
             }
         }
         self.resources.push(loaded);
-        out
+        Ok(())
+    }
+
+    /// Hot reload: what has been saved in the resources folder since the last tick.
+    fn reload_changed(&mut self, world: &mut dyn World, out: &mut Vec<Out>) {
+        let names = self.watcher.as_ref().map(Watcher::changed).unwrap_or_default();
+        for name in names {
+            if let Some(news) = self.reload_resource(world, &name, out) {
+                self.tell_reload(world, &name, &news, out);
+            }
+        }
+    }
+
+    /// One resource whose files have changed. A file with a mistake in it changes nothing: what runs goes on. When only its client
+    /// scripts are others, its server scripts go on as well, with all they know. What there is to say about it: whether it went well.
+    fn reload_resource(&mut self, world: &mut dyn World, name: &str, out: &mut Vec<Out>) -> Option<(bool, String)> {
+        let dir = self.config.resources_dir.clone()?;
+        let began = Instant::now();
+        let running = self.resources.iter().position(|r| r.name == name);
+        if !dir.join(name).join("resource.json").is_file() {
+            running?;
+            out.extend(self.stop_resource(world, name));
+            return Some((true, "is no longer in the folder: stopped".into()));
+        }
+        if running.is_none() && self.held.contains(name) {
+            info!(target: "ext", "hot reload: {name} has changed, but an admin has stopped it: /start {name}");
+            return None;
+        }
+        let goes_on = if running.is_some() { "; the one from before goes on" } else { "" };
+        let fresh = match load_resource(&dir, name) {
+            Ok(fresh) => fresh,
+            Err(error) => return Some((false, format!("{}{goes_on}", in_short(&dir.join(name), &error)))),
+        };
+        let old = running.map(|index| self.resources[index].clone());
+        let (server, client) = match &old {
+            Some(old) => (changed_files(&old.server, &fresh.server), changed_files(&old.client, &fresh.client)),
+            None => (Vec::new(), Vec::new()),
+        };
+        if old.is_some() && server.is_empty() && client.is_empty() {
+            return None;  // saved again as it was, or its description is another one
+        }
+        let files = fresh.server.iter().chain(&fresh.client).cloned().collect();
+        if let Some(Err(error)) = self.scripts.call(world, Request::Check(name.to_string(), files)).started {
+            return Some((false, format!("{}{goes_on}", in_short(&dir.join(name), &error))));
+        }
+        let what = server.iter().chain(&client).cloned().collect::<Vec<_>>().join(", ");
+        if let (Some(index), true) = (running, server.is_empty()) {
+            // The server's part stays as it is, and with it what it knows of everybody.
+            if fresh.client.is_empty() {
+                out.push(Out::All(ServerMessage::ResourceStop { name: name.to_string() }));
+            } else {
+                out.extend(client_resource_messages(&fresh).into_iter().map(Out::All));
+            }
+            self.resources[index] = fresh;
+            return Some((true, format!("{what}: the games have it, the server's part goes on ({} ms)", began.elapsed().as_millis())));
+        }
+        match self.start_loaded(world, fresh, out) {
+            Ok(()) if old.is_some() => Some((true, format!("{what}: started again ({} ms)", began.elapsed().as_millis()))),
+            Ok(()) => Some((true, "is new here: started".into())),
+            Err(error) => {
+                let back = old.is_some_and(|old| self.start_loaded(world, old, out).is_ok());
+                Some((false, format!("{}{}", in_short(&dir.join(name), &error), if back { "; the one from before runs again" } else { "" })))
+            }
+        }
+    }
+
+    /// Says it in the log, and in the chat of the admins who may run resources.
+    fn tell_reload(&self, world: &dyn World, name: &str, (good, text): &(bool, String), out: &mut Vec<Out>) {
+        if *good {
+            info!(target: "ext", "hot reload: {name}: {text}");
+        } else {
+            warn!(target: "ext", "hot reload: {name}: {text}");
+        }
+        for admin in world.players().into_iter().filter(|p| p.rights & rights::RESOURCES != 0) {
+            out.push(Out::To(
+                admin.id,
+                ServerMessage::Event(WorldEvent::Chat {
+                    from: 0,
+                    name: "Hot reload".into(),
+                    text: clean_text(&format!("{name}: {text}"), crate::protocol::MAX_CHAT_LEN),
+                }),
+            ));
+        }
     }
 
     pub fn stop_resource(&mut self, world: &mut dyn World, name: &str) -> Vec<Out> {
@@ -1422,6 +1627,7 @@ impl Extensions {
         self.appearances.remove(&player);
         self.limits.forget(player);
         self.map.left(player);
+        self.places.left(player);
         self.scripts.tell(ToScripts::Left(player));
         self.scripts
             .post(Request::Emit("playerDropped".into(), vec![Value::from(player), Value::from(name)]));
@@ -1463,6 +1669,20 @@ impl Extensions {
                 }
                 true
             }
+            ClientMessage::ScriptEvent { name, payload } if name == NPC_ABOUT_EVENT || name == NPC_WHO_EVENT => {
+                // A game that comes to a street full of people says it of up to 64 of them, and one that stands there asks.
+                let allowed = Limits::allow(&mut self.limits.npcs, player, 120.0, 25.0);
+                let fine = allowed
+                    && if name == NPC_ABOUT_EVENT {
+                        self.npcs.tell(world, player, payload, &mut out)
+                    } else {
+                        self.npcs.ask(world, player, payload, &mut out)
+                    };
+                if !fine {
+                    self.stats.script_events_rejected += 1;
+                }
+                true
+            }
             ClientMessage::ScriptEvent { name, payload } if name == VEHICLE_MOVED_EVENT => {
                 self.vehicle_moved(world, player, payload);
                 true
@@ -1471,12 +1691,22 @@ impl Extensions {
                 self.npc_engage(world, player, payload);
                 true
             }
+            ClientMessage::ScriptEvent { name, payload } if name == DRIVER_OUT_EVENT => {
+                self.driver_out(player, payload);
+                true
+            }
             ClientMessage::ScriptEvent { name, payload } if name == ADMIN_EVENT => {
                 self.admin_request(world, player, payload, &mut out);
                 true
             }
             ClientMessage::ScriptEvent { name, payload } if name == MAP_EVENT => {
                 self.map.request(world, player, payload, &mut out);
+                true
+            }
+            ClientMessage::ScriptEvent { name, payload } if name == MAPS_EVENT => {
+                if !self.places.request(world, player, payload, &mut out) {
+                    self.stats.script_events_rejected += 1;
+                }
                 true
             }
             ClientMessage::ScriptEvent { name, payload } => {
@@ -1675,6 +1905,32 @@ impl Extensions {
             Err(reason) => {
                 self.stats.script_events_rejected += 1;
                 info!(target: "ext", "player {player}: vehicle damage {payload:?} refused: {reason}");
+            }
+        }
+    }
+
+    /// Why somebody is no longer at the wheel, as his own game saw it. It
+    /// changes nothing, it is only written down; so the words that a client
+    /// sends are cut and hold no line breaks.
+    fn driver_out(&mut self, player: u64, payload: &str) {
+        type Told = (bool, f32, String, u64, f32, f32, f32, f32, f32, f32, f32, i32, u32, String, String);
+        fn words(text: &str) -> String {
+            text.chars().filter(|c| *c == ' ' || c.is_ascii_graphic()).take(90).collect()
+        }
+        let allowed = payload.len() <= 480
+            && Limits::allow(&mut self.limits.drivers, player, DRIVER_OUT_BUCKET, DRIVER_OUT_REFILL_PER_SEC);
+        match serde_json::from_str::<Told>(payload) {
+            Ok((dead, seconds, why, vehicle, x, y, z, speed, engine, body, health, wanted, border, state, by)) if allowed => {
+                let name = self.names.get(&player).cloned().unwrap_or_default();
+                let (what, why, state, by) = (if dead { "is dead in" } else { "is out of" }, words(&why), words(&state), words(&by));
+                info!(
+                    target: "ext",
+                    "player {player} ({name}) {what} his car after {seconds:.1} s at the wheel, no key pressed: {why}; vehicle {vehicle} at {x:.1}, {y:.1}, {z:.1}, {speed:.1} m/s, engine {engine:.0}, body {body:.0}, health {health:.0}, wanted {wanted}, border {border} [{state}] {by}"
+                );
+            }
+            _ => {
+                self.stats.script_events_rejected += 1;
+                info!(target: "ext", "player {player}: why he is out of his car was refused: not that, or too many of them");
             }
         }
     }
@@ -2020,6 +2276,14 @@ impl Extensions {
                 }
                 Ok(serde_json::json!({"player": target, "amount": amount}))
             }
+            "announce" => {
+                let text = clean_text(&arg_text(args, 0), 200);
+                if text.is_empty() {
+                    return Err("announce expects (text)".into());
+                }
+                out.push(Out::All(ServerMessage::Event(WorldEvent::Announcement { text: text.clone() })));
+                Ok(serde_json::json!({"announced": text}))
+            }
             "allowlist" => {
                 let on = args
                     .first()
@@ -2197,6 +2461,7 @@ impl Extensions {
                             return Err(format!("resource {name:?} is not running"));
                         }
                         out.extend(self.stop_resource(world, &name));
+                        self.held.insert(name.clone());
                         Ok(serde_json::json!({"resource": name, "action": "stopped"}))
                     }
                     _ => Err("resource expects (start|stop|restart, name)".into()),
@@ -2313,6 +2578,9 @@ impl Extensions {
         line: &str,
         out: &mut Vec<Out>,
     ) -> Option<String> {
+        if matches!(command, "maps" | "map") && !self.places.places().is_empty() {
+            return Some(self.map_command(world, player, rights, command, line, out));
+        }
         if !matches!(command, "resources" | "start" | "stop" | "restart") {
             return None;
         }
@@ -2333,6 +2601,7 @@ impl Extensions {
             _ if target.is_empty() => format!("/{command} <resource>"),
             "stop" => {
                 out.extend(self.stop_resource(world, &target));
+                self.held.insert(target.clone());
                 format!("stopped {target}")
             }
             _ => {
@@ -2346,16 +2615,73 @@ impl Extensions {
         })
     }
 
+    /// `/maps` and `/map <name> [player id | all]`: one's own way to another map
+    /// is the menu's; whoever may bring players somewhere sends others too.
+    /// `/map here <name>` puts one into the city, before whoever says it, and
+    /// `/map away <name>` takes it back out: that takes the right for the world.
+    fn map_command(&mut self, world: &mut dyn World, player: u64, rights: u16, command: &str, line: &str, out: &mut Vec<Out>) -> String {
+        let mut words = line.split_whitespace().skip(1);
+        let (map, whom) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+        if command == "maps" || map.is_empty() {
+            let people = self.places.people();
+            let all = self.places.places().iter().map(|p| format!("{} ({})", p.name, people.get(&p.name).copied().unwrap_or(0))).collect::<Vec<_>>();
+            return format!("maps: {}. /map NAME takes you there, /map home back", all.join(", "));
+        }
+        if matches!(map.to_ascii_lowercase().as_str(), "here" | "away") && !whom.is_empty() {
+            if rights & rights::WORLD == 0 {
+                return format!("/map {map} is for server admins who may change the world");
+            }
+            let Some(id) = self.places.find(whom).map(|p| p.id) else {
+                return format!("there is no map {whom}; /maps lists them");
+            };
+            let name = world.player(player).map(|p| p.name).unwrap_or_default();
+            let done = if map.eq_ignore_ascii_case("here") { self.places.put_before(player, id, out) } else { self.places.put(id, None, &name, out) };
+            return done.err().unwrap_or_default();
+        }
+        let home = matches!(map.to_ascii_lowercase().as_str(), "home" | "back" | "city");
+        let Some(id) = (if home { Some(0) } else { self.places.find(map).map(|p| p.id) }) else {
+            return format!("there is no map {map}; /maps lists them");
+        };
+        if whom.is_empty() {
+            self.places.request(world, player, &serde_json::json!(["go", id]).to_string(), out);
+            return String::new();
+        }
+        if rights & rights::TOOLS == 0 {
+            return "only admins with the tools of the F4 menu send others".into();
+        }
+        let whom: Vec<u64> = if whom.eq_ignore_ascii_case("all") { world.players().iter().map(|p| p.id).collect() } else { whom.parse().into_iter().collect() };
+        let sent = whom.iter().filter(|p| self.places.send(**p, id, None, 0.0, out).is_ok()).count();
+        info!(target: "maps", "admin {player} sends {sent} player(s) to {}", if home { "the game's own world" } else { map });
+        format!("{sent} player(s) are on their way")
+    }
+
     /// What the scripts wanted sent since the last call, and the next round of
     /// their timers and ticks; saves appearances and script data every few
     /// seconds when something changed.
     pub fn tick(&mut self, world: &mut dyn World) -> Vec<Out> {
         let mut out = self.scripts.collect(world);
+        self.reload_changed(world, &mut out);
         for call in std::mem::take(&mut self.scripts.maps) {
             self.map.script(call, &mut out);
         }
         self.map.tick(world, &mut out);
+        for call in std::mem::take(&mut self.scripts.goes) {
+            self.places.script(call, &mut out);
+        }
+        if self.places.tick(&mut out) {
+            self.scripts.send(ToScripts::Places((self.places.for_scripts(), self.places.marks_for_scripts())));
+            self.scripts.post(Request::Emit("mapsChanged".into(), Vec::new()));
+        }
+        for news in self.places.take_news() {
+            let (event, args) = match news {
+                MapsNews::Entered(player, map) => ("mapEntered", vec![Value::from(player), Value::from(map)]),
+                MapsNews::Left(player, map) => ("mapLeft", vec![Value::from(player), Value::from(map)]),
+                MapsNews::Failed(player, map, why) => ("mapFailed", vec![Value::from(player), Value::from(map), Value::from(why)]),
+            };
+            self.scripts.post(Request::Emit(event.into(), args));
+        }
         self.cars.tick(world, &mut out);
+        self.npcs.tick(world, &mut out);
         for news in self.map.take_news() {
             let (event, args) = match news {
                 MapNews::Placed(player, marker) => ("markerPlaced", vec![Value::from(player), marker]),
@@ -2372,6 +2698,7 @@ impl Extensions {
             self.scripts.post(Request::Emit(event.into(), args));
         }
         self.stats.map = self.map.stats();
+        self.stats.maps = self.places.people();
         self.scripts.post_tick();
         if self.last_save.elapsed() >= SAVE_EVERY {
             self.last_save = Instant::now();
@@ -2433,6 +2760,25 @@ fn valid_script_path(path: &str) -> bool {
         && !path.contains(':')
         && path.split(['/', '\\']).all(|part| !part.is_empty() && part != ".." && part != ".")
         && (lower.ends_with(".lua") || lower.ends_with(".js"))
+}
+
+/// What somebody has to read to find the mistake: the file, the line and what is wrong there. How the script got to it is in the log.
+fn in_short(folder: &Path, error: &str) -> String {
+    let line = error.lines().next().unwrap_or_default().trim_end_matches(" (native)");
+    let line = ["syntax error: ", "runtime error: "].iter().find_map(|kind| line.split_once(kind)).map_or(line, |(_, after)| after);
+    // It is said which resource it is about: the file is enough here.
+    let name = folder.file_name().map(|n| format!("{}/", n.to_string_lossy())).unwrap_or_default();
+    let whole = format!("{}{}", folder.display(), std::path::MAIN_SEPARATOR);
+    clean_text(&line.replacen(&whole, "", 1).replacen(&name, "", 1), 200)
+}
+
+/// The files that are others now, new or gone.
+fn changed_files(old: &[ScriptFile], new: &[ScriptFile]) -> Vec<String> {
+    let mut out: Vec<String> = new.iter().filter(|f| !old.contains(f)).chain(old.iter().filter(|f| !new.iter().any(|n| n.path == f.path))).map(|f| f.path.clone()).collect();
+    if out.is_empty() && old != new {
+        out.push("resource.json".into());  // the same files in another order
+    }
+    out
 }
 
 fn load_resource(dir: &Path, name: &str) -> Result<LoadedResource, String> {

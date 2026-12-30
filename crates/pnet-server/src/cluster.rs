@@ -372,6 +372,10 @@ pub struct GatewayArgs {
     pub no_pvp: bool,
     #[command(flatten)]
     pub map: crate::extensions::mapkit::MapArgs,
+    #[command(flatten)]
+    pub multimap: crate::extensions::multimap::MultimapArgs,
+    #[command(flatten)]
+    pub hot_reload: crate::extensions::hotreload::HotReloadArgs,
     /// Comma-separated player names with the admin menu.
     #[arg(long, default_value = "")]
     pub admins: String,
@@ -2366,6 +2370,8 @@ pub fn run_zone(args: ZoneArgs) -> Result<()> {
                 audit_path: args.audit_log.clone(),
                 server_name: format!("PRAETOR zone {}", args.id),
                 owners: Vec::new(),
+                // The gateway decides how many come in.
+                places: 0,
             },
             auth_db,
             auth_cache.clone(),
@@ -6161,6 +6167,7 @@ pub(crate) fn run_gateway_with(args: GatewayArgs, mut host: Option<Box<dyn ZoneH
                     audit_path: args.audit_log.clone(),
                     server_name: args.name.clone(),
                     owners: crate::owner_list(&args.owners),
+                    places: args.players.unwrap_or(args.fronts * args.sessions),
                 },
                 database,
                 sessions,
@@ -6173,11 +6180,13 @@ pub(crate) fn run_gateway_with(args: GatewayArgs, mut host: Option<Box<dyn ZoneH
         appearance_store: Some(args.appearance_store.clone()),
         resources: Some(args.resources.clone()),
         resource_data: Some(args.resource_data.clone()),
+        hot_reload: !args.hot_reload.no_hot_reload,
         moderation: Some(args.moderation.clone()),
         pvp: !args.no_pvp,
         admins: args.admins.clone(),
         audit_log: Some(args.audit_log.clone()),
         map: args.map.clone().into(),
+        multimap: args.multimap.config(&args.bind, args.port, true),
     };
 
     let who = crate::identity::Service::start(&args.identity, &crate::server_key(&args.key, args.public_key.as_deref())?)?;

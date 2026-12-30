@@ -613,3 +613,129 @@ fn every_player_has_their_own_panel_on_the_server() {
         assert!(host.errors().is_empty(), "{:?}", host.errors());
     }
 }
+
+/// A server and one player's game, for the example resource `laps`.
+struct Track {
+    inner: TestHost,
+    kvp: BTreeMap<String, Value>,
+    at: [f64; 3],
+    since: Instant,
+    /// The board that `/laps` has opened.
+    board: Value,
+}
+impl Host for Track {
+    fn log(&mut self, resource: &str, level: Level, message: &str) {
+        self.inner.log(resource, level, message);
+    }
+    fn call(&mut self, resource: &str, function: &str, args: &[Value]) -> Result<Value, String> {
+        let [x, y, z] = self.at;
+        Ok(match function {
+            "__maps" if args[0] == "list" => serde_json::json!([{"name": "ring", "title": "The Ring"}, {"name": "yard", "title": "The Yard"}]),
+            // Four gates on a ring of 20 m, driven against the clock, and somewhere to begin.
+            "__maps" if args[1] == "ring" => Value::Array(
+                (0..4)
+                    .flat_map(|i| {
+                        let a = f64::from(i) * std::f64::consts::FRAC_PI_2;
+                        [("l", 14.0), ("r", 26.0)].map(|(side, far)| serde_json::json!({"name": format!("time_{i}_{side}"), "vehicle": false, "x": a.cos() * far, "y": a.sin() * far, "z": 5, "heading": 0}))
+                    })
+                    .chain([serde_json::json!({"name": "start_0", "vehicle": true, "x": 20, "y": -5, "z": 5, "heading": 0})])
+                    .collect(),
+            ),
+            "__maps" => serde_json::json!([]),
+            "getLocalPlayer" => serde_json::json!({"id": 1, "name": "Alpha", "ped": "1:2", "position": {"x": x, "y": y, "z": z}, "health": 200, "dead": false}),
+            "getTime" => serde_json::json!(self.since.elapsed().as_secs_f64() * 1000.0),
+            "getPlayerPosition" => serde_json::json!({"x": x, "y": y, "z": z}),
+            "kvpGet" => self.kvp.get(args[0].as_str().unwrap()).cloned().unwrap_or(Value::Null),
+            "kvpSet" => {
+                self.kvp.insert(args[0].as_str().unwrap().into(), args[1].clone());
+                Value::Null
+            }
+            "__ui" => {
+                if args.iter().any(|a| a["id"] == "board") {
+                    self.board = args.iter().find(|a| a["id"] == "board").unwrap().clone();
+                }
+                self.inner.calls.push((resource.into(), function.into(), args.to_vec()));
+                Value::Null
+            }
+            _ => return self.inner.call(resource, function, args),
+        })
+    }
+    fn send_net(&mut self, resource: &str, event: &str, target: i64, args: Vec<Value>) {
+        self.inner.send_net(resource, event, target, args);
+    }
+    fn command_registered(&mut self, resource: &str, name: &str, restricted: bool) {
+        self.inner.command_registered(resource, name, restricted);
+    }
+}
+
+#[test]
+fn the_example_laps_measures_and_keeps_the_fastest() {
+    let mut host = Track { inner: TestHost::default(), kvp: BTreeMap::new(), at: [20.0, -8.0, 5.0], since: Instant::now(), board: Value::Null };
+    let mut server = Runtime::new(Side::Server, &["__maps", "__ui", "getPlayerName", "getPlayerPosition", "kvpGet", "kvpSet", "sendChat"], Duration::from_millis(250));
+    let mut game = Runtime::new(Side::Client, &["__ui", "getLocalPlayer", "getTime", "notify"], Duration::from_millis(250));
+    server.start(&mut host, "laps", &[ScriptFile::new("server.js", include_str!("../examples/laps/server.js"))]).expect("the server's script");
+    game.start(&mut host, "laps", &[ScriptFile::new("client/laps.lua", include_str!("../examples/laps/client/laps.lua"))]).expect("the game's script");
+    // What one sends, the other hears.
+    fn talk(host: &mut Track, server: &mut Runtime, game: &mut Runtime) {
+        while !host.inner.sent.is_empty() {
+            for (_, event, target, args) in std::mem::take(&mut host.inner.sent) {
+                if target == 0 { server.net(host, &event, Some(1), args) } else { game.net(host, &event, None, args) }
+            }
+        }
+    }
+    let texts = |host: &Track, id: &str| -> Vec<String> {
+        host.inner.calls.iter().filter(|c| c.1 == "__ui" && c.2.iter().any(|a| a == id)).filter_map(|c| c.2.iter().find_map(|a| a["text"].as_str().map(str::to_string))).collect()
+    };
+    // Round the ring from an angle to another, in so many seconds, sixty pictures a second.
+    let drive = |host: &mut Track, server: &mut Runtime, game: &mut Runtime, from: f64, to: f64, seconds: f64| {
+        let begin = Instant::now();
+        loop {
+            let part = (begin.elapsed().as_secs_f64() / seconds).min(1.0);
+            let a = from + (to - from) * part;
+            host.at = [a.cos() * 20.0, a.sin() * 20.0, 5.6];
+            game.tick(host);
+            talk(host, server, game);
+            if part >= 1.0 {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let round = std::f64::consts::TAU;
+    let wrong = |host: &Track| host.inner.errors().first().cloned();
+    talk(&mut host, &mut server, &mut game);
+    server.emit(&mut host, "mapEntered", &[Value::from(1), Value::from("ring")]);
+    talk(&mut host, &mut server, &mut game);
+    // From before the line once round, and a little on: 1.2 s for a lap.
+    drive(&mut host, &mut server, &mut game, -0.3, round + 0.3, 1.2 * (round + 0.6) / round);
+    assert_eq!(wrong(&host), None);
+    assert!(host.kvp.contains_key("laps:ring"), "{:?} {:?}", host.inner.info(), host.inner.calls.iter().rev().take(6).collect::<Vec<_>>());
+    let first = host.kvp["laps:ring"][0]["ms"].as_i64().expect("a lap is kept");
+    assert!((1150..1260).contains(&first), "{first} ms for 1.2 s");
+    assert!(host.inner.calls.iter().any(|c| c.1 == "sendChat" && c.2[1].as_str().is_some_and(|t| t.contains("Alpha has driven The Ring in 0:01."))), "{:?}", host.inner.calls.iter().filter(|c| c.1 == "sendChat").collect::<Vec<_>>());
+    assert!(texts(&host, "record").iter().any(|t| t.starts_with("0:01.")), "{:?}", texts(&host, "record"));
+    // A slower one changes nothing, one with a short cut does not count.
+    drive(&mut host, &mut server, &mut game, 0.3, round + 0.3, 1.6);
+    assert_eq!(host.kvp["laps:ring"][0]["ms"].as_i64(), Some(first));
+    drive(&mut host, &mut server, &mut game, 0.3, 2.0, 0.3);
+    drive(&mut host, &mut server, &mut game, -0.4, 0.3, 0.2);
+    assert!(host.inner.calls.iter().any(|c| c.1 == "notify" && c.2[0].as_str().is_some_and(|t| t.contains("missed a gate"))));
+    assert_eq!(host.kvp["laps:ring"][0]["ms"].as_i64(), Some(first));
+    // A game that makes one up is not believed: too fast for the way, or faster than the clock on the wall.
+    for ms in [200, 700] {
+        server.net(&mut host, "laps:lap", Some(1), vec![Value::from("ring"), Value::from(ms)]);
+    }
+    assert_eq!(host.kvp["laps:ring"][0]["ms"].as_i64(), Some(first));
+    assert_eq!(host.inner.info().iter().filter(|l| l.contains("does not count")).count(), 2, "{:?}", host.inner.info());
+    // The board, and home again.
+    assert!(server.run_command(&mut host, 1, "laps", "/laps"));
+    assert_eq!(host.board["title"], "The Ring");
+    assert!(host.board.to_string().contains("1. Alpha"), "{}", host.board);
+    server.emit(&mut host, "mapLeft", &[Value::from(1), Value::from("ring")]);
+    talk(&mut host, &mut server, &mut game);
+    server.net(&mut host, "laps:lap", Some(1), vec![Value::from("ring"), Value::from(1190)]);
+    assert_eq!(host.kvp["laps:ring"][0]["ms"].as_i64(), Some(first), "he is not there any more");
+    assert!(server.run_command(&mut host, 1, "laps", "/laps"));
+    assert!(host.board.to_string().contains("The Ring") && host.board["title"] == "Lap times", "{}", host.board);
+    assert_eq!(wrong(&host), None);
+}

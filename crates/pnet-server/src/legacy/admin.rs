@@ -34,6 +34,8 @@ pub struct AdminConfig {
     /// (`--owners`). Display names and player names are never matched: anyone
     /// can choose a display name at registration and a player name at join.
     pub owners: Vec<String>,
+    /// How many players may be on at once.
+    pub places: usize,
 }
 
 #[derive(Serialize)]
@@ -105,6 +107,8 @@ pub struct Overview {
     pub npc: Value,
     pub anticheat: Value,
     pub allowlist_only: bool,
+    /// Why nobody new gets in for now; empty: everybody does.
+    pub paused: String,
     pub allowed: usize,
     pub blocked: usize,
     pub admins: usize,
@@ -135,6 +139,8 @@ pub trait Realm: Send + Sync {
     /// Who is let in and who is not.
     fn policy(&self) -> NamePolicy;
     fn set_allowlist(&self, on: bool);
+    /// Nobody new gets in for now, and why. Empty: the door is open again.
+    fn set_paused(&self, why: &str);
     fn spawn_vehicle(&self, model: u64, at: Vec3) -> Option<VehicleSnapshot>;
     fn grant(&self, player_id: u64, amount: i64) -> bool;
     fn transfer(&self, from: u64, to: u64, amount: i64) -> bool;
@@ -177,6 +183,7 @@ impl Realm for LocalRealm {
             npc: json!(core.npc_stats()),
             anticheat: json!(core.stats()),
             allowlist_only: core.allowlist_only(),
+            paused: core.policy().paused.clone(),
             allowed: core.allowed_name_count(),
             blocked: core.blocked_name_count(),
             admins: core.admin_names(),
@@ -243,6 +250,10 @@ impl Realm for LocalRealm {
 
     fn set_allowlist(&self, on: bool) {
         self.core.lock().set_allowlist_only(on);
+    }
+
+    fn set_paused(&self, why: &str) {
+        self.core.lock().set_paused(why);
     }
 
     fn spawn_vehicle(&self, model: u64, at: Vec3) -> Option<VehicleSnapshot> {
@@ -708,6 +719,9 @@ fn admin_route(
                 "server": now.server,
                 "version": env!("CARGO_PKG_VERSION"),
                 "protocol": crate::protocol::PROTOCOL_VERSION,
+                "uptime": lifecycle::uptime().as_secs(),
+                "places": config.places,
+                "paused": now.paused,
                 "players": now.players,
                 "vehicles": now.vehicles,
                 "tick": now.tick,
@@ -785,6 +799,7 @@ fn admin_route(
                     json!({
                         "ok": true,
                         "allowlist_only": policy.allowlist_only,
+                        "paused": policy.paused,
                         "allowed": policy.allowed.len(),
                         "blocked": policy.blocked.len(),
                         "banned": policy.banned.len(),
@@ -941,6 +956,33 @@ fn admin_route(
             realm.set_allowlist(enabled);
             note("allowlist_mode", enabled.to_string(), "admin toggle");
             return (200, json!({ "ok": true, "enabled": enabled }));
+        }
+        // Whoever is on stays; nobody else gets in until this is taken back or
+        // the server restarts. Their games keep trying. Admins always get in.
+        if path == "/v1/joins/pause" {
+            let on = value.get("on").and_then(Value::as_bool).unwrap_or(true);
+            let why = match (on, line_from(value, "reason", 120)) {
+                (false, _) => String::new(),
+                (true, why) if why.is_empty() => "the server is being updated".to_string(),
+                (true, why) => why,
+            };
+            realm.set_paused(&why);
+            note("joins_pause", on.to_string(), &why);
+            return (200, json!({ "ok": true, "paused": why }));
+        }
+        // One line on every player's screen.
+        if path == "/v1/announce" {
+            let text = line_from(value, "text", 200);
+            if text.is_empty() {
+                return (400, json!({ "ok": false, "error": "text required" }));
+            }
+            return match admin_op("announce", &[json!(text)]) {
+                Ok(_) => {
+                    note("announce", "everybody".to_string(), &text);
+                    (200, json!({ "ok": true, "text": text, "players": realm.player_names().len() }))
+                }
+                Err((status, body)) => (status, body),
+            };
         }
         if path == "/v1/world/time" {
             let hour = value.get("hour").and_then(Value::as_u64).unwrap_or(99);
@@ -1106,6 +1148,13 @@ fn admin_route(
     }
 
     (404, json!({ "ok": false, "error": "not found" }))
+}
+
+/// One line of text out of a request: no control characters, not too long.
+fn line_from(value: &Value, field: &str, limit: usize) -> String {
+    let text = value.get(field).and_then(Value::as_str).unwrap_or("");
+    let text: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).take(limit).collect();
+    text.trim().to_string()
 }
 
 fn vehicle_remove_id(path: &str) -> Option<u64> {

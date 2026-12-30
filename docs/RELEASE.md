@@ -1,8 +1,20 @@
 # Release status — PRAETOR NET/1
 
-This page records what is built in version 0.5.0, how it is tested, and what is
+This page records what is built in version 0.6.0, how it is tested, and what is
 still open. Every code item below is in this build. Two gates are external: an
 independent audit and human soak runs.
+
+Changes in 0.6.0: other maps than the game's own ([README](../README.md#other-maps)): a folder of them that a running server
+watches, their files over HTTP (TCP, on the game's port), one shared world of coordinates, menus, admins and scripts that send people
+there (`maps.*`), and a map that is put into the game's own city; the states of the NPCs that a player's game runs are timed by that
+game's clock instead of by their arrival, so an uneven line no longer makes them tremble (`pnet_core::own_time`); how an NPC looks, what has
+happened to a car and what somebody sits on is kept with him and told to whoever comes later (`leonida:npc:about`); `pnet-load
+--npc-owner FILE` runs the NPCs of a recorded game again. Scripts change while the server runs (`--no-hot-reload` turns it off):
+a resource whose server part was saved starts again by itself, one whose client part was saved is only loaded anew by the games, a
+mistake changes nothing, and maps are made anew when their file is saved. When a player's PC stands still, the NPCs that his game ran
+are handed to whoever is nearest. `POST /v1/announce` and `POST /v1/joins/pause` are for programs that look after servers, and so are the
+new parts of `/v1/status`. Clients of 0.5, 0.4, 0.3, 0.2 and 0.1 can join.
+`cargo test --release --workspace`: 597 passed, 0 failed, 9 ignored (they measure cost or print a table).
 
 Changes in 0.5.0: a server with room to spare sends 60 snapshots a second, and a state goes out once ([WIRE.md](WIRE.md));
 one datagram for the moves of a player, his car and the NPCs his game runs (kind 26, section 3.7), which is half the

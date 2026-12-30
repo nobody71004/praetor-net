@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use pnet_core::own_time::OwnTime;
 use pnet_core::zone::{self, ZoneId};
 
 use crate::protocol::{
@@ -35,6 +36,11 @@ pub const NPC_SNAPSHOT_SEATED: usize = 96;
 pub const NPC_MAX_TOTAL: usize = 4_000;
 pub const NPC_CLAIMS_PER_SECOND: u32 = 64;
 pub const NPC_TIMEOUT_MS: u64 = 3_000;
+/// A player from whose game nothing at all has come for so long stands still: a hiccup of his PC, a hole in his line. Whoever is
+/// nearest to his NPCs runs them from then on (0.15.0; they were taken away from everybody before).
+pub const NPC_STALL_MS: u64 = 1_500;
+/// With nobody else near they wait this long for him.
+pub const NPC_STALL_KEEP_MS: u64 = 12_000;
 pub const NPC_DUPLICATE_PED: f32 = 2.0;
 pub const NPC_DUPLICATE_VEHICLE: f32 = 4.0;
 /// Seated NPCs in one vehicle (network seats 0..).
@@ -126,7 +132,15 @@ pub struct NpcRegistry {
     keys: HashMap<(u64, u32), u32>,
     claim_window: HashMap<u64, (u64, u32)>,
     last_batch_seq: HashMap<u64, u32>,
+    /// When the batches of each player were measured, by their own clock (0.15).
+    times: HashMap<u64, OwnTime>,
     last_maintain_ms: u64,
+    /// When each player's game last said anything about his NPCs.
+    heard: HashMap<u64, u64>,
+    /// Players whose game says nothing at the moment.
+    silent: HashSet<u64>,
+    /// Those that are heard again, and since when: they have a moment to tell of their NPCs.
+    back: HashMap<u64, u64>,
     /// Root NPC id -> (player that engaged it, when).
     engaged: HashMap<u32, (u64, u64)>,
     engage_window: HashMap<u64, (u64, u32)>,
@@ -353,6 +367,8 @@ impl NpcRegistry {
             }
         }
         self.last_batch_seq.insert(player, batch.seq);
+        self.heard.insert(player, at_ms);
+        let at_ms = self.times.entry(player).or_default().of(batch.seq, at_ms);
         let mut applied = 0;
         for state in &batch.states {
             if self.apply_state(player, state, at_ms) {
@@ -546,14 +562,43 @@ impl NpcRegistry {
         )
     }
 
+    /// Whether `maintain` has something to do now, also when nobody has left.
+    pub fn due(&self, at_ms: u64) -> bool {
+        at_ms.saturating_sub(self.last_maintain_ms) >= MAINTAIN_INTERVAL_MS
+    }
+
+    /// Players from whose game nothing has come for `NPC_STALL_MS`. One that still tells of his NPCs is none of them: somebody who
+    /// stands still sends little about himself.
+    pub fn set_silent(&mut self, players: impl IntoIterator<Item = u64>, at_ms: u64) {
+        let silent: HashSet<u64> = players
+            .into_iter()
+            .filter(|p| {
+                self.heard
+                    .get(p)
+                    .map_or(true, |t| at_ms.saturating_sub(*t) > NPC_STALL_MS)
+            })
+            .collect();
+        self.back
+            .retain(|_, since| at_ms.saturating_sub(*since) <= NPC_TIMEOUT_MS);
+        for player in self.silent.difference(&silent) {
+            self.back.insert(*player, at_ms);
+        }
+        self.back.retain(|player, _| !silent.contains(player));
+        self.silent = silent;
+    }
+
     /// These players have left: nothing is kept of them. True when they own NPCs, which need somebody else now
     /// (`maintain`). One look at the NPCs for all of them: when thousands leave a full server at once, a look for each
     /// of them is seconds in which nobody else gets anything.
     pub fn forget(&mut self, players: &HashSet<u64>) -> bool {
         for player in players {
             self.last_batch_seq.remove(player);
+            self.times.remove(player);
             self.claim_window.remove(player);
             self.engage_window.remove(player);
+            self.heard.remove(player);
+            self.silent.remove(player);
+            self.back.remove(player);
         }
         self.keys.retain(|(owner, _), _| !players.contains(owner));
         self.engaged.retain(|_, (by, _)| !players.contains(by));
@@ -580,13 +625,22 @@ impl NpcRegistry {
             self.forget(&HashSet::from([player]));
         }
 
-        // Owners that went quiet: their NPCs left their world (or the client
-        // stalled). New owners get a fresh grace period when they take over.
+        // NPCs that their owner no longer tells of have left his world. When his
+        // whole game says nothing they wait for him. New owners get a fresh grace
+        // period when they take over, and so does one who is heard again.
         if left.is_none() {
             let stale: Vec<u32> = self
                 .npcs
                 .values()
-                .filter(|n| at_ms.saturating_sub(n.last_update_ms) > NPC_TIMEOUT_MS)
+                .filter(|n| {
+                    let patience = if self.silent.contains(&n.owner) {
+                        NPC_STALL_KEEP_MS
+                    } else {
+                        NPC_TIMEOUT_MS
+                    };
+                    at_ms.saturating_sub(n.last_update_ms) > patience
+                        && !self.back.contains_key(&n.owner)
+                })
                 .map(|n| n.id)
                 .collect();
             events.extend(self.remove(&stale, NPC_GONE_TIMEOUT));
@@ -603,21 +657,22 @@ impl NpcRegistry {
         let mut transfers: BTreeMap<u64, Vec<u32>> = BTreeMap::new();
         let mut orphans = Vec::new();
         for (id, owner, position) in roots {
-            let owner_ok = Some(owner) != left
+            let owner_near = Some(owner) != left
                 && owner_pos
                     .get(&owner)
                     .map_or(false, |p| dist(*p, position) <= NPC_OWNER_RANGE);
-            if owner_ok {
+            if owner_near && !self.silent.contains(&owner) {
                 continue;
             }
             let best = players
                 .iter()
-                .filter(|(p, _)| *p != owner && Some(*p) != left)
+                .filter(|(p, _)| *p != owner && Some(*p) != left && !self.silent.contains(p))
                 .map(|(p, pos)| (*p, dist(*pos, position)))
                 .filter(|(_, d)| *d <= NPC_RADIUS)
                 .min_by(|a, b| a.1.total_cmp(&b.1));
             match best {
                 Some((new_owner, _)) => transfers.entry(new_owner).or_default().push(id),
+                None if owner_near => {} // nobody else is there: they wait for him
                 None => orphans.push(id),
             }
         }
@@ -990,6 +1045,68 @@ mod tests {
         let events = reg.maintain(&players, None, 4_100);
         assert!(events.iter().any(|e| matches!(e, WorldEvent::NpcRemoved { ids, reason } if ids == &vec![r[2].id] && *reason == NPC_GONE_TIMEOUT)));
         assert!(reg.get(r[1].id).is_some());
+    }
+
+    #[test]
+    fn a_player_whose_game_stands_still_keeps_his_npcs_or_somebody_near_runs_them() {
+        let mut reg = NpcRegistry::new();
+        let r = reg.claim(
+            1,
+            ORIGIN,
+            &[ped(1, 10.0, 0.0), car(2, 40.0, 0.0), rider(3, 2, 0, 40.0, 0.0)],
+            1_000,
+        );
+        let ids = [r[0].id, r[1].id, r[2].id];
+        let batch = |seq: u32| NpcStateBatch {
+            seq,
+            states: vec![state(ids[0], 10.0, 0.0)],
+        };
+        // Alone, his PC hangs for nine seconds: they are still there, and still his.
+        let alone = [(1u64, ORIGIN)];
+        assert_eq!(reg.apply_states(1, &batch(1), 2_000), 1);
+        for at in (2_500..11_000).step_by(500) {
+            reg.set_silent((at > 3_500).then_some(1u64), at);
+            assert!(reg.maintain(&alone, None, at).is_empty(), "at {at}");
+        }
+        // He is back, and his next word about them comes a moment after his first one about himself.
+        reg.set_silent([], 11_000);
+        assert!(reg.maintain(&alone, None, 11_000).is_empty());
+        assert_eq!(reg.apply_states(1, &batch(2), 11_100), 1);
+        assert!(ids.iter().all(|id| reg.get(*id).unwrap().owner == 1));
+        // What he does not tell of now has really left his world: three seconds later it is gone.
+        for at in (11_500..15_000).step_by(500) {
+            reg.apply_states(1, &batch(at as u32), at);
+            reg.set_silent([], at);
+            reg.maintain(&alone, None, at);
+        }
+        assert!(reg.get(ids[0]).is_some() && reg.get(ids[1]).is_none() && reg.get(ids[2]).is_none());
+        // Somebody stands near: he runs them a second and a half after the last word. The car keeps its driver.
+        let r = reg.claim(1, ORIGIN, &[car(4, 60.0, 0.0), rider(5, 4, 0, 60.0, 0.0)], 14_800);
+        let near = [(1u64, ORIGIN), (2u64, Vec3::new(30.0, 0.0, 0.0)), (3u64, Vec3::new(20.0, 0.0, 0.0))];
+        // The one who is nearest says nothing either, so it is the other.
+        reg.set_silent([1u64, 3], 16_400);
+        let events = reg.maintain(&near, None, 16_400);
+        assert!(
+            events
+                .iter()
+                .all(|e| matches!(e, WorldEvent::NpcOwner { owner: 2, .. })),
+            "{events:?}"
+        );
+        for id in [ids[0], r[0].id, r[1].id] {
+            assert_eq!(reg.get(id).unwrap().owner, 2);
+        }
+        assert_eq!(reg.get(r[1].id).unwrap().vehicle, r[0].id);
+        // What the first one says of them when he is back does not count: they are somebody else's.
+        assert_eq!(reg.apply_states(1, &batch(20_000), 17_000), 0);
+        // Somebody who only stands around says little about himself, but he tells of his NPCs: that is no silence.
+        assert_eq!(reg.apply_states(2, &batch(1), 17_900), 1);
+        reg.set_silent([2u64], 18_000);
+        assert!(reg.maintain(&near, None, 18_000).is_empty());
+        // One that never comes back: after twelve seconds they go.
+        reg.set_silent([2u64], 30_500);
+        let events = reg.maintain(&[(2u64, ORIGIN)], None, 30_500);
+        assert!(events.iter().any(|e| matches!(e, WorldEvent::NpcRemoved { reason, .. } if *reason == NPC_GONE_TIMEOUT)));
+        assert_eq!(reg.len(), 0);
     }
 
     #[test]

@@ -149,6 +149,8 @@ server.
 | `pnet_allow` | write | Allow a player name through the join policy. |
 | `pnet_block` | write | Block a player name and disconnect matching sessions. |
 | `pnet_maintenance` | write | Enable or disable allowlist-only joining. Existing sessions stay online. |
+| `pnet_joins_pause` | write | Nobody new gets in for now, with a reason they can read. Whoever is on stays, admins get in, and the next restart opens the door again. |
+| `pnet_announce` | write | One line from the server to every player. |
 | `pnet_server_status` | read | Full live status: state, players, vehicles, NPCs, world clock and weather, allowlist mode, resources. |
 | `pnet_player_detail` | read | One online player: health, armor, vehicle, balance, level, XP and admin flag. |
 | `pnet_characters` | read | Saved player characters from the character store (up to 200). |
@@ -180,8 +182,11 @@ Typical guard-first flow:
 `pnet_audit_tail` accepts `{"lines": 50}` and returns at most 200 entries.
 It reads the same admin audit file used for kick, ban and policy changes.
 
-`pnet_maintenance` does not kick existing players. To drain a shard, enable
-the allowlist or kick the online players. `pnet_server_restart`,
+`pnet_maintenance` does not kick existing players. To empty a server before
+an update, call `pnet_joins_pause` and tell the players with `pnet_announce`:
+nobody new gets in, the refused games keep trying by themselves, and after the
+restart they are in again. For many servers at once there is
+[LeonidaMP Fleet](https://leonidamp.org/fleet/). `pnet_server_restart`,
 `pnet_server_stop` and `pnet_server_start` control the game shard inside the
 supervisor: the process, its admin listener and `pnet-mcp` stay up. A restart
 or stop disconnects every player. All three are rejected when `pnet-mcp` runs
@@ -206,6 +211,9 @@ The existing POST routes remain the only way to change the policy:
 - `POST /v1/joins/allow` with `{"name": "...", "reason": "..."}`
 - `POST /v1/joins/block` with `{"name": "...", "reason": "..."}`
 - `POST /v1/joins/allowlist-mode` with `{"enabled": true}`
+- `POST /v1/joins/pause` with `{"on": true, "reason": "..."}`; it is not kept over a restart
+
+`POST /v1/announce` with `{"text": "..."}` shows a line to every player.
 
 `GET /v1/audit?lines=50` returns recent audit entries (maximum 200). It is
 read-only and uses the same bearer token as the other admin routes.

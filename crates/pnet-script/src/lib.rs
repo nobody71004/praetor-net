@@ -98,7 +98,7 @@ pub trait Host {
 }
 
 /// One script file of a resource: its path inside the resource and its text.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScriptFile {
     pub path: String,
     pub source: String,
@@ -231,6 +231,8 @@ impl Runtime {
             };
             if let Err(error) = result {
                 host.log(name, Level::Error, &format!("{}: {error}", file.path));
+                // The commands that it has made until then lead nowhere.
+                self.shared.commands.retain(|_, info| info.resource != name);
                 return Err(format!("{}: {error}", file.path));
             }
             loaded += 1;
@@ -246,6 +248,30 @@ impl Runtime {
         );
         self.resources.push(resource);
         self.emit(host, "onResourceStart", &[Value::String(name.to_string())]);
+        Ok(())
+    }
+
+    /// Reads the files without running anything in them: the first mistake a
+    /// compiler finds, with its file and line. What runs goes on running.
+    pub fn check(&self, name: &str, files: &[ScriptFile]) -> Result<(), String> {
+        let mut lua: Option<Lua> = None;
+        for file in files {
+            match file.language() {
+                Some(Language::Lua) => {
+                    let lua = lua.get_or_insert_with(Lua::new);
+                    lua.load(file.source.as_str())
+                        .set_name(format!("@{name}/{}", file.path))
+                        .into_function()
+                        .map_err(|error| error.to_string())?;
+                }
+                Some(Language::Js) => {
+                    // A context of its own: a script's names are kept in the one it was read in.
+                    boa_engine::Script::parse(Source::from_bytes(file.source.as_str()), None, &mut Context::default())
+                        .map_err(|error| format!("{name}/{}: {error}", file.path))?;
+                }
+                None => {}
+            }
+        }
         Ok(())
     }
 

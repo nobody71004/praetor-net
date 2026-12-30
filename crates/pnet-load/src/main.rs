@@ -35,6 +35,7 @@ use roam::{RoamBot, RoamConfig};
 
 mod fighter;
 mod mapper;
+mod owner;
 mod partner;
 mod taxi;
 
@@ -221,11 +222,21 @@ struct Cli {
     /// --car-model wears.
     #[arg(long)]
     mirror: bool,
+
+    /// With --taxi --mirror: the front doors of the bot's car stand open for so
+    /// many seconds, then they are shut for as long, and so on (0: always shut)
+    #[arg(long, default_value_t = 0)]
+    open_doors: u64,
     /// Armed bots at X,Y, one for every body in --model, for a test with one
     /// real game (`fighter.rs`): the first hits the nearest player every three
     /// seconds, and every answer and every hit taken is printed.
     #[arg(long, value_name = "X,Y", allow_hyphen_values = true)]
     fighter: Option<String>,
+    /// One bot that runs people and cars of the city as a real game did, out of
+    /// a recording of the adapter's lab, for a test of their copies with one
+    /// real game (`owner.rs`).
+    #[arg(long, value_name = "FILE")]
+    npc_owner: Option<PathBuf>,
     /// Six bots at X,Y that use the map kit, for a test with one real game
     /// (`mapper.rs`): every kind of marker on the map, a car whose driver sets
     /// a destination for its passenger, and a passenger for a real driver.
@@ -949,6 +960,10 @@ fn parse_models(text: Option<&str>) -> Result<Vec<u64>> {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if let Some(file) = &cli.npc_owner {
+        let server = cli.server.split(',').next().unwrap_or("").trim().parse().context("bad --server")?;
+        return owner::run(server, &cli.public_key, file, cli.seconds);
+    }
     if let Some(text) = cli.taxi.as_ref().or(cli.fighter.as_ref()).or(cli.mapper.as_ref()).or(cli.partner.as_ref()) {
         let at: Vec<f32> = text
             .split(',')
@@ -969,7 +984,7 @@ fn main() -> Result<()> {
         if cli.taxi.is_none() {
             return fighter::run(server, &cli.public_key, [x, y], cli.height, &parse_models(cli.model.as_deref())?, cli.seconds);
         }
-        return taxi::run(server, &cli.public_key, [x, y], cli.height, model, cli.mirror, cli.seconds);
+        return taxi::run(server, &cli.public_key, [x, y], cli.height, model, cli.mirror, cli.open_doors, cli.seconds);
     }
     let protocol = Protocol::parse(&cli.protocol)?;
     let (preset_loss, preset_jitter) = profile_preset(&cli.profile)?;

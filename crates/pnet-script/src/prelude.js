@@ -252,6 +252,21 @@
     });
   }
 
+  // maps: other maps than the game's own (docs/MULTIMAP.md). A place is one on that map.
+  if (g.__maps) {
+    const raw = g.__maps;
+    delete g.__maps;
+    g.maps = Object.freeze({
+      list: () => raw("list"),
+      // What has a name on that map, in the world: [{ name, vehicle, x, y, z, heading }, ...]
+      places: (map) => raw("places", map),
+      // (player, "name") to where people begin there, (player, "name", { x, y, z, heading }), or (player) back to the game's own world.
+      go: (player, map, at) => { raw("go", player, map === undefined ? null : map, at === undefined ? null : at); },
+      // ("name", { x, y, z, turn }): its own 0, 0, 0 is there from now on, in the city; ("name"): it stands at its own place again.
+      place: (map, at) => { raw("place", map, at === undefined ? null : at); },
+    });
+  }
+
   const run = (where, fn, args) => {
     try {
       return fn(...args);

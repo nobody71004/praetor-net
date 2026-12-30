@@ -45,6 +45,8 @@ struct Inner {
     shutdown: Option<Arc<AtomicBool>>,
     /// How many shard runs have begun. Lets a restart wait for the next one.
     runs: u64,
+    /// When the run of now began.
+    since: Option<Instant>,
 }
 
 struct Lifecycle {
@@ -60,6 +62,7 @@ impl Lifecycle {
                 command: Command::None,
                 shutdown: None,
                 runs: 0,
+                since: None,
             }),
             changed: Condvar::new(),
         }
@@ -80,6 +83,7 @@ impl Lifecycle {
         }
         inner.shutdown = Some(shutdown);
         inner.runs = inner.runs.wrapping_add(1);
+        inner.since = Some(Instant::now());
         self.changed.notify_all();
     }
 
@@ -282,6 +286,11 @@ pub fn wait_stopped(timeout: Duration) -> State {
 
 pub fn runs() -> u64 {
     global().runs()
+}
+
+/// How long the run of now has been going. Every restart begins at 0.
+pub fn uptime() -> Duration {
+    global().inner.lock().since.map(|since| since.elapsed()).unwrap_or_default()
 }
 
 pub fn state() -> State {

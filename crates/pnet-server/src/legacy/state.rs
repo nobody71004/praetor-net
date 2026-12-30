@@ -6,7 +6,7 @@ use crate::cluster::packed::{Row, Rows};
 use crate::charstore::CharacterStore;
 use crate::database::{CharacterRow, CharacterSave};
 use crate::extensions::{rights, WorldHold};
-use crate::npc::{NpcRegistry, NpcStats};
+use crate::npc::{NpcRegistry, NpcStats, NPC_STALL_MS};
 use crate::progress::{ProgressRecord, ProgressStore};
 use crate::protocol::*;
 use pnet_core::game_protocol as core_protocol;
@@ -594,6 +594,10 @@ pub struct NamePolicy {
     /// Admins added on the website (`roster.rs`), by `AdminEntry::key`. An
     /// entry decides for its player, also over `--admins`.
     pub admins: BTreeMap<String, AdminEntry>,
+    /// Why nobody new gets in for now (`/v1/joins/pause`); empty: everybody
+    /// does. Whoever is on stays, and admins always get in. Never kept in the
+    /// file: a server that comes back is open.
+    pub paused: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -657,6 +661,7 @@ impl NamePolicy {
     pub fn load(path: &Path) -> Result<Self, String> {
         match std::fs::read(path) {
             Ok(bytes) => serde_json::from_slice(&bytes)
+                .map(|policy: Self| Self { paused: String::new(), ..policy })
                 .map_err(|error| format!("{} is not a readable moderation file: {error}", path.display())),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => Err(format!("could not read {}: {error}", path.display())),
@@ -667,7 +672,8 @@ impl NamePolicy {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let text = serde_json::to_vec_pretty(self).map_err(|error| error.to_string())?;
+        let kept = Self { paused: String::new(), ..self.clone() };
+        let text = serde_json::to_vec_pretty(&kept).map_err(|error| error.to_string())?;
         let temp = path.with_extension("json.tmp");
         std::fs::write(&temp, text)
             .and_then(|_| std::fs::rename(&temp, path))
@@ -798,6 +804,8 @@ pub enum JoinError {
     NameOfAccount,
     /// The owners of the account service have closed this account.
     Suspended,
+    /// Nobody new gets in for now, and why (`NamePolicy::paused`).
+    Paused(String),
 }
 
 impl std::fmt::Display for JoinError {
@@ -818,6 +826,8 @@ impl std::fmt::Display for JoinError {
             // "sign in" and "banned" are what the game's bridge stops trying at.
             Self::NameOfAccount => "this name belongs to an account; sign in to use it",
             Self::Suspended => "banned: this account is suspended",
+            // The game asks again by itself, a little later each time.
+            Self::Paused(why) => return write!(f, "{why}; this game keeps trying"),
         };
         f.write_str(text)
     }
@@ -1264,7 +1274,19 @@ impl Core {
 
     /// NPC timeouts and ownership changes; events go to `pending_events`.
     pub fn maintain_npcs_at(&mut self, left: Option<u64>, at_ms: u64) {
+        if left.is_none() && !self.npcs.due(at_ms) {
+            return;
+        }
         let players = self.npc_player_positions();
+        if left.is_none() {
+            let quiet: Vec<u64> = self
+                .players
+                .values()
+                .filter(|p| p.spawn_confirmed && at_ms.saturating_sub(p.last_update_ms) > NPC_STALL_MS)
+                .map(|p| p.profile.id)
+                .collect();
+            self.npcs.set_silent(quiet, at_ms);
+        }
         let events = self.npcs.maintain(&players, left, at_ms);
         for event in &events {
             match event {
@@ -1356,6 +1378,11 @@ impl Core {
         self.npcs.stats()
     }
 
+    /// The player whose game runs this one.
+    pub fn npc_owner(&self, id: u32) -> Option<u64> {
+        self.npcs.get(id).map(|npc| npc.owner)
+    }
+
     pub fn npc_count(&self) -> usize {
         self.npcs.len()
     }
@@ -1387,10 +1414,13 @@ impl Core {
             if let Some(vehicle) = self.vehicles.remove(&vehicle_id) {
                 self.note_removed_vehicle(vehicle_id, vehicle.position, at_ms);
                 self.stats.vehicles_despawned += 1;
+                let empty_s = at_ms.saturating_sub(vehicle.last_occupied_ms) / 1_000;
                 info!(
                     vehicle = vehicle_id,
                     owner = vehicle.owner,
                     model = format_args!("{:016x}", vehicle.model),
+                    empty_s,
+                    wrecked = vehicle.is_wrecked(),
                     "vehicle despawned (empty, idle or claimer gone)"
                 );
                 self.pending_events
@@ -1425,7 +1455,8 @@ impl Core {
         vehicle.flags = flags;
         vehicle.last_update_ms = at_ms;
         if vehicle.is_wrecked() && !was_wrecked {
-            info!(vehicle = vehicle_id, player = player_id, "vehicle wrecked");
+            let at = vehicle.position;
+            info!(vehicle = vehicle_id, player = player_id, at = ?(at.x, at.y, at.z), "vehicle wrecked");
         }
         Ok(())
     }
@@ -1816,7 +1847,7 @@ impl Core {
         new.into_iter().filter(|id| self.kick_with_reason(*id, "banned: this account is suspended")).count()
     }
 
-    fn check_name_policy(&self, key: &str) -> Result<(), JoinError> {
+    fn check_name_policy(&self, key: &str, account_id: Option<u64>) -> Result<(), JoinError> {
         if self.policy.banned.contains(key) {
             return Err(JoinError::Banned);
         }
@@ -1825,6 +1856,9 @@ impl Core {
         }
         if self.policy.allowlist_only && !self.policy.allowed.contains(key) {
             return Err(JoinError::NotAllowlisted);
+        }
+        if !self.policy.paused.is_empty() && self.rights_for(key, account_id) == 0 {
+            return Err(JoinError::Paused(self.policy.paused.clone()));
         }
         Ok(())
     }
@@ -1877,7 +1911,7 @@ impl Core {
                     // Check policy before the first-character insert, or a
                     // banned name would create an owned row that can never
                     // join.
-                    self.check_name_policy(&key)?;
+                    self.check_name_policy(&key, Some(identity.account_id))?;
                     // Legacy and owned rows both reserve their name. Keep the
                     // reasons separate: an unowned legacy row is a linking
                     // problem, not a live name collision.
@@ -1925,7 +1959,7 @@ impl Core {
             return Err(JoinError::InvalidName);
         };
         let key = Self::normalized_name(&name);
-        self.check_name_policy(&key)?;
+        self.check_name_policy(&key, account.map(|identity| identity.account_id))?;
         if self.online_names.contains_key(&key) {
             return Err(JoinError::NameTaken);
         }
@@ -2479,8 +2513,10 @@ impl Core {
         };
         let forged_speed = speed_h > MAX_VEHICLE_SPEED * VELOCITY_VIOLATION_SCALE + 5.0
             || speed_v > MAX_VEHICLE_VERTICAL_SPEED * VELOCITY_VIOLATION_SCALE + 5.0;
-        vehicle.health = input.health.clamp(0.0, vehicle_health_cap(vehicle.health));
+        // Asked before the new health is in, or a car that burns out under its
+        // driver would have been a wreck already.
         let was_wrecked = vehicle.is_wrecked();
+        vehicle.health = input.health.clamp(0.0, vehicle_health_cap(vehicle.health));
         // Only the bits the driver changed since its last packet are applied:
         // a passenger's door, hood, trunk or window bit must survive the
         // driver's next state packet.
@@ -2491,7 +2527,8 @@ impl Core {
         vehicle.engine = input.engine;
         vehicle.flags = input.flags;
         if vehicle.is_wrecked() && !was_wrecked {
-            info!(vehicle = vehicle.id, driver = player_id, "vehicle wrecked");
+            let at = vehicle.position;
+            info!(vehicle = vehicle.id, driver = player_id, at = ?(at.x, at.y, at.z), "vehicle wrecked");
         }
         vehicle.last_update_ms = at_ms;
         vehicle.last_occupied_ms = at_ms;
@@ -2907,13 +2944,36 @@ impl Core {
                 }
                 outcome
             }
-            ClientEvent::ExitVehicle => match self.exit_vehicle_at(player_id, at_ms) {
-                Some(event) => {
-                    info!(player = player_id, "vehicle exited");
-                    EventOutcome::broadcast(event)
+            ClientEvent::ExitVehicle => {
+                // Out of what, where, how fast it was and whether it was whole:
+                // whoever is thrown out of his car asks why.
+                let left = self.players.get(&player_id).and_then(|player| {
+                    let vehicle = self.vehicles.get(&player.vehicle_id)?;
+                    let (at, v) = (vehicle.position, vehicle.velocity);
+                    let speed = (v.x * v.x + v.y * v.y + v.z * v.z).sqrt();
+                    Some((vehicle.id, player.seat, at, speed, vehicle.health, vehicle.is_wrecked()))
+                });
+                match self.exit_vehicle_at(player_id, at_ms) {
+                    Some(event) => {
+                        if let Some((vehicle, seat, at, speed, health, wrecked)) = left {
+                            info!(
+                                player = player_id,
+                                vehicle,
+                                seat,
+                                at = ?(at.x, at.y, at.z),
+                                speed = format_args!("{speed:.1}"),
+                                health = format_args!("{health:.0}"),
+                                wrecked,
+                                "vehicle exited"
+                            );
+                        } else {
+                            info!(player = player_id, "vehicle exited");
+                        }
+                        EventOutcome::broadcast(event)
+                    }
+                    None => EventOutcome::default(),
                 }
-                None => EventOutcome::default(),
-            },
+            }
             ClientEvent::Door { vehicle_id, doors } => {
                 let Some(vehicle) = self.vehicles.get_mut(&vehicle_id) else {
                     return EventOutcome::default();
@@ -3722,6 +3782,11 @@ impl Core {
 
     pub fn set_allowlist_only(&mut self, value: bool) {
         self.policy.allowlist_only = value;
+    }
+
+    /// Why nobody new gets in for now; empty: the door is open.
+    pub fn set_paused(&mut self, why: &str) {
+        self.policy.paused = why.to_string();
     }
 
     /// Bans, blocks and the allowlist.

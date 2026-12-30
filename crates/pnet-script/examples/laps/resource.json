@@ -1,0 +1,6 @@
+{
+  "description": "Lap times on every map that has timing gates: Neon Bay, the tracks of Assetto Corsa, your own. /laps shows the fastest.",
+  "version": "1.0.0",
+  "server_scripts": ["server.js"],
+  "client_scripts": ["client/laps.lua"]
+}

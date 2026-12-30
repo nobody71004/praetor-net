@@ -149,6 +149,10 @@ impl World for CoreWorld<'_> {
         self.0.npc_engage_at(player, ids, now_ms())
     }
 
+    fn npc_owner(&self, id: u32) -> Option<u64> {
+        self.0.npc_owner(id)
+    }
+
     fn kick(&mut self, player: u64, reason: &str) {
         self.0.kick_with_reason(player, reason);
     }
@@ -1039,6 +1043,8 @@ mod tests {
             looks_by_interest: false,
             audit_log: None,
             map: Default::default(),
+            multimap: Default::default(),
+            hot_reload: false,
         });
         backend.start_resources();
         let alpha = backend.join(0, "Alpha", "").expect("alpha");

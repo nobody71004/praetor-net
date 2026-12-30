@@ -8,6 +8,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use crate::own_time::OwnTime;
 use crate::proto8::{
     NpcClaim, NpcClaimReply, NpcSnapshot, NpcSnapshotBatch, NpcState, NpcStateBatch, Vec3,
     WorldEvent, NPC_GONE_CLAIMED, NPC_GONE_DESPAWNED, NPC_GONE_NO_OWNER, NPC_GONE_TIMEOUT,
@@ -88,6 +89,8 @@ pub struct NpcRegistry {
     keys: HashMap<(u64, u32), u32>,
     claim_window: HashMap<u64, (u64, u32)>,
     last_batch_seq: HashMap<u64, u32>,
+    /// When the batches of each player were measured, by their own clock (0.15).
+    times: HashMap<u64, OwnTime>,
     last_maintain_ms: u64,
 }
 
@@ -267,6 +270,7 @@ impl NpcRegistry {
             }
         }
         self.last_batch_seq.insert(player, batch.seq);
+        let at_ms = self.times.entry(player).or_default().of(batch.seq, at_ms);
         let mut applied = 0;
         for state in &batch.states {
             if self.apply_state(player, state, at_ms) {
@@ -383,6 +387,7 @@ impl NpcRegistry {
         let mut events = Vec::new();
         if let Some(player) = left {
             self.last_batch_seq.remove(&player);
+            self.times.remove(&player);
             self.claim_window.remove(&player);
             self.keys.retain(|(owner, _), _| *owner != player);
         }

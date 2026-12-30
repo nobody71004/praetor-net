@@ -267,6 +267,21 @@ if __map then
   }
 end
 
+-- maps: other maps than the game's own (docs/MULTIMAP.md). A place is one on that map.
+if __maps then
+  local raw = __maps
+  __maps = nil
+  maps = {
+    list = function() return raw("list") end,
+    -- What has a name on that map, in the world: { name, vehicle, x, y, z, heading by name }, ...
+    places = function(map) return raw("places", map) end,
+    -- (player, "name") to where people begin there, (player, "name", { x, y, z, heading by name }), or (player) back to the game's own world.
+    go = function(player, map, at) raw("go", player, map, at) end,
+    -- ("name", { x, y, z, turn by name }): its own 0, 0, 0 is there from now on, in the city; ("name"): it stands at its own place again.
+    place = function(map, at) raw("place", map, at) end,
+  }
+end
+
 local function call(where, fn, args)
   local ok, result = xpcall(fn, debug and debug.traceback or tostring, unpack(args, 1, args.n or #args))
   if not ok then report(where, result); return nil end

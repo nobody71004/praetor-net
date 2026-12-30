@@ -168,6 +168,28 @@ impl McpServer {
                     .map_err(|error| error.to_string())
             }
             "pnet_maintenance" => self.maintenance(arguments),
+            "pnet_joins_pause" => {
+                let on = arguments
+                    .get("on")
+                    .and_then(Value::as_bool)
+                    .ok_or("on must be true or false")?;
+                self.require_write()?;
+                self.admin
+                    .post("/v1/joins/pause", json!({"on": on, "reason": optional_reason(arguments)}))
+                    .map_err(|error| error.to_string())
+            }
+            "pnet_announce" => {
+                let text = arguments
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty() && text.chars().count() <= 200)
+                    .ok_or("text must have 1 to 200 characters")?;
+                self.require_write()?;
+                self.admin
+                    .post("/v1/announce", json!({"text": text}))
+                    .map_err(|error| error.to_string())
+            }
             "pnet_server_status" => self
                 .admin
                 .get("/v1/status")
@@ -660,6 +682,21 @@ fn tool_definitions(read_only: bool) -> Value {
             }), json!(["enabled"])),
         },
         {
+            "name": "pnet_joins_pause",
+            "description": "Close the door for a while: nobody new gets in, whoever is on stays, admins always get in. Refused games keep trying by themselves. A restart opens the door again.",
+            "inputSchema": object_schema(json!({
+                "on": {"type": "boolean"},
+                "reason": {"type": "string", "maxLength": 120, "description": "What refused players read. Without it: the server is being updated"}
+            }), json!(["on"])),
+        },
+        {
+            "name": "pnet_announce",
+            "description": "Show one line from the server to every player, in the chat of their game.",
+            "inputSchema": object_schema(json!({
+                "text": {"type": "string", "minLength": 1, "maxLength": 200}
+            }), json!(["text"])),
+        },
+        {
             "name": "pnet_server_status",
             "description": "Read the full live status: state (running, stopped, starting), players, vehicles, NPCs, world clock and weather, allowlist mode and the running and available resources.",
             "inputSchema": object_schema(json!({}), json!([])),
@@ -772,6 +809,8 @@ fn tool_definitions(read_only: bool) -> Value {
                     | "pnet_allow"
                     | "pnet_block"
                     | "pnet_maintenance"
+                    | "pnet_joins_pause"
+                    | "pnet_announce"
                     | "pnet_grant"
                     | "pnet_world_time"
                     | "pnet_world_weather"
@@ -831,6 +870,8 @@ mod tests {
             "pnet_allow",
             "pnet_block",
             "pnet_maintenance",
+            "pnet_joins_pause",
+            "pnet_announce",
             "pnet_server_status",
             "pnet_player_detail",
             "pnet_grant",
@@ -872,6 +913,8 @@ mod tests {
             "pnet_allow",
             "pnet_block",
             "pnet_maintenance",
+            "pnet_joins_pause",
+            "pnet_announce",
             "pnet_grant",
             "pnet_world_time",
             "pnet_world_weather",

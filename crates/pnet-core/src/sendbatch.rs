@@ -7,6 +7,7 @@
 //! datagrams and hands them to the kernel in one `sendmmsg`. Elsewhere it
 //! sends them one by one, as before.
 
+#[cfg(target_os = "linux")]
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
 

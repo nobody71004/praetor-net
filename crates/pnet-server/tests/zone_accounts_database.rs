@@ -91,6 +91,16 @@ fn wait_tcp(process: &mut Process, port: u16, what: &str) {
     }
 }
 
+/// Is somebody at this UDP port? A datagram to a port that nobody has comes back as an error. Trying to take the port instead can take it
+/// away from the server that is just starting.
+fn udp_taken(port: u16) -> bool {
+    let probe = UdpSocket::bind(("127.0.0.1", 0)).expect("a socket to look with");
+    probe.connect(("127.0.0.1", port)).expect("connect the socket");
+    probe.set_read_timeout(Some(Duration::from_millis(40))).expect("a time limit");
+    let _ = probe.send(&[0]);
+    !matches!(probe.recv(&mut [0; 16]), Err(error) if matches!(error.kind(), std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset))
+}
+
 fn wait_udp_bound(process: &mut Process, port: u16) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
@@ -100,19 +110,16 @@ fn wait_udp_bound(process: &mut Process, port: u16) {
                 std::fs::read_to_string(&process.log).unwrap_or_default()
             );
         }
-        match UdpSocket::bind(("127.0.0.1", port)) {
-            Ok(probe) => {
-                drop(probe);
-                if Instant::now() >= deadline {
-                    panic!(
-                        "gateway UDP port {port} did not open\n{}",
-                        std::fs::read_to_string(&process.log).unwrap_or_default()
-                    );
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Err(_) => return,
+        if udp_taken(port) {
+            return;
         }
+        if Instant::now() >= deadline {
+            panic!(
+                "gateway UDP port {port} did not open\n{}",
+                std::fs::read_to_string(&process.log).unwrap_or_default()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 

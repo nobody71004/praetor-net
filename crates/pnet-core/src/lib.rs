@@ -27,6 +27,7 @@ pub mod line;
 pub mod metrics;
 pub mod moves;
 pub mod npcs;
+pub mod own_time;
 pub mod pace;
 pub mod packet;
 mod pool;

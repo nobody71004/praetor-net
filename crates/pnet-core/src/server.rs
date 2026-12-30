@@ -1240,9 +1240,10 @@ impl Server {
             }
             if received == 0 {
                 // A front nobody is on looks less often: 15 of them that woke
-                // up 5,000 times a second took a third of a core.
+                // up 5,000 times a second took a third of a core, and with
+                // 500 times still a quarter.
                 let empty = self.live_sessions == 0 && self.pending.is_empty();
-                thread::sleep(Duration::from_micros(if empty { 2_000 } else { 200 }));
+                thread::sleep(Duration::from_micros(if empty { 6_000 } else { 200 }));
             }
             clock.lap(&mut self.loop_time.idle);
         }

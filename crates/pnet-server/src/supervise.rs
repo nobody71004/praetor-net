@@ -463,6 +463,8 @@ pub fn run(args: ServeArgs) -> Result<()> {
         moderation: args.moderation,
         no_pvp: args.no_pvp,
         map: args.map,
+        multimap: args.multimap,
+        hot_reload: args.hot_reload,
         admins: args.admins,
         owners: args.owners,
         identity: args.identity,

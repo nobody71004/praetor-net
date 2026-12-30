@@ -258,6 +258,100 @@ fn signed_in_players(name: &str, shape: &[&str]) {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Before an update: whoever is on stays and is told, nobody new gets in, and the next start is open again.
+fn closed_for_a_while(name: &str, shape: &[&str]) {
+    let dir = folder(name);
+    let args: Vec<&str> = [shape, &["--accounts-url", "off", "--admins", "Boss"]].concat();
+    let server = Server::start(&dir, &args, None);
+    let status = server.http("GET", "/v1/status", Value::Null);
+    assert_eq!((&status["paused"], &status["version"]), (&json!(""), &json!(env!("CARGO_PKG_VERSION"))));
+    assert!(status["places"].as_u64().unwrap() >= 64 && status["uptime"].as_u64().unwrap() < 40, "{status}");
+
+    let mut stays = Client::new(&server.key, server.udp, "Stays", Protocol::Game).unwrap();
+    let start = Instant::now();
+    let mut told = Vec::new();
+    let mut run = |stays: &mut Client, until: &dyn Fn(&[String]) -> bool| {
+        let began = Instant::now();
+        while !until(&told) {
+            assert!(began.elapsed() < Duration::from_secs(20), "it takes too long; he was told {told:?}");
+            for event in stays.tick(start.elapsed().as_millis() as u64) {
+                if let ClientEvent::App { kind: KIND_APP8, data } = event {
+                    match bincode::deserialize(&data) {
+                        Ok(proto8::ServerMessage::Kick { reason }) => panic!("he was thrown out: {reason}"),
+                        Ok(proto8::ServerMessage::Event(proto8::WorldEvent::Announcement { text })) => told.push(text),
+                        _ => {}
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let on = || server.http("GET", "/v1/players", Value::Null)["players"].as_array().map_or(0, Vec::len);
+    run(&mut stays, &|_| on() == 1);
+
+    // With a reason of its own, and with the one that it has by itself.
+    let paused = server.http("POST", "/v1/joins/pause", json!({ "reason": "back at eight" }));
+    assert_eq!((&paused["ok"], &paused["paused"]), (&json!(true), &json!("back at eight")));
+    assert_eq!(server.join("Late", "").unwrap_err(), "back at eight; this game keeps trying");
+    assert_eq!(server.http("POST", "/v1/joins/pause", json!({ "on": true }))["paused"], "the server is being updated");
+    assert_eq!(server.join("Late", "").unwrap_err(), "the server is being updated; this game keeps trying");
+    assert_eq!(server.http("GET", "/v1/status", Value::Null)["paused"], "the server is being updated");
+    assert_eq!(server.http("GET", "/v1/joins", Value::Null)["paused"], "the server is being updated");
+    // An admin has to look at the server before the others do.
+    let mut boss = Client::new(&server.key, server.udp, "Boss", Protocol::Game).unwrap();
+    let begin = Instant::now();
+    let mut inside = false;
+    while !inside || on() < 2 {
+        assert!(begin.elapsed() < Duration::from_secs(20), "the admin does not get in");
+        for event in boss.tick(begin.elapsed().as_millis() as u64) {
+            inside |= matches!(event, ClientEvent::App { kind: KIND_WELCOME8, .. });
+        }
+        stays.tick(start.elapsed().as_millis() as u64);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    boss.close();
+
+    assert_eq!(server.http("POST", "/v1/announce", json!({ "text": "Restart in\none minute" }))["text"], "Restart in one minute");
+    assert_eq!(server.http("POST", "/v1/announce", json!({ "text": " " }))["ok"], false);
+    run(&mut stays, &|told| told == ["Restart in one minute"]);
+    let audit = server.http("GET", "/v1/audit?lines=20", Value::Null).to_string();
+    assert!(audit.contains("joins_pause") && audit.contains("announce"), "{audit}");
+
+    assert_eq!(server.http("POST", "/v1/joins/pause", json!({ "on": false }))["paused"], "");
+    stays.close();
+    let begin = Instant::now();
+    while on() > 0 {
+        assert!(begin.elapsed() < Duration::from_secs(20), "still on: {}", server.http("GET", "/v1/players", Value::Null));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(server.join("Late", "").unwrap()["name"], "Late");
+
+    // Whatever was said before a restart, afterwards the door is open.
+    server.http("POST", "/v1/joins/pause", json!({}));
+    assert_eq!(server.http("POST", "/v1/server/restart", json!({}))["ok"], true);
+    let begin = Instant::now();
+    while server.http("GET", "/v1/status", Value::Null)["ok"] != true {
+        assert!(begin.elapsed() < Duration::from_secs(30));
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    drop(server);
+    let server = Server::start(&dir, &args, None);
+    assert_eq!(server.http("GET", "/v1/status", Value::Null)["paused"], "");
+    assert_eq!(server.join("Late", "").unwrap()["name"], "Late");
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn one_process_closes_its_door_for_a_while() {
+    closed_for_a_while("closing-one", &["--legacy"]);
+}
+
+#[test]
+fn a_cluster_closes_its_door_for_a_while() {
+    closed_for_a_while("closing-cluster", &["--zones", "2"]);
+}
+
 #[test]
 fn one_process_knows_who_joins() {
     signed_in_players("one", &["--legacy"]);

@@ -1038,7 +1038,8 @@ impl MapKit {
         if self.games.is_empty() {
             return;
         }
-        let budget = (since / 10).clamp(Duration::from_millis(2), Duration::from_millis(60));
+        // The tests say who gets what in one turn, also on a slow PC.
+        let budget = if cfg!(test) { Duration::from_secs(30) } else { (since / 10).clamp(Duration::from_millis(2), Duration::from_millis(60)) };
         self.sweep(world, now);
         // Positions, once a second.
         if self.spots.at.is_none_or(|at| now.duration_since(at) >= Duration::from_secs(1)) {

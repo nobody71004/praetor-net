@@ -9,6 +9,7 @@
 use super::*;
 use crate::admin::{log_cursor, Overview, Realm};
 use crate::extensions::mapkit::{MapConfig, Spot};
+use crate::extensions::multimap::MultimapConfig;
 use crate::extensions::{
     rights, AdminPlayer, WorldHold, NPC_ENGAGE_EVENT, VEHICLE_DAMAGE_EVENT, VEHICLE_MOVED_EVENT, VEHICLE_REMOVE_EVENT,
 };
@@ -122,12 +123,14 @@ pub(super) struct ControlConfig {
     pub appearance_store: Option<PathBuf>,
     pub resources: Option<PathBuf>,
     pub resource_data: Option<PathBuf>,
+    pub hot_reload: bool,
     pub moderation: Option<PathBuf>,
     pub pvp: bool,
     /// Comma-separated player names with the admin menu.
     pub admins: String,
     pub audit_log: Option<PathBuf>,
     pub map: MapConfig,
+    pub multimap: MultimapConfig,
 }
 
 enum Job {
@@ -381,6 +384,12 @@ impl World for ClusterWorld {
 
     fn spot(&self, id: u64) -> Option<Spot> {
         self.0.merged_view()?.player(id).map(spot_of)
+    }
+
+    fn npc_owner(&self, id: u32) -> Option<u64> {
+        let view = self.0.merged_view()?;
+        let i = view.raw.npcs.binary_search_by_key(&id, |npc| npc.id).ok()?;
+        Some(view.raw.npcs[i].owner)
     }
 
     fn kick(&mut self, player: u64, reason: &str) {
@@ -772,10 +781,12 @@ pub(super) fn spawn_control(backend: std::sync::Weak<ClusterBackend>) -> Option<
                     appearance_store: config.appearance_store,
                     resources_dir: config.resources,
                     resource_data_dir: config.resource_data,
+                    hot_reload: config.hot_reload,
                     pvp: config.pvp,
                     looks_by_interest: true,
                     audit_log: config.audit_log,
                     map: config.map,
+                    multimap: config.multimap,
                 });
                 let mut world = ClusterWorld(shared.clone());
                 let outs = ext.start_resources(&mut world);
@@ -885,6 +896,12 @@ impl Realm for ClusterRealm {
             ClusterWorld(now.0).admin_set_allowlist(on);
         }
     }
+    fn set_paused(&self, why: &str) {
+        if let Some(now) = self.now() {
+            now.0.control.change_policy(|policy| policy.paused = why.to_string());
+            now.0.push_policy();
+        }
+    }
     fn spawn_vehicle(&self, model: u64, at: ProtoVec3) -> Option<crate::protocol::VehicleSnapshot> {
         self.now()?.0.spawn_vehicle_at(at, ZoneOrder::SpawnVehicle { model, position: at })
     }
@@ -970,6 +987,7 @@ impl ClusterNow {
         {
             let policy = self.0.control.policy.lock();
             out.allowlist_only = policy.allowlist_only;
+            out.paused = policy.paused.clone();
             out.allowed = policy.allowed.len();
             out.blocked = policy.blocked.len();
         }

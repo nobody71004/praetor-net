@@ -101,6 +101,12 @@ enum Command {
         #[arg(long, default_value = "keys")]
         out: PathBuf,
     },
+    /// Make a map package of a map from another game or program, and look at packages: `maps help` says more.
+    #[command(disable_help_flag = true)]
+    Maps {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        words: Vec<String>,
+    },
     /// Serve the shard rendezvous registry (register, heartbeat, lookup).
     Rendezvous {
         #[arg(long, default_value = "127.0.0.1")]
@@ -337,6 +343,10 @@ struct ServeArgs {
     no_pvp: bool,
     #[command(flatten)]
     map: crate::extensions::mapkit::MapArgs,
+    #[command(flatten)]
+    multimap: crate::extensions::multimap::MultimapArgs,
+    #[command(flatten)]
+    hot_reload: crate::extensions::hotreload::HotReloadArgs,
     /// Comma-separated names that get admin menus. Never taken from a client.
     #[arg(long, default_value = "")]
     admins: String,
@@ -436,6 +446,10 @@ struct ServeArgs {
 }
 
 fn main() -> Result<()> {
+    // What the program `multimap` does. It speaks for itself, and needs nothing of a server.
+    if std::env::args().nth(1).is_some_and(|word| word == "maps") {
+        std::process::exit(multimap::main(std::env::args().skip(2).collect()));
+    }
     // Standard output keeps the log and the status lines, written by a thread of their own.
     let lines = lines::start();
     tracing_subscriber::fmt()
@@ -453,6 +467,7 @@ fn main() -> Result<()> {
 
 fn command(cli: Cli) -> Result<()> {
     match cli.command {
+        Command::Maps { words } => std::process::exit(multimap::main(words)),
         Command::Keygen { out } => {
             let (public, secret) = crypto::keygen(&out)?;
             println!("public: {}", public.display());
@@ -961,6 +976,7 @@ fn run(mut args: ServeArgs) -> Result<()> {
             audit_path: args.audit_log.clone(),
             server_name: args.name.clone(),
             owners,
+            places: args.sessions,
         };
         admin::start(
             core.clone(),
@@ -1031,10 +1047,12 @@ fn run(mut args: ServeArgs) -> Result<()> {
                         appearance_store: Some(args.appearance_store.clone()),
                         resources_dir: Some(args.resources.clone()),
                         resource_data_dir: Some(args.resource_data.clone()),
+                        hot_reload: !args.hot_reload.no_hot_reload,
                         pvp: !args.no_pvp,
                         looks_by_interest: false,
                         audit_log: Some(args.audit_log.clone()),
                         map: args.map.clone().into(),
+                        multimap: args.multimap.config(&args.bind, args.port, true),
                     })
                     .with_moderation(&args.moderation)
                     .map_err(|error| anyhow::anyhow!(error))?;

@@ -22,6 +22,8 @@ struct FakeWorld {
     next_vehicle: u64,
     /// The vehicle a player sits in.
     aboard: BTreeMap<u64, u64>,
+    /// Whose game runs which of the people and cars of the city.
+    npcs: BTreeMap<u32, u64>,
     held: WorldHold,
     expected: Vec<(u64, Vec3)>,
 }
@@ -101,6 +103,9 @@ impl World for FakeWorld {
     fn vehicle_moved(&mut self, player: u64, moved: &EmptyMove) -> Result<(), &'static str> {
         self.moved.push((player, *moved));
         Ok(())
+    }
+    fn npc_owner(&self, id: u32) -> Option<u64> {
+        self.npcs.get(&id).copied()
     }
     fn admin_server_name(&self) -> String {
         "Fake Server".into()
@@ -511,6 +516,21 @@ fn resources_run_commands_filter_chat_talk_to_clients_and_ship_client_scripts() 
         assert!(ext.on_message(&mut world, 2, &moved(bad)).0, "{bad}");
     }
     assert_eq!(world.moved.len(), 1);
+    // Why a driver is out of his car is written down, and nothing else comes of it.
+    let out_of = |payload: &str| ClientMessage::ScriptEvent { name: DRIVER_OUT_EVENT.into(), payload: payload.into() };
+    let rejected = ext.stats.script_events_rejected;
+    let good = "[true,19.3,\"the car burns\",41,1726.8,767.2,2.9,12.5,0,867,0,0,2,\"fire ragdoll\",\"cause 1B0E2F4C by himself\"]";
+    let (handled, out) = ext.on_message(&mut world, 2, &out_of(good));
+    assert!(handled && out.is_empty());
+    assert_eq!(ext.stats.script_events_rejected, rejected);
+    for bad in ["[]", "[1,19.3]", "nonsense", &good.replace("19.3", "null"), &good.replace("the car burns", &"x".repeat(500))] {
+        assert!(ext.on_message(&mut world, 2, &out_of(bad)).0, "{bad}");
+    }
+    assert_eq!(ext.stats.script_events_rejected, rejected + 5);
+    ext.on_message(&mut world, 2, &out_of(good));
+    assert_eq!(ext.stats.script_events_rejected, rejected + 5);
+    ext.on_message(&mut world, 2, &out_of(good));
+    assert_eq!(ext.stats.script_events_rejected, rejected + 6, "six at once are enough");
     assert_eq!(ext.stats.script_events_in, seen);
     ext.stats.script_events_rejected = 0;
 
@@ -863,6 +883,61 @@ fn a_car_looks_the_same_for_everybody() {
     assert_eq!(ext.cars.known(), 2);
 }
 
+/// The game that runs somebody of the city says what he looks like and what
+/// has happened to his car; every game that shows a copy hears it, at once and
+/// when it changes, and nobody else can say it.
+#[test]
+fn the_city_looks_the_same_for_everybody() {
+    use npcabout::{NPC_ABOUT_EVENT, NPC_WHO_EVENT};
+    let mut world = FakeWorld::with(&[(1, "Owner", false, 0.0), (2, "Friend", false, 5.0), (3, "Late", false, 9.0)]);
+    world.npcs.extend([(7, 1), (8, 1), (9, 2)]);
+    let mut ext = Extensions::new(ExtConfig::default());
+    for (id, name) in [(1, "Owner"), (2, "Friend"), (3, "Late")] {
+        ext.on_join(&mut world, id, name);
+    }
+    let mut say = |world: &mut FakeWorld, player: u64, name: &str, payload: &str| {
+        let (handled, outs) = ext.on_message(world, player, &ClientMessage::ScriptEvent { name: name.into(), payload: payload.into() });
+        assert!(handled);
+        script_events(&outs)
+    };
+    let to = |player: u64, payload: &str| (player, NPC_ABOUT_EVENT.to_string(), payload.to_string());
+    // A copy is there before anything was said about the real one.
+    assert_eq!(say(&mut world, 2, NPC_WHO_EVENT, "[7,8]"), vec![to(2, "[7,\"\",0,0]"), to(2, "[8,\"\",0,0]")]);
+    let man = "[7,\"L5D4BA9DE\",0,0]";
+    assert_eq!(say(&mut world, 1, NPC_ABOUT_EVENT, man), vec![to(2, man)]);
+    assert!(say(&mut world, 1, NPC_ABOUT_EVENT, man).is_empty(), "the same again is no news");
+    let car = "[8,\"A547B790:06540D01:AAADgvwA\",0,0]";
+    assert_eq!(say(&mut world, 1, NPC_ABOUT_EVENT, car), vec![to(2, car)]);
+    // Somebody shoots at it. What it looks like stays known when the game cannot say it at the moment.
+    let shot = "[8,\"A547B790:06540D01:AAADgvwA\",2148532227,0]";
+    assert_eq!(say(&mut world, 1, NPC_ABOUT_EVENT, "[8,\"\",2148532227,0]"), vec![to(2, shot)]);
+    assert_eq!(say(&mut world, 3, NPC_WHO_EVENT, "[8]"), vec![to(3, shot)]);
+    // He lights a cigarette, and that is news too.
+    let smoker = "[7,\"L5D4BA9DE\",0,2902334117]";
+    assert_eq!(say(&mut world, 1, NPC_ABOUT_EVENT, smoker), vec![to(2, smoker)]);
+    // He sits down, and the others hear on which bench; when he gets up there is no bench any more.
+    let sits = "[7,\"L5D4BA9DE\",0,1214770627,[-32285,4561,-340,1571]]";
+    assert_eq!(say(&mut world, 1, NPC_ABOUT_EVENT, sits), vec![to(2, sits)]);
+    assert!(say(&mut world, 1, NPC_ABOUT_EVENT, sits).is_empty());
+    assert_eq!(say(&mut world, 1, NPC_ABOUT_EVENT, "[7,\"\",0,0,[-32285,4561,-340,1571]]"), vec![to(2, man)]);
+    // Only the game that runs him says it.
+    assert!(say(&mut world, 3, NPC_ABOUT_EVENT, "[7,\"L00000001\",0,0]").is_empty());
+    world.npcs.insert(7, 2);
+    assert!(say(&mut world, 1, NPC_ABOUT_EVENT, "[7,\"L00000001\",0,0]").is_empty(), "he runs elsewhere by now");
+    // To the one who says it nothing goes back.
+    assert!(say(&mut world, 2, NPC_ABOUT_EVENT, "[7,\"L00000002\",0,0]").is_empty());
+    for bad in ["[7,\"L0000001\",0,0]", "[7,\"l00000001\",0,0]", "[7,\"red\",0,0]", "[0,\"L00000001\",0,0]", "[7,\"L00000001\"]", "[7,\"L00000001\",-1,0]", "[7,\"L00000001\",0]", "[]", "[7,\"L00000001\",0,5,[1,2,3]]", "[7,\"L00000001\",0,5,[1,2,3,4000000000]]", "[7,\"L00000001\",0,5,[1,2,3,300000000]]", "[7,\"L00000001\",0,5,\"there\"]"] {
+        assert!(say(&mut world, 2, NPC_ABOUT_EVENT, bad).is_empty(), "{bad}");
+        assert!(say(&mut world, 2, NPC_WHO_EVENT, bad).is_empty(), "{bad}");
+    }
+    // His game is a moment ahead of the server, which has not heard of this one yet.
+    assert!(say(&mut world, 1, NPC_ABOUT_EVENT, "[10,\"L00000003\",0,0]").is_empty());
+    assert_eq!(say(&mut world, 3, NPC_WHO_EVENT, "[10]"), vec![to(3, "[10,\"\",0,0]")]);
+    world.npcs.insert(10, 1);
+    assert_eq!(script_events(&ext.tick(&mut world)), vec![to(3, "[10,\"L00000003\",0,0]")]);
+    assert_eq!(ext.npcs.known(), 3);
+}
+
 /// However many resources there are, the menu sees every one: page after page.
 #[test]
 fn the_menu_sees_every_resource() {
@@ -1048,4 +1123,182 @@ fn a_server_script_marks_the_map_and_hears_the_players() {
         tick_until(&mut ext, &mut world, |outs| has(outs, 4, "del").is_some());
         assert_eq!(ext.stats.map.markers, 0);
     }
+}
+
+/// Ticks until somebody is told something about a hot reload, five seconds at most: what the admin reads, and everything that went out.
+fn reloaded(ext: &mut Extensions, world: &mut FakeWorld) -> (String, Vec<Out>) {
+    let end = Instant::now() + Duration::from_secs(5);
+    let mut all = Vec::new();
+    while Instant::now() < end {
+        all.extend(ext.tick(world));
+        let told: Vec<(Option<u64>, String)> = all
+            .iter()
+            .filter_map(|o| match o {
+                Out::To(id, ServerMessage::Event(WorldEvent::Chat { name, text, .. })) if name == "Hot reload" => Some((Some(*id), text.clone())),
+                Out::All(ServerMessage::Event(WorldEvent::Chat { name, text, .. })) if name == "Hot reload" => Some((None, text.clone())),
+                _ => None,
+            })
+            .collect();
+        if let [(whom, text)] = &told[..] {
+            assert_eq!(*whom, Some(1), "only the admin hears of it");
+            return (text.clone(), all);
+        }
+        assert!(told.len() < 2, "{told:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    (String::new(), all)
+}
+/// Nothing happens for a second.
+fn quiet(ext: &mut Extensions, world: &mut FakeWorld) -> bool {
+    let end = Instant::now() + Duration::from_millis(1300);
+    while Instant::now() < end {
+        if !ext.tick(world).is_empty() {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    true
+}
+fn says(ext: &mut Extensions, world: &mut FakeWorld, line: &str) -> String {
+    let (_, out) = ext.on_message(world, 2, &ClientMessage::Event(ClientEvent::Chat { text: line.into() }));
+    chat_texts(&out).into_iter().map(|t| t.1).collect::<Vec<_>>().join(" | ")
+}
+fn sent(out: &[Out]) -> Vec<(String, Vec<String>)> {
+    out.iter()
+        .filter_map(|o| match o {
+            Out::All(ServerMessage::ResourceStart { name, files, .. }) => Some((name.clone(), files.iter().map(|f| f.0.clone()).collect())),
+            Out::All(ServerMessage::ResourceStop { name }) => Some((name.clone(), Vec::new())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn hot_reload_a_saved_script_runs_and_a_mistake_in_one_does_not() {
+    let dir = temp_dir("hot");
+    let resources = dir.join("resources");
+    let counts = |word: &str| format!("local n = 0\nregisterCommand(\"{}\", function(source)\n  n = n + 1\n  sendChat(source, \"{word} \" .. n)\nend)\n", if word == "other" { "other" } else { "say" });
+    let manifest = r#"{"server_scripts": ["server.lua"], "client_scripts": ["hud.js"]}"#;
+    write_resource(&resources, "demo", &[("server.lua", &counts("one")), ("hud.js", "onTick(() => {});")], manifest);
+    write_resource(&resources, "other", &[("server.lua", &counts("other"))], r#"{"server_scripts": ["server.lua"]}"#);
+    let mut world = FakeWorld::with(&[(1, "Alpha", true, 0.0), (2, "Beta", false, 3.0)]);
+    let mut ext = Extensions::new(ExtConfig { resources_dir: Some(resources.clone()), hot_reload: true, ..Default::default() });
+    ext.start_resources(&mut world);
+    assert_eq!((says(&mut ext, &mut world, "/say"), says(&mut ext, &mut world, "/other")), ("one 1".into(), "other 1".into()));
+    let demo = resources.join("demo");
+    let write = |file: &str, text: &str| fs::write(demo.join(file), text).unwrap();
+
+    // The server's part: it starts again, and the games get the client scripts again as well.
+    write("server.lua", &counts("two"));
+    let (text, out) = reloaded(&mut ext, &mut world);
+    assert!(text.starts_with("demo: server.lua: started again ("), "{text}");
+    assert_eq!(sent(&out), vec![("demo".to_string(), vec![]), ("demo".to_string(), vec!["hud.js".to_string()])]);
+    assert_eq!((says(&mut ext, &mut world, "/say"), says(&mut ext, &mut world, "/other")), ("two 1".into(), "other 2".into()), "the other one was left alone");
+
+    // A mistake changes nothing: what runs goes on, with what it knows.
+    write("server.lua", "registerCommand(\"say\", function(source)\n  sendChat(source, \"three\"\nend)\n");
+    let (text, out) = reloaded(&mut ext, &mut world);
+    assert_eq!(text, "demo: server.lua:3: ')' expected (to close '(' at line 2) near 'end'; the one from before goes on");
+    assert!(sent(&out).is_empty());
+    assert_eq!(says(&mut ext, &mut world, "/say"), "two 2");
+    write("hud.js", "onTick(() => { drawText('a', 0.5 });");
+    let (text, out) = reloaded(&mut ext, &mut world);
+    assert!(text.starts_with("demo: server.lua:3: "), "both have one now, and the first is told: {text}");
+    assert!(sent(&out).is_empty());
+    write("server.lua", &counts("two"));
+    let (text, out) = reloaded(&mut ext, &mut world);
+    assert!(text.starts_with("demo: hud.js: SyntaxError: ") && text.ends_with(" at line 1, col 34; the one from before goes on"), "{text}");
+    assert!(sent(&out).is_empty());
+
+    // Only the games' part is another one: the server's goes on.
+    write("hud.js", "onTick(() => { drawText('a', 0.5, 0.5); });");
+    let (text, out) = reloaded(&mut ext, &mut world);
+    assert!(text.starts_with("demo: hud.js: the games have it, the server's part goes on ("), "{text}");
+    assert_eq!(sent(&out), vec![("demo".to_string(), vec!["hud.js".to_string()])]);
+    assert_eq!(says(&mut ext, &mut world, "/say"), "two 3");
+    // Whoever joins later gets that one.
+    let join = ext.on_join(&mut world, 2, "Beta");
+    let body: Vec<u8> = join.iter().filter_map(|o| if let Out::To(2, ServerMessage::ResourceChunk { data, .. }) = o { Some(data.clone()) } else { None }).flatten().collect();
+    assert!(String::from_utf8_lossy(&body).contains("0.5, 0.5"));
+
+    // It can be read, but not run: the one from before runs again.
+    write("server.lua", "local nothing = nil\nnothing.more = 1\n");
+    let (text, _) = reloaded(&mut ext, &mut world);
+    assert_eq!(text, "demo: server.lua:2: attempt to index a nil value (local 'nothing'); the one from before runs again");
+    assert_eq!(says(&mut ext, &mut world, "/say"), "two 1");
+    write("server.lua", &counts("four"));
+    assert!(reloaded(&mut ext, &mut world).0.contains("started again"));
+    assert_eq!(says(&mut ext, &mut world, "/say"), "four 1");
+
+    // Saved again as it was, or a file that no list names: nothing.
+    write("server.lua", &counts("four"));
+    write("README.md", "How it works");
+    assert!(quiet(&mut ext, &mut world));
+    assert_eq!(says(&mut ext, &mut world, "/say"), "four 2");
+}
+
+#[test]
+fn hot_reload_folders_come_and_go_and_a_stopped_one_stays_stopped() {
+    let dir = temp_dir("hotfolders");
+    let resources = dir.join("resources");
+    fs::create_dir_all(&resources).unwrap();
+    let mut world = FakeWorld::with(&[(1, "Alpha", true, 0.0), (2, "Beta", false, 3.0)]);
+    let mut ext = Extensions::new(ExtConfig { resources_dir: Some(resources.clone()), hot_reload: true, ..Default::default() });
+    ext.start_resources(&mut world);
+    assert!(ext.resource_names().is_empty());
+    let say = |word: &str| format!("registerCommand('say', function(source) sendChat(source, '{word}') end)");
+
+    // A new folder. What its list names is not all there yet: the one who copies it is told, and with the last file it starts.
+    write_resource(&resources, "fresh", &[("a.lua", &say("a"))], r#"{"server_scripts": ["a.lua", "b.lua"]}"#);
+    let (text, _) = reloaded(&mut ext, &mut world);
+    assert!(text.starts_with("fresh: b.lua: "), "{text}");
+    fs::write(resources.join("fresh/b.lua"), say("b")).unwrap();
+    assert_eq!(reloaded(&mut ext, &mut world).0, "fresh: is new here: started");
+    assert_eq!((ext.resource_names(), says(&mut ext, &mut world, "/say")), (vec!["fresh".to_string()], "b".to_string()));
+
+    // Another list, then one that cannot be read.
+    fs::write(resources.join("fresh/resource.json"), r#"{"server_scripts": ["b.lua", "a.lua"]}"#).unwrap();
+    assert!(reloaded(&mut ext, &mut world).0.starts_with("fresh: resource.json: started again"));
+    assert_eq!(says(&mut ext, &mut world, "/say"), "a");
+    fs::write(resources.join("fresh/resource.json"), r#"{"server_scripts": ["b.lua", "#).unwrap();
+    let (text, _) = reloaded(&mut ext, &mut world);
+    assert_eq!(text, "fresh: resource.json: EOF while parsing a value at line 1 column 29; the one from before goes on");
+    fs::write(resources.join("fresh/resource.json"), r#"{"server_scripts": ["a.lua"], "description": "one"}"#).unwrap();
+    assert!(reloaded(&mut ext, &mut world).0.starts_with("fresh: b.lua: started again"));
+
+    // An admin stops it: a change does not start it, he does.
+    let admin = |ext: &mut Extensions, world: &mut FakeWorld, line: &str| ext.on_message(world, 1, &ClientMessage::Event(ClientEvent::Chat { text: line.into() }));
+    admin(&mut ext, &mut world, "/stop fresh");
+    fs::write(resources.join("fresh/a.lua"), say("c")).unwrap();
+    let end = Instant::now() + Duration::from_millis(1300);
+    while Instant::now() < end {
+        ext.tick(&mut world);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(ext.resource_names().is_empty());
+    admin(&mut ext, &mut world, "/start fresh");
+    assert_eq!(says(&mut ext, &mut world, "/say"), "c");
+    fs::write(resources.join("fresh/a.lua"), say("d")).unwrap();
+    assert!(reloaded(&mut ext, &mut world).0.contains("started again"));
+    assert_eq!(says(&mut ext, &mut world, "/say"), "d");
+
+    // The folder is taken out of the way.
+    fs::rename(resources.join("fresh"), resources.join("_fresh")).unwrap();
+    assert_eq!(reloaded(&mut ext, &mut world).0, "fresh: is no longer in the folder: stopped");
+    assert!(ext.resource_names().is_empty());
+}
+
+#[test]
+fn without_hot_reload_a_saved_script_waits_for_an_admin() {
+    let dir = temp_dir("cold");
+    let resources = dir.join("resources");
+    write_resource(&resources, "demo", &[("a.lua", "registerCommand('say', function(s) sendChat(s, 'old') end)")], r#"{"server_scripts": ["a.lua"]}"#);
+    let mut world = FakeWorld::with(&[(1, "Alpha", true, 0.0), (2, "Beta", false, 3.0)]);
+    let mut ext = Extensions::new(ExtConfig { resources_dir: Some(resources.clone()), ..Default::default() });
+    ext.start_resources(&mut world);
+    fs::write(resources.join("demo/a.lua"), "registerCommand('say', function(s) sendChat(s, 'new') end)").unwrap();
+    assert!(quiet(&mut ext, &mut world));
+    assert_eq!(says(&mut ext, &mut world, "/say"), "old");
+    ext.on_message(&mut world, 1, &ClientMessage::Event(ClientEvent::Chat { text: "/restart demo".into() }));
+    assert_eq!(says(&mut ext, &mut world, "/say"), "new");
 }

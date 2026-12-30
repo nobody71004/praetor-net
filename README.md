@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <em>Public preview · version 0.5.0 · Rust 2021 · AGPL-3.0-or-later</em>
+  <em>Public preview · version 0.6.0 · Rust 2021 · AGPL-3.0-or-later</em>
 </p>
 
 > **pnet — Praetor Net — is the game networking stack of the future. It supports and syncs thousands of game clients effortlessly over raw UDP.**
@@ -682,6 +682,12 @@ See [docs/ZONE_SERVERS.md](docs/ZONE_SERVERS.md).
 | `--handshake-workers` | `8` | Handshake worker threads |
 | `--hs-per-ip` | `32` | Handshakes per IP address and second; loopback addresses are not counted |
 | `--moderation` | `moderation.json` | Bans, blocked names and the allowlist |
+| `--no-hot-reload` | off | Leave resources as they are when their files change, see [Scripts that change while the server runs](#scripts-that-change-while-the-server-runs) |
+| `--maps` | `maps` | Folder of maps that players can go to besides the game's own world, see [Other maps](#other-maps) |
+| `--maps-port` | the UDP port's number | TCP port on which the server gives the maps to the games |
+| `--maps-url` | — | Web address of the maps when another web server gives them out |
+| `--maps-travel` | `all` | Who may go from map to map by the menu: `all`, `admins` or `scripts` |
+| `--maps-begin` | — | The map on which everybody begins |
 | `--accounts-url` | `https://leonidamp.org/api/account` | Account service whose signed tickets count here; `off`: players join by name only |
 | `--require-account` | off | Only let players in who are signed in to their account |
 | `--account-keys` | `account-public-keys.json` | Where the service's public keys are kept for a start without internet |
@@ -695,6 +701,33 @@ See [docs/ZONE_SERVERS.md](docs/ZONE_SERVERS.md).
 | `--region` | `Community` | Registry region label |
 | `--registry-name` | `--name` | Registry display name |
 | `--master-interval` | `30` | Registry heartbeat interval, seconds |
+
+### Other maps
+
+A shard can have more worlds than the game's own. Put a map into the folder `maps` beside the server: a package made by
+[multimap](https://github.com/LeonidaMP/multimap) (`.lmap`), or the map as it came (`.glb`, `.fbx`, `.obj`, `.bsp`, a FiveM resource, an
+Assetto Corsa track, a `.zip`). The server makes a package of it, gives it a place far out in the coordinates of the one world
+that everybody shares, and tells the games about it (`leonida:maps`). A few seconds later whoever plays can go there; nothing is
+started again. The games fetch the pieces around the player over HTTP, in stretches, each checked by its hash. Interest, snapshots, voice and
+hits need nothing extra, because a map is only another place.
+
+```text
+pnet-server serve --maps maps --maps-port 39400          # TCP, beside the game's own UDP port
+pnet-server maps build track.glb -o maps/track.lmap      # the same program as multimap: build, view, info, check
+```
+
+A map that is saved again is made anew while people are on it, and they see the new version as soon as it is there.
+
+Scripts have `maps.list()`, `maps.places(name)`, `maps.go(player, name)` and `maps.place(name, { x, y, z, turn })`, and hear
+`mapEntered`, `mapLeft`, `mapFailed` and `mapsChanged`. What a game needs to show a map is in the headers of `multimap/cpp`.
+
+### Scripts that change while the server runs
+
+Save a script of a resource, and the running shard has it within a second. Only that resource starts again. When nothing but its client
+scripts are others, its part on the server goes on with everything it knows, and only the games load theirs anew. A folder with a
+`resource.json` that appears is started, one that goes away is stopped. The server reads all scripts of a resource before it stops the old
+ones, so a mistake changes nothing: what ran goes on, and the log and the admins on the server are told the file and the line.
+`--no-hot-reload` turns it off.
 
 The handshake limit never counts loopback, so a load test on the server's own
 box works with a public server's setting. A

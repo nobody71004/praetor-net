@@ -34,7 +34,7 @@ const RIGHTS: [(u16, &str, &str, &str); 11] = [
     (rights::JOINS, "joins", "Who may join", "Allowlist mode, allowed names and blocked names."),
     (rights::MONEY, "money", "Money", "Give money to players and take it away."),
     (rights::VEHICLES, "vehicles", "Vehicles", "Spawn and remove vehicles on the server."),
-    (rights::WORLD, "world", "Time and weather", "Change both for everybody."),
+    (rights::WORLD, "world", "World", "Time and weather, and which maps stand in the city."),
     (rights::RESOURCES, "resources", "Resources", "Start, stop and restart the server's scripts."),
     (rights::TOOLS, "tools", "F4 menu in the game", "The admin menu in the game, with Eagle Eye's tools: fly, teleport, spawn."),
     (rights::CONSOLE, "console", "Owners page", "Sign in here with their own account. They see what their rights allow."),
@@ -153,6 +153,7 @@ fn needed(method: &Method, path: &str) -> u16 {
         "players" if path.ends_with("/grant") => rights::MONEY,
         "players" => rights::PLAYERS,
         "joins" => rights::JOINS,
+        "announce" => rights::PLAYERS,
         "economy" => rights::MONEY,
         "world" => rights::WORLD,
         "vehicles" => rights::VEHICLES,
@@ -619,6 +620,7 @@ mod tests {
             self.core.lock().policy().clone()
         }
         fn set_allowlist(&self, _: bool) {}
+        fn set_paused(&self, _: &str) {}
         fn spawn_vehicle(&self, _: u64, _: crate::protocol::Vec3) -> Option<crate::protocol::VehicleSnapshot> {
             None
         }

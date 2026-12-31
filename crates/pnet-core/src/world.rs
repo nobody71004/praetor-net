@@ -242,14 +242,23 @@ impl World {
         state: Option<&PlayerState>,
         now_ms: u64,
     ) -> Result<(), InputRejection> {
+        let extra = state.cloned().unwrap_or_default();
+        // Everything here goes on to the others: a number that is none, or a
+        // look further up than up, must not (`legacy/state.rs` checks the same).
         if !(input.x.is_finite()
             && input.y.is_finite()
             && input.z.is_finite()
-            && input.yaw.is_finite())
+            && input.yaw.is_finite()
+            && input.pitch.is_finite()
+            && extra.health.is_finite()
+            && extra.armor.is_finite())
         {
             return Err(InputRejection::NonFinite);
         }
-        if input.x.abs() > MAX_COORD_M || input.y.abs() > MAX_COORD_M || input.z.abs() > MAX_COORD_M
+        if input.x.abs() > MAX_COORD_M
+            || input.y.abs() > MAX_COORD_M
+            || input.z.abs() > MAX_COORD_M
+            || input.pitch.abs() > 90.0
         {
             return Err(InputRejection::OutOfBounds);
         }
@@ -257,7 +266,6 @@ impl World {
         if slot_usize >= SLOT_COUNT {
             return Err(InputRejection::InvalidSlot);
         }
-        let extra = state.cloned().unwrap_or_default();
         if extra.weapon > MAX_WEAPON_ID {
             return Err(InputRejection::WeaponOutOfRange);
         }
@@ -1188,6 +1196,29 @@ mod tests {
             Err(InputRejection::WeaponOutOfRange)
         );
         assert!(world.get(1).is_none());
+    }
+
+    #[test]
+    fn what_goes_on_to_the_others_is_a_number_and_a_possible_look() {
+        let mut world = World::new();
+        let state = PlayerState::default();
+        let mut set = |seq: u32, pitch: f32, health: f32, armor: f32| {
+            let mut look = input(seq, 0.0, 0.0);
+            look.pitch = pitch;
+            let state = PlayerState { health, armor, ..state.clone() };
+            let told = world.set_input_full_detail(0, "a", &look, Some(&state), 1000 + u64::from(seq));
+            (told, world.get(0).map(|player| player.pitch))
+        };
+        assert_eq!(set(1, 90.0, 100.0, 0.0), (Ok(()), Some(90.0)));
+        assert_eq!(set(2, 90.5, 100.0, 0.0), (Err(InputRejection::OutOfBounds), Some(90.0)));
+        for (pitch, health, armor) in [
+            (f32::NAN, 100.0, 0.0),
+            (0.0, f32::NAN, 0.0),
+            (0.0, 100.0, f32::INFINITY),
+        ] {
+            assert_eq!(set(3, pitch, health, armor), (Err(InputRejection::NonFinite), Some(90.0)));
+        }
+        assert_eq!(set(4, -90.0, 0.0, 100.0), (Ok(()), Some(-90.0)));
     }
 
     #[test]

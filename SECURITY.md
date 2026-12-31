@@ -91,7 +91,9 @@ and [`SECURITY.md`](SECURITY.md) for reporting.
   audience field.
 - Use a firewall; open only the UDP game port.
 - Keep `--hs-per-ip` low on a public address (the default is 32; until 0.1.0
-  it was 100,000).
+  it was 100,000). It is how many handshakes an address may start in a second,
+  and how many it may leave unfinished: each of those holds a place for ten
+  seconds.
 - Zone RPC is encrypted and authenticated, but keep its ports on loopback or a
   private network all the same. Give the peer key to zones only.
 - `moderation.json` holds the bans. A server that finds it damaged does not

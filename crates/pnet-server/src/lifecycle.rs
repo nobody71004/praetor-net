@@ -127,6 +127,10 @@ impl Lifecycle {
         self.changed.notify_all();
     }
 
+    fn ending(&self) -> bool {
+        matches!(self.inner.lock().command, Command::Exit | Command::Restart | Command::Stop)
+    }
+
     fn request_restart(&self) -> bool {
         let mut inner = self.inner.lock();
         if inner.state != State::Running || inner.command != Command::None {
@@ -297,6 +301,11 @@ pub fn state() -> State {
     global().state()
 }
 
+/// This run has been told to end. What breaks off now breaks off because of that, and is no reason for a warning.
+pub fn ending() -> bool {
+    global().ending()
+}
+
 pub fn wait_new_run(before: u64, timeout: Duration) -> bool {
     global().wait_new_run(before, timeout)
 }
@@ -316,7 +325,9 @@ mod tests {
     fn restart_sets_the_shutdown_flag_and_the_next_run_ends_the_wait() {
         let (life, flag) = running();
         let before = life.runs();
+        assert!(!life.ending());
         assert!(life.request_restart());
+        assert!(life.ending());
         assert!(flag.load(Ordering::SeqCst));
         assert!(!life.request_restart(), "a second command waits for the first");
         assert!(life.finish_run(), "a restart runs the shard again at once");
@@ -325,6 +336,7 @@ mod tests {
         let flag = Arc::new(AtomicBool::new(false));
         life.begin_run(flag.clone());
         assert_eq!(life.state(), State::Running);
+        assert!(!life.ending(), "a new run");
         assert!(life.wait_new_run(before, Duration::from_millis(50)));
     }
 

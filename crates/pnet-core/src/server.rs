@@ -163,6 +163,9 @@ pub struct ServerConfig {
     /// New connections it works on at once while its snapshots are late or it
     /// has to leave packets out. Fronts that share a machine share this too.
     pub joins_when_busy: usize,
+    /// How many handshakes one address may start in a second, and how many it
+    /// may have waiting at once. An IPv6 network (/64) is one address. 0 turns
+    /// both off; this machine itself is never limited.
     pub handshakes_per_ip: u32,
     pub seconds: u64,
     pub server_name: String,
@@ -772,6 +775,8 @@ pub struct Server {
     metrics: Option<Arc<crate::metrics::Metrics>>,
     backend_tick: u64,
     pending: HashMap<SocketAddr, Pending>,
+    /// How many of `pending` each address has waiting (`one_machine`).
+    pending_from: HashMap<IpAddr, u32>,
     recent: HashMap<SocketAddr, (u32, u64)>,
     jobs: crossbeam_channel::Sender<Job>,
     results: crossbeam_channel::Receiver<JobResult>,
@@ -1063,6 +1068,7 @@ impl Server {
             metrics,
             backend_tick: 0,
             pending: HashMap::new(),
+            pending_from: HashMap::new(),
             recent: HashMap::new(),
             jobs: job_tx,
             results: result_rx,
@@ -2836,7 +2842,7 @@ impl Server {
         }
         // Charge every new attempt to the per-IP budget before the token
         // check, so forged tokens cannot bypass admission control.
-        if !self.allow_ip(addr.ip(), now) {
+        if !self.may_wait(addr.ip()) || !self.allow_ip(addr.ip(), now) {
             self.counters.rate_limited += 1;
             return;
         }
@@ -2872,6 +2878,11 @@ impl Server {
     /// Reserve a slot and queue the ML-KEM job. Call only after a valid token
     /// check, or on an open server, so a bad token never owns a slot.
     fn begin_handshake(&mut self, addr: SocketAddr, init: Vec<u8>, now: u64) {
+        // Several tokens of one address can be in the check at once.
+        if !self.may_wait(addr.ip()) {
+            self.counters.rate_limited += 1;
+            return;
+        }
         let Some(slot) = self.alloc_slot() else {
             self.counters.handshake_failures += 1;
             return;
@@ -2890,17 +2901,39 @@ impl Server {
             self.release_slot(slot);
             return;
         }
-        self.pending.insert(
-            addr,
-            Pending {
-                slot,
-                conn,
-                accept: None,
-                handshake: None,
-                created_ms: now,
-                bad_confirms: 0,
-            },
-        );
+        let waiting = Pending {
+            slot,
+            conn,
+            accept: None,
+            handshake: None,
+            created_ms: now,
+            bad_confirms: 0,
+        };
+        if self.pending.insert(addr, waiting).is_none() {
+            *self.pending_from.entry(one_machine(addr.ip())).or_insert(0) += 1;
+        }
+    }
+
+    /// Takes a waiting handshake out, and off its address's count.
+    fn take_pending(&mut self, addr: &SocketAddr) -> Option<Pending> {
+        let pending = self.pending.remove(addr)?;
+        let machine = one_machine(addr.ip());
+        if let Some(count) = self.pending_from.get_mut(&machine) {
+            *count -= 1;
+            if *count == 0 {
+                self.pending_from.remove(&machine);
+            }
+        }
+        Some(pending)
+    }
+
+    /// Whether this address may have one more handshake waiting. One that
+    /// nobody finishes keeps its slot for `PENDING_TTL_MS`, so the rate alone
+    /// let a single address hold ten seconds' worth of slots.
+    fn may_wait(&self, ip: IpAddr) -> bool {
+        self.cfg.handshakes_per_ip == 0
+            || ip.is_loopback()
+            || self.pending_from.get(&one_machine(ip)).copied().unwrap_or(0) < self.cfg.handshakes_per_ip
     }
 
     fn drain_verify_results(&mut self, now: u64) {
@@ -2960,8 +2993,10 @@ impl Server {
             )
         };
         if !handshake_ready {
-            let pending = self.pending.remove(&addr).expect("checked above");
-            self.release_slot(pending.slot);
+            // Nobody has the accept yet, so this confirm is a leftover of an
+            // earlier handshake or a guess at somebody's address. Ending the
+            // handshake here let either throw a player out of his join.
+            self.counters.handshake_failures += 1;
             return;
         }
         if !confirm_ok {
@@ -2975,12 +3010,12 @@ impl Server {
                 give_up = pending.bad_confirms >= 3;
             }
             if give_up {
-                let pending = self.pending.remove(&addr).expect("still pending");
+                let pending = self.take_pending(&addr).expect("still pending");
                 self.release_slot(pending.slot);
             }
             return;
         }
-        let pending = self.pending.remove(&addr).expect("checked above");
+        let pending = self.take_pending(&addr).expect("checked above");
         let handshake = pending.handshake.expect("checked above");
         let mut session = Session::new(
             pending.conn,
@@ -3031,7 +3066,7 @@ impl Server {
                     pending.handshake = Some(handshake);
                 }
                 None => {
-                    self.pending.remove(&result.addr);
+                    self.take_pending(&result.addr);
                     self.release_slot(result.slot);
                     self.counters.handshake_failures += 1;
                 }
@@ -3370,7 +3405,7 @@ impl Server {
             .map(|(addr, _)| *addr)
             .collect();
         for addr in expired {
-            if let Some(pending) = self.pending.remove(&addr) {
+            if let Some(pending) = self.take_pending(&addr) {
                 self.release_slot(pending.slot);
             }
         }
@@ -3493,7 +3528,7 @@ impl Server {
         if self.cfg.handshakes_per_ip == 0 || ip.is_loopback() {
             return true;
         }
-        let entry = self.ip_rate.entry(ip).or_insert((now, 0));
+        let entry = self.ip_rate.entry(one_machine(ip)).or_insert((now, 0));
         if now.saturating_sub(entry.0) >= 1000 {
             *entry = (now, 0);
         }
@@ -4199,6 +4234,15 @@ fn random_nonce() -> [u8; 16] {
     out
 }
 
+/// The address a machine is counted by: its own, and for IPv6 its network,
+/// because one machine has a whole /64 to itself.
+fn one_machine(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(ip) => IpAddr::V6((u128::from(ip) >> 64 << 64).into()),
+        v4 => v4,
+    }
+}
+
 fn random_salt() -> u32 {
     loop {
         let mut bytes = [0u8; 4];
@@ -4535,6 +4579,108 @@ mod tests {
         assert_eq!(report.handshakes, 0);
         assert_eq!(report.sessions_peak, 0);
         assert_eq!(report.handshake_rate_limited, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A server that does not run: the test hands it the packets.
+    fn server_by_hand(tag: &str, handshakes_per_ip: u32) -> (Server, Vec<u8>, PathBuf) {
+        use crate::crypto;
+        let dir = std::env::temp_dir().join(format!("pnet-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (public, secret) = crypto::keygen(&dir).unwrap();
+        let cfg = ServerConfig {
+            bind: "127.0.0.1".into(),
+            port: 0,
+            max_sessions: 256,
+            quiet: true,
+            cookie_secret: Some([11u8; 32]),
+            handshakes_per_ip,
+            ..Default::default()
+        };
+        let server = Server::new(cfg, crypto::load_secret(&secret).unwrap()).unwrap();
+        (server, crypto::load_public(&public).unwrap(), dir)
+    }
+
+    /// The first packet of a player who has answered the server's challenge.
+    fn first_packet(server: &Server, public: &[u8], from: SocketAddr, now: u64) -> crate::crypto::ClientHandshake {
+        use crate::crypto;
+        let mut client = crypto::client_init(public, "A").unwrap();
+        let now_unix = (server.unix_start_ms + now) / 1000;
+        client.set_cookie(crypto::cookie_for(&server.cookie_secret, from, now_unix));
+        client
+    }
+
+    #[test]
+    fn one_address_has_only_so_many_handshakes_waiting() {
+        let (mut server, public, dir) = server_by_hand("waiting", 4);
+        let slots = server.free.len();
+        let arrive = |server: &mut Server, from: &str, now: u64| {
+            let from: SocketAddr = from.parse().unwrap();
+            let client = first_packet(server, &public, from, now);
+            server.on_init(client.init(), from, now);
+        };
+        // Four a second may begin. Nobody finishes any of them, so the ones of
+        // the first second are all this address gets.
+        for second in 0..3 {
+            for port in 0..6 {
+                arrive(&mut server, &format!("203.0.113.4:{}", 1000 + second * 10 + port), second * 1000);
+            }
+        }
+        assert_eq!(server.pending.len(), 4);
+        assert_eq!(server.counters.rate_limited, 14);
+        // The next one's place is not taken by that.
+        arrive(&mut server, "203.0.113.5:1000", 3000);
+        assert_eq!(server.pending.len(), 5);
+        // One IPv6 network is one address.
+        for host in 0..6 {
+            arrive(&mut server, &format!("[2001:db8:1:2::{host:x}]:1000"), 4000);
+        }
+        assert_eq!(server.pending.len(), 9);
+        arrive(&mut server, "[2001:db8:1:3::1]:1000", 4000);
+        assert_eq!(server.pending.len(), 10);
+        // Sixty bots on the server's own machine are no flood.
+        for port in 0..60 {
+            arrive(&mut server, &format!("127.0.0.1:{}", 2000 + port), 5000);
+        }
+        assert_eq!(server.pending.len(), 70);
+        // What nobody finished ends, gives its slot back, and makes room.
+        server.housekeeping(5000 + PENDING_TTL_MS + 1);
+        assert!(server.pending.is_empty() && server.pending_from.is_empty());
+        assert_eq!(server.free.len(), slots);
+        arrive(&mut server, "203.0.113.4:1000", 5000 + PENDING_TTL_MS + 2);
+        assert_eq!(server.pending.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_confirm_that_comes_too_early_ends_nobodys_handshake() {
+        use crate::crypto;
+        let (mut server, public, dir) = server_by_hand("early-confirm", 32);
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+        let from = socket.local_addr().unwrap();
+        let client = first_packet(&server, &public, from, 0);
+        server.on_init(client.init(), from, 0);
+        assert_eq!(server.pending.len(), 1);
+        // Before the server has answered: somebody who guessed the address, or
+        // what is left of the player's last try.
+        for _ in 0..5 {
+            server.on_confirm(&[0u8; 48], from, 1);
+        }
+        assert_eq!(server.pending.len(), 1);
+        assert_eq!(server.counters.handshake_failures, 5);
+        // The player gets his answer and is in.
+        let mut accept = [0u8; 2048];
+        let size = (0..500)
+            .find_map(|_| {
+                server.drain_results(2);
+                socket.recv(&mut accept).ok()
+            })
+            .expect("the server answers");
+        let (_, confirm, _) = crypto::client_finish(&client, &accept[..size]).unwrap();
+        server.on_confirm(&confirm, from, 3);
+        assert_eq!(server.live_sessions, 1);
+        assert!(server.pending.is_empty() && server.pending_from.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

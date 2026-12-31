@@ -274,7 +274,7 @@ struct ServeArgs {
     /// starts the server and must not leave it behind, like the launcher.
     #[arg(long)]
     stop_with_input: bool,
-    #[arg(long, default_value = "Praetor Official", allow_hyphen_values = true)]
+    #[arg(long, default_value = "Praetor Server", allow_hyphen_values = true)]
     name: String,
     #[arg(long)]
     report: Option<PathBuf>,

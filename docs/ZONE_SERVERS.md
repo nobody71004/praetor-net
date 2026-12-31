@@ -608,7 +608,7 @@ gateway takes the client-facing options of `serve`, with the same meaning:
 | `--vehicle-radius`, `--vehicles` | serve's | Vehicle interest radius and cap |
 | `--legacy-entities`, `--legacy-vehicles` | `--entities`, `--vehicles` | Cap in one protocol 9 snapshot (a real game client through the bridge), so a viewer can see a bigger crowd than the protocol 10 load bots |
 | `--snap-threads`, `--handshake-workers` | `8`, `8` | Threads for snapshots per front; threads for handshakes (with several fronts twice this number for all of them, at least two each) |
-| `--hs-per-ip` | `32` | Handshakes per IP address and second (loopback is not counted) |
+| `--hs-per-ip` | `32` | Handshakes that one IP address may start in a second, and have waiting at once; an IPv6 /64 counts as one address, loopback is not counted, `0` is no limit |
 | `--join-public-key`, `--allow-open` | none | A non-loopback bind needs signed join tokens or an explicit `--allow-open` |
 | `--master-url`, `--master-token`, `--master-official-token`, `--master-interval` | off | Registry heartbeat, as `serve` (tokens also from the environment) |
 | `--public-address`, `--region`, `--registry-name`, `--registry-version` | detected, `Community`, `--name`, crate version | What the registry shows |

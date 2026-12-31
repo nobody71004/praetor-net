@@ -167,6 +167,16 @@ impl McpServer {
                     )
                     .map_err(|error| error.to_string())
             }
+            "pnet_unban" => {
+                let name = required_name(arguments)?;
+                self.require_write()?;
+                self.admin
+                    .post(
+                        "/v1/joins/lift",
+                        json!({"name": name, "reason": optional_reason(arguments)}),
+                    )
+                    .map_err(|error| error.to_string())
+            }
             "pnet_maintenance" => self.maintenance(arguments),
             "pnet_joins_pause" => {
                 let on = arguments
@@ -675,6 +685,14 @@ fn tool_definitions(read_only: bool) -> Value {
             }), json!(["name"])),
         },
         {
+            "name": "pnet_unban",
+            "description": "Lift a ban or a block by name. It also takes the name off the allow list. pnet_join_policy shows the names.",
+            "inputSchema": object_schema(json!({
+                "name": {"type": "string", "minLength": 1, "maxLength": 24},
+                "reason": {"type": "string", "maxLength": 200}
+            }), json!(["name"])),
+        },
+        {
             "name": "pnet_maintenance",
             "description": "Enable or disable allowlist-only joining. Existing sessions are not kicked; this locks new joins during maintenance.",
             "inputSchema": object_schema(json!({
@@ -808,6 +826,7 @@ fn tool_definitions(read_only: bool) -> Value {
                     | "pnet_ban"
                     | "pnet_allow"
                     | "pnet_block"
+                    | "pnet_unban"
                     | "pnet_maintenance"
                     | "pnet_joins_pause"
                     | "pnet_announce"
@@ -869,6 +888,7 @@ mod tests {
             "pnet_ban",
             "pnet_allow",
             "pnet_block",
+            "pnet_unban",
             "pnet_maintenance",
             "pnet_joins_pause",
             "pnet_announce",
@@ -912,6 +932,7 @@ mod tests {
             "pnet_ban",
             "pnet_allow",
             "pnet_block",
+            "pnet_unban",
             "pnet_maintenance",
             "pnet_joins_pause",
             "pnet_announce",

@@ -19,7 +19,7 @@
 </p>
 
 <p align="center">
-  <em>Version 0.6.1 · Rust · AGPL-3.0-or-later · public preview</em>
+  <em>Version 0.6.2 · Rust · AGPL-3.0-or-later · public preview</em>
 </p>
 
 pnet is a library and a server in one repository.
@@ -224,7 +224,7 @@ The whole program is [`examples/join.rs`](crates/pnet-core/examples/join.rs). Wi
 
 ```bash
 cargo run --release --example join -- 127.0.0.1:39400 keys/server.pub
-# on Praetor Official as player 5043322781
+# on Praetor Server as player 5043322781
 # 129 players here: bot-25, bot-50, bot-26, bot-27, bot-51 ...
 ```
 

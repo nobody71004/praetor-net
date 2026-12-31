@@ -148,6 +148,7 @@ server.
 | `pnet_ban` | write | Disconnect and block one player by numeric id. |
 | `pnet_allow` | write | Allow a player name through the join policy. |
 | `pnet_block` | write | Block a player name and disconnect matching sessions. |
+| `pnet_unban` | write | Lift a ban or a block by name; it also takes the name off the allow list. |
 | `pnet_maintenance` | write | Enable or disable allowlist-only joining. Existing sessions stay online. |
 | `pnet_joins_pause` | write | Nobody new gets in for now, with a reason they can read. Whoever is on stays, admins get in, and the next restart opens the door again. |
 | `pnet_announce` | write | One line from the server to every player. |
@@ -172,7 +173,7 @@ Typical guard-first flow:
 2. `pnet_net_guard` returns `status: ok`, `attention` or `critical` and a
    `findings` list.
 3. Inspect `pnet_players`, `pnet_vehicles` or `pnet_audit_tail` before acting.
-4. Use `pnet_kick`, `pnet_ban`, `pnet_allow` or `pnet_block` only for a named
+4. Use `pnet_kick`, `pnet_ban`, `pnet_allow`, `pnet_block` or `pnet_unban` only for a named
    player id or name, with a reason.
 5. Use `pnet_maintenance` to lock new joins while work is in progress, then
    disable it when the shard is ready.
@@ -203,13 +204,15 @@ owner console.
 and `pnet_maintenance`:
 
 ```json
-{"ok": true, "allowlist_only": false, "allowed": 2, "blocked": 1}
+{"ok": true, "allowlist_only": false, "paused": "", "allowed": 2, "blocked": 1, "banned": 1,
+ "names": {"allowed": ["ann", "ben"], "blocked": ["mallory"], "banned": ["eve"]}}
 ```
 
 The existing POST routes remain the only way to change the policy:
 
 - `POST /v1/joins/allow` with `{"name": "...", "reason": "..."}`
 - `POST /v1/joins/block` with `{"name": "...", "reason": "..."}`
+- `POST /v1/joins/lift` with `{"name": "...", "reason": "..."}`: off every list, a ban too
 - `POST /v1/joins/allowlist-mode` with `{"enabled": true}`
 - `POST /v1/joins/pause` with `{"on": true, "reason": "..."}`; it is not kept over a restart
 

@@ -1,8 +1,18 @@
 # Release status — PRAETOR NET/1
 
-This page records what is built in version 0.6.1, how it is tested, and what is
+This page records what is built in version 0.6.2, how it is tested, and what is
 still open. Every code item below is in this build. Two gates are external: an
 independent audit and human soak runs.
+
+Changes in 0.6.2. One address has only so many unfinished handshakes at once, so nobody can fill the queue at the door with joins that he
+never finishes: `--hs-per-ip` counts how many an address may start in a second and how many it may leave unfinished, and an IPv6 /64 counts as
+one address. A confirm that comes before the server has answered ends nobody's handshake. What a game says about its player (view, health,
+armor) is handed on as a possible number only. A ban or a block can be lifted by programs too: `pnet_unban` in the MCP server, which has 29 tools
+now, and `POST /v1/joins/lift`. A server without `--name` is called Praetor Server. A server that ends no longer warns that its zones do too.
+Archives with maps are read with a newer library (multimap 0.1.1; the old one had six known holes). New for people who write a client:
+[`join.rs`](../crates/pnet-core/examples/join.rs) joins and tells who is near, and [CLIENT.md](CLIENT.md) says what goes over the line; for
+people who run a server, [OPERATING.md](OPERATING.md). Clients and zones of 0.6.1 work with it.
+`cargo test --release --workspace` with a MySQL database: 608 passed, 0 failed, 9 ignored (they measure cost or print a table).
 
 Changes in 0.6.1, all about names. On a server with a character database a character kept the name that it had begun with, whatever its player
 chose later, and a new player whose name somebody else had there was turned away. Now a character is renamed at the next join when the name
@@ -18,7 +28,7 @@ of the same version (internal protocol 11). Two tests that need a database waite
 database they pass without looking, so nobody saw it.
 `cargo test --release --workspace` with a MySQL database: 605 passed, 0 failed, 9 ignored (they measure cost or print a table).
 
-Changes in 0.6.0: other maps than the game's own ([README](../README.md#other-maps)): a folder of them that a running server
+Changes in 0.6.0: other maps than the game's own ([README](../README.md#maps)): a folder of them that a running server
 watches, their files over HTTP (TCP, on the game's port), one shared world of coordinates, menus, admins and scripts that send people
 there (`maps.*`), and a map that is put into the game's own city; the states of the NPCs that a player's game runs are timed by that
 game's clock instead of by their arrival, so an uneven line no longer makes them tremble (`pnet_core::own_time`); how an NPC looks, what has

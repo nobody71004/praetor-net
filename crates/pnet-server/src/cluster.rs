@@ -3084,7 +3084,8 @@ fn spawn_zone_poller(
                 }
                 Some(Err(error)) => {
                     healthy = false;
-                    if was_healthy {
+                    // When the server ends, its zones do too, often a moment before the gateway.
+                    if was_healthy && !crate::lifecycle::ending() {
                         warn!(zone = %zone, "zone poll failed: {error}");
                     }
                 }
@@ -3100,7 +3101,7 @@ fn spawn_zone_poller(
                     }
                     Err(error) => {
                         healthy = false;
-                        if was_healthy {
+                        if was_healthy && !crate::lifecycle::ending() {
                             warn!(zone = %zone, "zone event poll failed: {error}");
                         }
                     }

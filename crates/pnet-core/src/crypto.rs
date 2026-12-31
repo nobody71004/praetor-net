@@ -560,6 +560,9 @@ pub fn client_finish(
     server_arr.copy_from_slice(eph_s);
     let server_pk = PublicKey::from(server_arr);
     let ss_e = eph_secret.diffie_hellman(&server_pk);
+    if ss_e.as_bytes() == &[0u8; 32] {
+        bail!("all-zero X25519 secret");
+    }
 
     let transcript_hash = sha256(&[&state.init, &accept[..60]]);
     let ss = sha3_256(&[LABEL_SS, &state.ss1, ss_e.as_bytes(), &transcript_hash]);

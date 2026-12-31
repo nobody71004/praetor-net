@@ -1,1388 +1,294 @@
 <p align="center">
-  <a href="docs/banner.png"><img src="docs/banner.png" alt="PRAETOR NET — the game networking stack of the future" width="100%"></a>
+  <a href="docs/banner.png"><img src="docs/banner.png" alt="PRAETOR NET, the game networking stack of the future" width="100%"></a>
 </p>
 
 <h1 align="center">PRAETOR NET / pnet</h1>
 
 <p align="center">
   <strong>The game networking stack of the future.</strong><br>
-  Raw UDP. Hybrid post-quantum security. A zone cluster in one command.
+  Encrypted raw UDP, and a multiplayer server that shares one world among a cluster of zones.
 </p>
 
 <p align="center">
-  <em>Public preview · version 0.6.1 · Rust 2021 · AGPL-3.0-or-later</em>
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#what-is-in-it">What is in it</a> ·
+  <a href="#how-much-it-carries">How much it carries</a> ·
+  <a href="#run-a-server">Run a server</a> ·
+  <a href="#put-it-into-a-game">Put it into a game</a> ·
+  <a href="#security">Security</a>
 </p>
 
-> **pnet — Praetor Net — is the game networking stack of the future. It supports and syncs thousands of game clients effortlessly over raw UDP.**
-
-PRAETOR NET/1 is a complete, server-authoritative networking stack for real-time
-games. It owns the path from the encrypted handshake to the snapshot on the
-client: raw UDP records, session management, a 30 Hz authoritative world, an
-interest-filtered snapshot pipeline (30 a second, 60 while there is room to
-spare), per-session congestion control and pacing, a small reliable control channel and a real client implementation.
-
-It is built to remove the two limits that hold most game transports back:
-
-1. **TCP-style head-of-line blocking.** A late packet must not delay every newer
-   packet. pnet sends every state update as its own UDP datagram.
-2. **Per-packet overhead.** Thirty snapshots a second and more leave no room for
-   80-byte envelopes or fixed 1 KiB cells. pnet uses a 37-byte record envelope and an
-   optional 11-byte-per-player compact snapshot.
-
-`pnet-server serve` runs a **zone cluster** by default: one gateway with up to 16
-network fronts, and zones that share the map ([docs/ZONE_SERVERS.md](docs/ZONE_SERVERS.md)).
-Everybody in range is sent, however many they are. On one 28-core machine that it
-shared with its test players and with other work, 60,000 of them were in and moved,
-at 2.8 updates a second each. One process (`serve --legacy`) is described below.
-
-One process holds a fixed 8,192-session shard, keeps every client
-synchronised at 17.44 snapshots per second on loopback with stateless cookies,
-rekey and delta snapshots, and runs snapshot senders in parallel without a
-mutex on the send path. It was asked for 20 a second in these runs. Short WAN and lossy profile runs pass the 15 Hz p05
-gate, and a 100-client mobile run passes at p05 15.3 Hz. An earlier build
-measured 16.66 Hz at 8,192 with 5% simulated loss and 30 ms jitter, before
-deltas. A 2,000-client run over a real WAN with the same
-injected loss and jitter failed the 15 Hz bar at 2.39 Hz delivered (2.83 Hz
-after the join ramp); see
-[Capacity](docs/CAPACITY.md#2000-clients-over-a-real-wan-with-simulated-loss-and-jitter--fails-the-15-hz-bar).
-
-**This repository contains the PRAETOR NET/1 networking stack and the reference
-game server integration.** `pnet-core` is engine-agnostic. The
-`pnet-server` crate includes the reference game backend and legacy adapter used
-by the official server. The repository contains no game client, launcher, mod,
-map or game content. The optional game-protocol schema is a generic wire
-contract for an adapter that you own.
-
----
-
-## Contents
-
-- [Status](#status)
-- [Headline result](#headline-result)
-- [Why pnet](#why-pnet)
-- [Feature set](#feature-set)
-- [Architecture](#architecture)
-- [Protocol](#protocol)
-- [Quick start](#quick-start)
-- [Server CLI](#server-cli)
-- [Client API](#client-api)
-- [Game protocol](#game-protocol)
-- [Scaling model](#scaling-model)
-- [Security model](#security-model)
-- [Testing](#testing)
-- [Benchmarks](#benchmarks)
-- [Deployment](#deployment)
-- [Agent MCP](#agent-mcp)
-- [Repository layout](#repository-layout)
-- [Limitations](#limitations)
-- [Release status](#release-status)
-- [FAQ](#faq)
-- [License and credits](#license-and-credits)
-
----
-
-## Status
-
-**Public preview.** The repository is public while the API, wire format and
-operational model settle. PRAETOR NET/1 is a working stack, not a finished
-product. The wire format is at version 3; the build state and the external 1.0
-gates are in [release status](docs/RELEASE.md).
-
-**Since 22 December 2026 `pnet-server serve` runs a zone cluster by default**: one
-gateway with the player sessions and several zones, each with a part of the map.
-The borders follow the crowd, players, cars, hits, chat, voice and NPCs work
-across them, and a zone that dies is started again while the others play on. The
-single process stays as `serve --legacy`. How it works, the options and all
-numbers: [docs/ZONE_SERVERS.md](docs/ZONE_SERVERS.md).
-
-[![The cluster, one process and GNS under load](docs/benchmarks/cluster-0.11.0-2026-12-22.png)](docs/ZONE_SERVERS.md#load-test-results-22-december-2026-030)
-
-| Moving players, 15% of them in cars, one shared VPS | Cluster | One process (before) | GNS |
-| ---: | ---: | ---: | ---: |
-| 500 | | | 20.0 Hz |
-| 2,000 | **30.0 Hz** | 19.9 Hz | 0.4 Hz, 416 lost |
-| 4,000 | **30.0 Hz** | 17.6 Hz | |
-| 8,000 | **25.6 Hz** | 8.5 Hz, 2,013 not in sync | |
-| 16,000 | **15.5 Hz** | | |
-| 30,000 | **7.9 Hz**, all in sync | | |
-| 60,000 | **2.8 Hz** | | |
-
-The first column is 0.4.0 (23 and 24 December 2026); the picture shows 0.3.0, which sent at most 20 a second.
-In the cluster everybody gets all players in range, up to 480 of them here; one
-process and GNS send the nearest few dozen. Half of the machine's 56 threads were
-busy with other people's servers, and the bots ran on it as well. From 16,000
-players on it was full. 30,000 moving players
-at 15 Hz or more need a machine of their own; that is not proven here.
-
-What is proven today:
-
-- A cluster with 60,000 encrypted game clients in one world, all welcomed, moving
-  over the whole map or all inside one zone, on one machine: 2.9 updates a second,
-  82 ms round trip, nobody lost for good. That is a server that does not fall over,
-  not a smooth game: see [the results](docs/ZONE_SERVERS.md#load-test-results-22-december-2026-030).
-- 8,192 encrypted UDP clients on one shard, all welcomed and synced.
-- 17.44 snapshots per second per client at 8,192 sessions on loopback with
-  cookies, rekey and delta snapshots; p05 17.05 Hz, 0 client errors.
-- 8,192/8,192 clients synced at 16.66 Hz with 5% simulated loss in both
-  directions and 30 ms downstream jitter; this was an earlier build before
-  deltas and cookies, 0 client errors.
-- Short WAN (2%/20 ms), lossy (5%/30 ms) and mobile (5%/50 ms) profile runs
-  passed the 15 Hz p05 gate; mobile measured 16.70 Hz average and p05 15.3 Hz
-  with 100 clients over 10 s.
-- A real-WAN 2,000-client run completed with all clients welcomed, but only
-  1,909 synced at 2.39 Hz (2.83 Hz after the join ramp). It failed the 15 Hz
-  bar; see [Capacity](docs/CAPACITY.md).
-- 0 client errors, 0 server send errors and 0 protocol violations in the
-  headline run.
-- 8,000 protocol-8 bots plus both real LARP clients with the supported mixed
-  profile: 9 entities and 16 snapshot threads, 15.43 Hz and 8,000/8,000 synced
-  (reports in `docs/benchmarks/`).
-- 8,000 game bots on state wire 10 with 24 entities: 8,000/8,000 synced, p05
-  19.5 Hz with 16 snapshot threads and 19.8 Hz with 8; with both real LARP
-  clients and server scripts in the same run, p05 17.3 Hz. One PC over loopback;
-  see [Capacity](docs/CAPACITY.md#game-protocol-at-8000-players-on-one-pc-2026-12-16).
-- Stateless handshake cookies: a spoofed flood allocates no pending slot.
-- In-place rekeying: the record header carries a key epoch and both sides derive
-  the next key without a reconnect.
-- Delta snapshots with a NACK-driven keyframe, plus optional RLE compression.
-- Connection migration: a new source address must echo a path challenge before
-  the session switches.
-- A Prometheus `/metrics` endpoint, structured tracing spans, signed cross-shard
-  handoff tickets, a TCP shard-to-shard handoff transport and a rendezvous
-  registry.
-- A full unit and integration test suite, including a real handshake, encrypted
-  records, snapshot sync, cookies, rekey, delta recovery, migration, a
-  two-process shard handoff, vehicle claims, identity retention, disconnect
-  events and the compact/game protocol boundary.
-
-What is **not** proven today:
-
-- Real WAN behaviour at the claimed rates, NAT, Wi-Fi, mobile networks or a
-  multi-hour soak. The 2,000-client real-WAN test failed the 15 Hz bar; its
-  loss and jitter are still simulated inside the load client.
-- Human gameplay at 8,192 players, or in a cluster with more than a few people.
-- 30,000 moving players at 15 Hz (30,000 that stand in one crowd reached 18.7 Hz on
-  the quiet machine).
-- 8,000 clients on protocol 9 or older. Their full snapshots cost several times
-  more than state wire 10; the 24-entity, 8-thread protocol-8 profile synced only
-  3,082/8,000 at 6.71 Hz. See [Capacity](docs/CAPACITY.md#protocol-8-mixed-8k-profile--supported-limit).
-- An independent cryptographic audit.
-- Game-world placement of a handed-off player. The TCP transport moves and
-  commits the signed entity between two shard processes; a game adapter still
-  spawns it in its world.
-- One-use join tokens. A copied bearer token works until it expires.
-- Human gameplay on the WAN or mobile soak profiles. The profiles and the
-  two-hour script exist; the human runs do not.
-
-Those limits are deliberate and are listed again in [Limitations](#limitations).
-The headline number is a transport and server-loop result on loopback; it is
-not a promise about every network or every game.
-
-### What "protocol violations" means
-
-The `violations` field in the server report counts **player inputs rejected by
-the world validator**. It is not a packet decryption, authentication or
-checksum failure. It increments for:
-
-- a non-finite coordinate or yaw;
-- a coordinate outside ±100 km;
-- an invalid player slot;
-- movement faster than 300 m/s plus 8 m of tolerance in one interval.
-
-A player seated in a server-owned vehicle may take that vehicle's position only
-when the input is within the vehicle entry distance. That normal car or seat
-transition is not counted as a violation. The report also has
-`violation_reasons` with the count for each of the four reasons above.
-
----
-
-## Headline result
-
-One server process, one client process, both on the same Windows PC. Every
-client owns a real UDP socket, completes the real hybrid handshake, sends
-encrypted input and checks its own authoritative echo. The load is not a set of
-fake counters.
-
-| Metric | Result |
-| --- | ---: |
-| Clients created | **8,192 / 8,192** |
-| Handshakes | 8,192 |
-| Welcomed | **8,192** |
-| Synced (echo within 3 m) | **8,192** |
-| Saw a peer in a snapshot | 8,192 |
-| Snapshot rate per client | **17.442 Hz** (p05 17.05, p50 17.5) |
-| RTT average / p95 | **69.5 / 145 ms** |
-| Handshake p50 / p95 | 327 / 379 ms |
-| Client inputs | 1,600,803 |
-| Client snapshots received | 2,857,735 |
-| Server snapshots sent | 3,141,713 (2,900,794 as deltas, 92.3%) |
-| Cookie challenges | 8,192 |
-| Client errors | **0** |
-| Server send / receive errors | **0 / 0** |
-| Protocol violations | **0** |
-| Snapshot pass maximum | 28 ms |
-| Event-loop maximum lag | **100 ms** |
-| Server lifetime | 23 s (20 s load + 3 s idle tail) |
-| **Earlier 8k impaired run** | **16.66 Hz, 8,192/8,192 synced, 5% loss + 30 ms jitter, pre-delta build** |
-
-Hardware: Windows, 32 logical cores, 64 GB RAM, loopback, release build with
-thin LTO. The server used 8 snapshot threads, a 30 Hz tick, a 20 Hz snapshot,
-80 m interest radius and 24 entities. The client used 16 threads and 10 Hz
-input. Raw reports:
-
-- [`docs/benchmarks/load-8192-delta.json`](docs/benchmarks/load-8192-delta.json)
-- [`docs/benchmarks/server-8192-delta.json`](docs/benchmarks/server-8192-delta.json)
-
-The server wrote 839 MB and read 192.4 MB over its 23 s lifetime. That is about
-292 Mbit/s cumulative average, not a steady-state peak. An earlier report from a
-60 s server lifetime showed 46.7% deltas. That report counted about 20 s of
-keyframes sent to idle sessions after the 20 s load, until the 20 s idle
-timeout; the ACK/base path was not the cause. This 23 s run leaves a 3 s tail and
-reports 92.3%. The earlier pre-delta run wrote 2.09 GB and read 115.5 MB. See
-[Benchmarks](#benchmarks) for the method, the scaling curve and the caveats.
-
-The earlier impaired 8k run used 16 snapshot threads. The server measured 3.94%
-loss, reduced its average send rate to 18.51 Hz, and recorded 1,848,973 pace or
-congestion skips. See [Capacity](docs/CAPACITY.md#8192-sessions-with-simulated-wan-loss-and-jitter).
-
----
-
-## Why pnet
-
-### 1. Raw UDP is the right base
-
-A game state is useful only while it is fresh. If packet 101 is lost, waiting
-for a TCP retransmission also holds back packets 102 through 200. pnet keeps
-state updates unreliable and fresh. Only the small control channel — Welcome,
-roster changes and application events — is reliable.
-
-### 2. The snapshot is the product
-
-The server does not replicate the whole world to every client. It keeps an
-authoritative world, rebuilds a spatial grid, and gives each client a short
-snapshot of the entities inside its interest radius. The client's own
-authoritative position is always included, so a client can verify that it is
-actually in sync.
-
-### 3. Scale is a design constraint, not a benchmark trick
-
-- **8,192 fixed session slots per shard.** No hash-map growth on the hot path.
-- **One packet thread** owns receive, decrypt, validation and the world.
-- **Eight snapshot threads** build, encrypt and send disjoint session chunks.
-- **A handshake worker pool** keeps ML-KEM work off the packet loop.
-- **A bounded receive batch** prevents an endless flood from starving the tick.
-
-### 4. Security is part of the transport
-
-Every session starts with a hybrid **X-Wing** handshake: ML-KEM-768 to the
-pinned server key plus X25519, followed by an ephemeral X25519 exchange for
-forward secrecy. Both sides confirm the transcript with HMAC-SHA256. Every
-datagram after that is ChaCha20-Poly1305 with a sequence-derived nonce and a
-32-packet replay window.
-
-### 5. It is a library, not a platform prison
-
-`pnet-core` is a Rust library. You can use the compact protocol for a pure
-transport/sync test, or the generic game-protocol schema for an open-world
-adapter. The server and load generator are separate binaries. There is no
-required game engine, launcher or account system.
-
----
-
-## Feature set
-
-| Area | What is included |
-| --- | --- |
-| Transport | Raw UDP, one datagram per state update, 1,200-byte maximum datagram |
-| Handshake | X-Wing (ML-KEM-768 + X25519), stateless address cookie, ephemeral X25519, HKDF-SHA256, HMAC confirmations |
-| Records | ChaCha20-Poly1305, 21-byte header with key epoch, 16-byte tag, 37-byte total overhead |
-| Rekey | In-place key chain, 2^24 records per epoch by default, four-epoch overlap |
-| Replay defence | 32-packet sliding window, sequence-derived nonce |
-| Sessions | Fixed 8,192-slot table, salted 32-bit connection ids, source-address binding |
-| Tick / snapshot | 30 Hz authoritative tick, 30 snapshots a second (`--snapshot-hz`), 60 while a cluster has room to spare, configurable radius and entity cap |
-| Interest | 50 m spatial grid, per-client radius, per-snapshot entity cap |
-| Snapshot path | Parallel build/seal/send threads, no mutex, per-session ACK loss control and token pacing |
-| Delta snapshots | Optional per-session delta with absolute echo, keyframe every 40 frames, NACK recovery, optional RLE compression |
-| Migration | Authenticated path challenge before a source-address switch; client `rebind()` |
-| Operations | Prometheus `/metrics`, tracing spans, TCP shard handoff, rendezvous registry |
-| Reliable channel | Ordered delivery, cumulative and selective acks, 250 ms RTO, 900-byte bodies, queue classes with caps and deadlines |
-| Compact mode | 29-byte input, 26 + 11n snapshot, centimetre deltas, centidegree yaw |
-| Game mode | Bincode `ClientMessage` / `ServerMessage`, players, vehicles, NPCs, chat, voice, events |
-| Accounts | Signed tickets of an account service say who somebody is (Ed25519, for one server, a day); a server never sees a password. Optional (`--accounts-url`, `--require-account`), bans go by account |
-| Fragmentation | Up to 64 fragments per message, 2 s reassembly window, best-effort |
-| Disconnect | Batched removal, `PlayerLeft` events, vehicle cleanup, NPC handover |
-| Client | Non-blocking state machine, real handshake, encrypted records, snapshot decode |
-| Load generator | One real UDP socket per bot, sync verification against its own echo, optional loss and jitter simulation |
-| Operations | JSON reports, optional registry heartbeat, systemd unit |
-
----
-
-## Architecture
-
-```mermaid
-flowchart TB
-    C["Game clients / bots<br/>real UDP sockets"] -->|encrypted datagrams| P["Packet thread<br/>decrypt · replay check · validate"]
-    P --> H["Handshake worker pool<br/>X-Wing decap · HKDF · confirm"]
-    H --> S["Fixed session table<br/>8,192 slots"]
-    P --> S
-    S --> W["Authoritative world<br/>30 Hz tick · age inputs"]
-    W --> G["Spatial grid<br/>50 m cells"]
-    G --> F["Snapshot frame<br/>30 to 60 Hz"]
-    F --> T1["Snapshot sender 0..n<br/>build · encrypt · send"]
-    T1 -->|encrypted snapshots| C
-    S --> R["Reliable control<br/>Welcome · events · chat"]
-    R -->|reliable records| C
-```
-
-### The one-shard loop
-
-1. **Receive.** The packet thread drains a bounded batch from the UDP socket.
-   Each record is decrypted in place, checked against the 32-packet replay
-   window, matched to a session by salted connection id and source address.
-2. **Handshake.** New init packets go to the worker pool. ML-KEM
-   decapsulation never runs on the packet thread. A session is created only
-   after the client's confirmation tag verifies.
-3. **Validate.** Input sequence numbers must increase. Non-finite values,
-   impossible speed/teleport moves and malformed payloads are rejected. A
-   compact client cannot inject game-protocol application frames.
-4. **Tick.** The world clock advances at 30 Hz. Inputs age out; stale sessions
-   are removed in one batch and their seats, vehicles and NPC ownership are
-   released.
-5. **Snapshot.** At `--snapshot-hz` (30) the world builds a read-only frame. Eight scoped
-   threads take disjoint chunks of the session table, build the per-client
-   snapshot, encrypt it and send it. No session mutex is held on this path.
-6. **Control.** Welcome, roster events, chat and application events use the
-   reliable channel. Snapshots never use it.
-
-### Crate map
-
-| Crate | Responsibility |
-| --- | --- |
-| `pnet-core` | Handshake, records, sessions, world, compact/game schemas, server, client, interest management, cells and shard runtime |
-| `pnet-server` | Server binary and CLI (shard mode, rendezvous with the cell planner) |
-| `pnet-script` | Lua 5.4 and JavaScript resources of the reference game server |
-| `pnet-load` | Real encrypted client swarm and sync verifier (crowds, movers, multi-shard transfers) |
-| `pnet-gns` | pnet as a drop-in GameNetworkingSockets (`libGameNetworkingSockets.so` / `.dll`) |
-| `vendor/praetor-rs` | Vendored hybrid post-quantum primitives used by `pnet-core` |
-
-The vendored Praetor crate is kept intact rather than trimmed to the two modules
-that pnet links (`praetor::xwing` and `praetor::util`). Keeping the upstream
-construction, tests and license together makes the cryptographic dependency
-easier to audit.
-
-Inside `pnet-core`:
-
-```text
-src/crypto.rs        X-Wing handshake and key schedule
-src/packet.rs        37-byte record layer and replay window
-src/handoff.rs       signed export tickets and the authority state machine
-src/handoff_transport.rs TCP import/commit/export control plane
-src/proto.rs         compact input/snapshot, reliable frames, fragmentation
-src/proto10.rs       game state wire 10: keyframes and deltas against confirmed frames
-src/inbox.rs         receive thread and its queue
-src/proto8.rs        mapping between the internal world and game protocol v8
-src/game_protocol.rs generic game wire schema (players, vehicles, NPCs, events)
-src/world.rs         authoritative world, spatial grid, ghosts, snapshot frame
-src/session.rs       per-session keys, reliable classes, window, selective acks
-src/interest.rs      membership, priority accumulators, LOD tiers, baselines
-src/view.rs          client view rebuild, extrapolation, correction smoothing
-src/cells.rs         dynamic cell map and its planner
-src/shard.rs         border handoff, ghosts, exactly-once edge events, audit
-src/server.rs        packet loop, handshake pool, world, snapshot senders
-src/client.rs        non-blocking client state machine
-```
-
----
-
-## Protocol
-
-PRAETOR NET/1 uses little-endian integers. The full byte-level description is
-in [`docs/WIRE.md`](docs/WIRE.md).
-
-### Handshake
-
-| Flight | Direction | Size | Contents |
-| --- | --- | ---: | --- |
-| Challenge | server → client | 32 | stateless cookie bound to address, port and time slot |
-| Init | client → server | 1,196 + name + token | magic, version 3, nonce, ephemeral X25519 key, X-Wing ciphertext, name, optional join token, cookie |
-| Accept | server → client | 92 | connection id, nonce, ephemeral X25519 key, server confirmation |
-| Confirm | client → server | 40 | client confirmation |
-| Reject | server → client | 8 | join-token rejection reason |
-
-The client pins a 1,216-byte X-Wing public key. The server keeps the 2,432-byte
-secret. The session secret mixes the X-Wing secret, the ephemeral X25519 secret
-and the transcript hash, then expands it with HKDF-SHA256 into a client→server
-key, a server→client key and a confirmation key. A wrong server key or a
-tampered accept cannot produce a valid confirmation.
-
-Every client first answers a stateless cookie challenge. The cookie is
-`HMAC(server_secret, address || port || ten-second slot)` and the server keeps
-no per-client state for it. A spoofed init receives a 32-byte challenge to the
-claimed source and allocates no pending slot. The client appends the cookie to
-the same init and retries.
-
-A public shard can also require a signed join token. The token is an Ed25519
-credential with an expiry and an optional player-name binding. The server checks
-it before allocating a handshake slot or starting ML-KEM. A bad token gets an
-8-byte reject packet, so the client fails with a clear reason instead of a
-timeout. `--join-public-key` turns this check on; an open private test server
-can omit it.
-
-### Record layer
-
-```text
-type u8 · connection id u32 · key epoch u32 · sequence u32 · ack u32 ·
-ack_bits u32 · ciphertext · 16-byte Poly1305 tag
-```
-
-- Header: **21 bytes**. Tag: **16 bytes**. Total overhead: **37 bytes**.
-- Nonce: direction (u32 LE) ‖ epoch (u32 LE) ‖ sequence (u32 LE). A rekey moves
-  to a new epoch and restarts the sequence, so the nonce never repeats.
-- The header is the AEAD associated data.
-- Replay window: 32 packets per epoch. A record at or below the window is
-  rejected before decryption; the window advances only after the tag verifies.
-- Rekey: the next key is `HMAC-SHA256(current, "PRAETOR/1/rekey" || epoch)`. A
-  sender rotates before 2^24 records by default, never wraps 2^32, and a
-  receiver derives forward on demand. Four old epochs stay valid for reordered
-  records; an epoch more than 64 ahead is rejected before derivation.
-
-### Compact mode
-
-Compact mode is the high-scale path. It does not need a game schema.
-
-- **Input:** 29 bytes: sequence, x/y/z, yaw, pitch, flags.
-- **Snapshot:** 26 bytes of header plus 11 bytes per entity.
-  - own authoritative position (absolute, so the client can verify sync)
-  - entity slot, centimetre deltas, centidegree yaw, gait flags
-- **Delta:** a client can ask for per-session deltas. A delta names the base
-  tick and carries only changed fields. A missed base sends a NACK and the next
-  frame is a full keyframe; a keyframe also arrives every 40 frames. Optional
-  RLE compression is negotiated with an input flag.
-- **Interest:** spatial grid at 50 m; default 80 m radius and 24 entities in the
-  scale run. Both are configurable.
-- **Rate:** the scale runs asked for 20 snapshots a second and sent 10 inputs a
-  second; the tick is 30 Hz.
-
-### Game protocol v8
-
-`Protocol::Game` adds a generic open-world schema on top of the same transport:
-
-- reliable **Hello** and **Welcome**
-- unreliable **Player** input and **Snapshot** state
-- vehicle claims, seats and removal events
-- NPC claims, snapshots, ownership and removal
-- chat, voice and application events
-- fragmentation for messages above one datagram
-
-The schema is a local module, `game_protocol.rs`. It is not tied to a game
-engine, title or game-rules server. See [Game protocol](#game-protocol) and
-[`docs/GAME_PROTOCOL.md`](docs/GAME_PROTOCOL.md).
-
-### Reliable channel
-
-The reliable channel is deliberately small:
-
-- message id, cumulative ack and application kind; selective acks for frames
-  held beyond a gap
-- ordered delivery, duplicate suppression
-- retransmit every 250 ms; after 24 attempts once a second; a frame
-  unacknowledged for 15 s closes the session
-- body limit 900 bytes, at most 256 frames in flight
-- queue classes: essential (never dropped), gameplay (3 s deadline) and
-  cosmetic (0.5 s); a waiting message gets its id only when it enters the
-  window, so dropping one never stalls the receiver
-- only Welcome, Transfer, Claim, control events and chat use it
-
-A late snapshot is never retransmitted. A new snapshot replaces it.
-
-### Fragmentation
-
-Large game-protocol messages use unreliable fragments:
-
-- 13-byte fragment header: message id, index, count, total length
-- up to 64 fragments
-- at most four partial messages per client
-- 2 s reassembly window
-- a lost fragment drops that message, not the session
-
----
+<p align="center">
+  <em>Version 0.6.1 · Rust · AGPL-3.0-or-later · public preview</em>
+</p>
+
+pnet is a library and a server in one repository.
+
+- **The library, `pnet-core`,** gives a game encrypted connections over UDP: a post-quantum handshake, state that is always fresh and
+  never held up by a lost packet, a small channel for what must arrive, and a client that you call from your own loop.
+- **The server, `pnet-server`,** runs a world with players, vehicles, NPCs, chat and voice. It has scripts in Lua and JavaScript that
+  change while people play, other maps than the game's own, accounts, bans and an admin API. One command starts it. It cuts the world into
+  zones, each a process of its own, and moves their borders to where the crowd is. Players see, hear, hit and drive each other across them.
+
+[LeonidaMP](https://leonidamp.org) runs on it: three ports of one game, the official servers, and those that players host themselves. This
+repository has no game in it, and no launcher, mod or map.
 
 ## Quick start
 
-### Requirements
-
-- Rust stable, 1.75 or newer
-- Git
-- A UDP port that clients can reach
-- Linux, macOS or Windows (the reference run is Windows)
-
-### Clone and build
+You need Git and a current stable Rust (it is built and tested with 1.97) on Linux, Windows or macOS.
 
 ```bash
 git clone https://github.com/nobody71004/praetor-net.git
 cd praetor-net
 cargo build --release
+
+./target/release/pnet-server keygen --out keys          # the server's key pair
+./target/release/pnet-server serve --key keys/server.key --port 39400
 ```
 
-On Windows, use Git Bash and add `.exe` if your shell does not do it for you:
+That is a whole server on your own machine: a gateway and its zones. In a second terminal, 200 programs join it as players, each with a
+socket and a handshake of its own. They walk about and check that the server has them where they are:
 
 ```bash
-./target/release/pnet-server.exe --help
-./target/release/pnet-load.exe --help
+./target/release/pnet-load --server 127.0.0.1:39400 --public-key keys/server.pub \
+  --protocol game --clients 200 --threads 8 --seconds 12
 ```
 
-### Build flags
+It ends with a report. `welcomed` says how many got in, `synced` how many were in step with the server, and `snapshot_hz` how many updates a
+second each of them had: 59 on a small machine.
 
-None are needed. Packets are encrypted with `ring`, whose ChaCha20-Poly1305 is
-two to three times as fast for packets as short as ours as the pure Rust crates
-used until 0.2.1 (0.24 us instead of 0.56 for 110 bytes, 0.8 instead of 2.6 for
-1,180). It makes the same bytes, so old and new builds talk to each other. The
-flag `--cfg poly1305_force_soft`, which 0.2.1 and older needed to be fast, no
-longer changes anything. The server logs what one packet costs when it starts.
+## What is in it
 
-### Create the server identity
+| | |
+| --- | --- |
+| **Handshake** | X-Wing (ML-KEM-768 and X25519) to a key that the client knows beforehand, and an ephemeral X25519 exchange for forward secrecy. A stateless cookie comes first, so a forged address costs the server nothing |
+| **Packets** | ChaCha20-Poly1305, 37 bytes around each one, protection against replay, new keys while the connection goes on |
+| **State** | Each player gets what is in his range, everybody in it however many they are: 30 updates a second, 60 while the server has room to spare. Deltas against what he has confirmed; congestion control and pacing for each connection |
+| **Messages** | A reliable, ordered channel with selective acknowledgements and three classes of urgency; large messages in fragments |
+| **New addresses** | A player whose address changes keeps his connection, once the new address has answered a challenge |
+| **The cluster** | 2 to 16 zones by the machine, up to 16 network fronts on one port (Linux), borders that follow the crowd. A zone that dies is started again while the others play on. When the machine gets full, snapshots become smaller first and rarer then, evenly for everybody |
+| **The world** | Players, cars with seats and damage, NPCs that each game runs a share of and hands on, hits, chat, voice by distance, time and weather, markers on the map |
+| **Scripts** | Lua 5.4 and JavaScript, on the server and in the games. A saved file runs within a second; a mistake changes nothing and is told with file and line |
+| **Maps** | More worlds than the game's own, from [multimap](https://github.com/LeonidaMP/multimap): `.glb`, `.fbx`, `.obj`, `.bsp` and others. Players get the pieces around them while they walk |
+| **Who is who** | Signed tickets of an account service (Ed25519), or names only. Characters in MariaDB or MySQL if you want them. Bans go by name and account |
+| **Running it** | Admin API with an audit log, admins with roles, announcements, a door that can be closed while everybody stays, Prometheus metrics, and an [MCP server](docs/MCP.md) for AI tools |
+| **Beside it** | `pnet-gns`, a drop-in for Valve's GameNetworkingSockets; `pnet-load`, which plays thousands of real clients |
+
+## How much it carries
+
+Players who move, 15 % of them in cars, all in one world. Server and players ran on one machine (56 threads of a Xeon E5-2680 v4), and
+half of it was busy with other people's servers. Updates a second for each player (0.4.0, 23 and 24 December 2026):
+
+| Players | Cluster | One process | GameNetworkingSockets, as before |
+| ---: | ---: | ---: | ---: |
+| 2,000 | **30.0** | 19.9 | 0.4, 416 lost |
+| 4,000 | **30.0** | 17.6 | |
+| 8,000 | **25.6** | 8.5, a quarter not in step | |
+| 16,000 | **15.5** | | |
+| 30,000 | **7.9**, all in step | | |
+| 60,000 | **2.8**, 99 % in at the end | | |
+
+In the cluster everybody gets all players in range, here up to 480 of them; the other two send the nearest few dozen. From 16,000 players
+on that machine was full.
+
+What this does not show: these players are programs, on the server's own machine. Nobody has played with thousands of people over the
+internet yet. An early build, with 2,000 clients on a real long-distance line and loss and jitter added, gave 2.4 updates a second and failed
+our own bar of 15. And 60,000 players in one world means a server that does not fall over; on one machine it is no smooth game.
+
+All runs, with their raw files and how to repeat them: [ZONE_SERVERS.md](docs/ZONE_SERVERS.md#load-test-results-23-and-24-december-2026-040)
+for the cluster, [CAPACITY.md](docs/CAPACITY.md) for one process (8,192 clients at 17.4 updates a second) and for long lines.
+
+## How it works
+
+```mermaid
+flowchart LR
+    P1["Players"] -->|encrypted UDP| F["Gateway<br/>1 to 16 fronts<br/>sessions · snapshots · names · scripts"]
+    F <-->|encrypted links| A["Zone 1<br/>players, cars and NPCs<br/>of its part of the map"]
+    F <--> B["Zone 2"]
+    F <--> C["Zone n"]
+    A <-.->|who crosses the border| B
+    B <-.-> C
+    F --- D[("Characters, bans,<br/>money, maps")]
+```
+
+The gateway holds the connections. It decrypts what comes in, gives each message to the zone that has the player, and builds everybody's
+picture of the world out of what the zones report. A zone runs its part of the map and decides there: who moved how far, who hit whom, who
+sits in which car. Somebody who crosses a border is handed over in two steps and stays in step meanwhile.
+
+State is thrown away when it is old: a lost packet is not sent again, the next one has something newer. Only what must arrive is
+repeated, such as a join, a hit or a line of chat.
+
+`serve --legacy` runs the same world as one process, the way it was until 0.2.0.
+
+More: [the cluster](docs/ZONE_SERVERS.md), [the architecture](docs/ARCHITECTURE.md), [every byte on the wire](docs/WIRE.md),
+[zones on several machines](docs/SCALE.md).
+
+## Run a server
 
 ```bash
-./target/release/pnet-server keygen --out keys
-chmod 600 keys/server.key
+./target/release/pnet-server serve --bind 0.0.0.0 --port 49251 --key keys/server.key \
+  --name "My city" --players 2048 --allow-open \
+  --master-url https://leonidamp.org/leonidamp
 ```
 
-This writes:
+`--allow-open` lets in whoever has `server.pub`. Without it, a server that other machines can reach wants signed join tokens
+(`--join-public-key`; `pnet-server token` makes them). `--master-url` puts it on a public list, which hands out `server.pub` too. Keep
+`server.key` to yourself: whoever has it can pretend to be your server.
 
-- `keys/server.pub` — 1,216-byte public key; give it to every client
-- `keys/server.key` — 2,432-byte secret; never commit or share it
-- `keys/join.pub` — 32-byte Ed25519 join-token verification key; give it to the shard
-- `keys/join.key` — 32-byte join-token signing key; keep it on the token issuer
+The options that most servers need. `pnet-server serve --help` has all of them, and [ZONE_SERVERS.md](docs/ZONE_SERVERS.md#gateway-options)
+explains the rest.
 
-On Unix, `keygen` sets both secret files to mode `0600`. The `chmod` above is a
-belt-and-braces check. To add join keys to an existing deployment without
-rotating the server key, run `pnet-server join-keygen --out keys`. To issue a
-ten-minute token for one player:
+| Option | Without it | |
+| --- | --- | --- |
+| `--bind`, `--port` | `127.0.0.1`, `39400` | Where players connect, UDP |
+| `--players` | 2,048 places | How many can be on, up to 65,536 |
+| `--zones`, `--fronts` | by the machine, `1` | How the cluster is cut |
+| `--snapshot-hz` | `30` | Updates a second, twice as many while there is room |
+| `--hs-per-ip` | `32` | Joins a second from one address; this machine itself is not counted |
+| `--resources`, `--mods-dir` | `resources`, `mods` | Lua and JavaScript, and mods that are only data |
+| `--no-hot-reload` | off | Leaves scripts alone when their files change |
+| `--maps`, `--maps-port`, `--maps-begin` | the folder `maps`, the port's number as TCP, the game's own world | Other maps |
+| `--accounts-url` | `https://leonidamp.org/api/account` | Whose sign-ins count. `off`: names only |
+| `--require-account` | off | Only lets in who is signed in |
+| `--database-url` | none | MariaDB or MySQL for characters |
+| `--admins`, `--owners` | nobody | Names with the admin menus, and accounts that manage the server from the web |
+| `--moderation` | `moderation.json` | Bans, blocked names, the allow list |
+| `--admin-bind`, `--admin-port` | `127.0.0.1`, `39002` | The admin API. It is off until `PRAETOR_SERVER_TOKEN` is set |
+| `--metrics`, `--metrics-port` | off, `39003` | Prometheus, on this machine only |
+
+Before you open it to the world:
+
+- Open only the UDP port, and the TCP port of the maps if you have some. The admin port stays on the machine.
+- Do not run it as root. [`deploy/pnet.service`](deploy/pnet.service) is a unit for systemd.
+- For many players, bigger buffers: `sysctl -w net.core.rmem_max=16777216 net.core.wmem_max=16777216`.
+- Many servers at once: [LeonidaMP Fleet](https://github.com/LeonidaMP/fleet) updates them, watches them and backs them up.
+
+### Scripts
+
+A folder below `resources` with a `resource.json` that names its scripts. Save it, and it runs.
+
+```json
+{ "description": "Says hello", "version": "1.0.0", "server_scripts": ["server.lua"] }
+```
+
+```lua
+on("playerJoined", function(id, name)
+  sendChat(id, "Welcome, " .. name)
+end)
+
+registerCommand("where", function(id)
+  local at = getPlayerPosition(id)
+  if at then sendChat(id, string.format("You are at %.0f, %.0f", at.x, at.y)) end
+end)
+```
+
+What scripts can do, with examples in both languages: [the scripting docs of LeonidaMP](https://leonidamp.org/developers/docs/scripting.html).
+
+### Maps
+
+Put a map into `maps` while the server runs. It becomes a place far out in the same world that everybody shares, and a few seconds later
+players can go there.
 
 ```bash
-./target/release/pnet-server token \
-  --join-key keys/join.key --name player-1 --ttl-seconds 600
+./target/release/pnet-server maps build track.glb -o maps/track.lmap      # or just copy track.glb into maps
 ```
 
-Print the token once and give it to that player. For a public shard, add
-`--join-public-key keys/join.pub` to the `serve` command; clients then pass the
-token to `Client::new_with_token` (or `pnet-load --join-token`). Keep one join
-key per shard: tokens have no audience field, so shards that share a key also
-accept each other's tokens.
+What a game needs to show one is in the headers of [`multimap/cpp`](https://github.com/LeonidaMP/multimap/tree/main/cpp).
 
-### Run a compact shard
+## Put it into a game
 
-Terminal 1:
-
-```bash
-mkdir -p out
-./target/release/pnet-server serve \
-  --bind 127.0.0.1 --port 39400 \
-  --key keys/server.key \
-  --protocol compact \
-  --sessions 8192 --snap-threads 8 \
-  --seconds 70 --report out/server.json
-```
-
-Terminal 2:
-
-```bash
-./target/release/pnet-load \
-  --server 127.0.0.1:39400 \
-  --public-key keys/server.pub \
-  --protocol compact \
-  --clients 8192 --threads 16 \
-  --seconds 20 --rate 10 \
-  --report out/load.json
-```
-
-A passing load reports all clients created, welcomed and synced, a snapshot
-rate of at least 15 Hz, and zero errors.
-
-### Run a game server
-
-With the game protocol, `serve` starts a cluster: a gateway and a few zones on one
-port. Add `--legacy` for one process. The keys of the links between them are made
-at the first start.
-
-```bash
-./target/release/pnet-server serve \
-  --key keys/server.key --port 39400 \
-  --protocol game --sessions 2048 --radius 100 --entities 16 \
-  --vehicle-radius 450 --vehicles 48 \
-  --seconds 60
-```
-
-```bash
-./target/release/pnet-load \
-  --server 127.0.0.1:39400 \
-  --public-key keys/server.pub \
-  --protocol game \
-  --clients 200 --threads 8 --seconds 12
-```
-
-### Reproducible scripts
-
-```bash
-./scripts/scale-test.sh                 # 8,192 compact clients, 20 s
-CLIENTS=500 DURATION=10 ./scripts/scale-test.sh
-./scripts/late-join.sh                  # late join on a game-protocol shard
-```
-
-`scale-test.sh` builds, creates a key if needed, starts one shard, runs the
-swarm, waits for the server report and exits with the load status. `out/` is
-git-ignored.
-
----
-
-## Server CLI
-
-```text
-pnet-server keygen [--out keys]
-pnet-server join-keygen [--out keys]
-pnet-server token [--join-key keys/join.key] [--name NAME] [--ttl-seconds 3600]
-pnet-server rendezvous [--bind 127.0.0.1] [--port 39080]
-pnet-server serve [options]
-pnet-server cluster-keygen [--out keys]      # RPC keys for zones on several machines
-pnet-server zone --id N --port PORT --map ... --peer ... --gateway-key ... --peer-key ...
-pnet-server gateway --zone ... --map ... --gateway-key ... [serve's client options]
-```
-
-`serve` runs a cluster since 0.2.0: this process is the gateway and starts the
-zones itself. `serve --legacy` is the single process of 0.1.0.
-`gateway` and `zone` start the parts by hand, for zones on several machines.
-See [docs/ZONE_SERVERS.md](docs/ZONE_SERVERS.md).
-
-### `serve` options
-
-| Option | Default | Meaning |
-| --- | ---: | --- |
-| `--legacy` | off | One process with one world instead of a cluster |
-| `--zones` | half the CPU cores, 2-16 | Zone processes of the cluster |
-| `--fronts` | `1` | UDP fronts of the cluster, `--sessions` players each; on Linux all on `--port` |
-| `--bind` | `127.0.0.1` | Address to bind |
-| `--port` | `39400` | UDP port |
-| `--key` | `keys/server.key` | Server secret key |
-| `--join-public-key` | — | Require a signed join token; use `keys/join.pub` on a public shard |
-| `--allow-open` | off | Permit a non-loopback bind without a token; deliberate open test shards only |
-| `--protocol` | `game` | `compact` or `game` (aliases: `full`, `protocol8`, `pnet8`) |
-| `--sessions` | `2048` | Slots to open, 1..8192 |
-| `--tick-hz` | `30` | Authoritative tick rate |
-| `--snapshot-hz` | `30` | Snapshots a second for every player while the server has the time |
-| `--compress-snapshots` | off | Offer optional RLE snapshot compression to clients that advertise it |
-| `--metrics` | off | Serve Prometheus `/metrics` on a loopback port |
-| `--metrics-bind` | `127.0.0.1` | Metrics bind; a non-loopback address is refused |
-| `--metrics-port` | `39003` | Metrics port; needs the admin bearer token |
-| `--radius` | `350` | Player interest radius, metres (compact: `80`) |
-| `--entities` | `64` | Maximum players per snapshot (compact: `24`, capped at 64); protocol 9 clients get at most 64, or 32 above 200 players online |
-| `--vehicle-radius` | `450` | Vehicle interest radius, metres |
-| `--vehicles` | `128` | Maximum vehicles per snapshot (compact: `48`); protocol 9 clients get at most 128, or 64 above 200 players online |
-| `--no-state-v10` | off | Refuse protocol 10 clients. By default a game shard serves protocols 9 and 10 side by side |
-| `--snap-threads` | `8` | Parallel snapshot build/seal/send threads |
-| `--handshake-workers` | `8` | Handshake worker threads |
-| `--hs-per-ip` | `32` | Handshakes per IP address and second; loopback addresses are not counted |
-| `--moderation` | `moderation.json` | Bans, blocked names and the allowlist |
-| `--no-hot-reload` | off | Leave resources as they are when their files change, see [Scripts that change while the server runs](#scripts-that-change-while-the-server-runs) |
-| `--maps` | `maps` | Folder of maps that players can go to besides the game's own world, see [Other maps](#other-maps) |
-| `--maps-port` | the UDP port's number | TCP port on which the server gives the maps to the games |
-| `--maps-url` | — | Web address of the maps when another web server gives them out |
-| `--maps-travel` | `all` | Who may go from map to map by the menu: `all`, `admins` or `scripts` |
-| `--maps-begin` | — | The map on which everybody begins |
-| `--accounts-url` | `https://leonidamp.org/api/account` | Account service whose signed tickets count here; `off`: players join by name only |
-| `--require-account` | off | Only let players in who are signed in to their account |
-| `--account-keys` | `account-public-keys.json` | Where the service's public keys are kept for a start without internet |
-| `--seconds` | `0` | Stop after N seconds; 0 runs forever |
-| `--name` | `Praetor Official` | Server name in Welcome |
-| `--report` | — | Write a JSON report on exit |
-| `--quiet` | off | Print only the final JSON report |
-| `--master-url` | — | Registry base URL; enables registration with that master |
-| `--master-token` | — | Optional registry token; or `PNET_MASTER_TOKEN` |
-| `--public-address` | auto | Public `IP:port`; default detects the public IP and uses `--port` |
-| `--region` | `Community` | Registry region label |
-| `--registry-name` | `--name` | Registry display name |
-| `--master-interval` | `30` | Registry heartbeat interval, seconds |
-
-### Other maps
-
-A shard can have more worlds than the game's own. Put a map into the folder `maps` beside the server: a package made by
-[multimap](https://github.com/LeonidaMP/multimap) (`.lmap`), or the map as it came (`.glb`, `.fbx`, `.obj`, `.bsp`, a FiveM resource, an
-Assetto Corsa track, a `.zip`). The server makes a package of it, gives it a place far out in the coordinates of the one world
-that everybody shares, and tells the games about it (`leonida:maps`). A few seconds later whoever plays can go there; nothing is
-started again. The games fetch the pieces around the player over HTTP, in stretches, each checked by its hash. Interest, snapshots, voice and
-hits need nothing extra, because a map is only another place.
-
-```text
-pnet-server serve --maps maps --maps-port 39400          # TCP, beside the game's own UDP port
-pnet-server maps build track.glb -o maps/track.lmap      # the same program as multimap: build, view, info, check
-```
-
-A map that is saved again is made anew while people are on it, and they see the new version as soon as it is there.
-
-Scripts have `maps.list()`, `maps.places(name)`, `maps.go(player, name)` and `maps.place(name, { x, y, z, turn })`, and hear
-`mapEntered`, `mapLeft`, `mapFailed` and `mapsChanged`. What a game needs to show a map is in the headers of `multimap/cpp`.
-
-### Scripts that change while the server runs
-
-Save a script of a resource, and the running shard has it within a second. Only that resource starts again. When nothing but its client
-scripts are others, its part on the server goes on with everything it knows, and only the games load theirs anew. A folder with a
-`resource.json` that appears is started, one that goes away is stopped. The server reads all scripts of a resource before it stops the old
-ones, so a mistake changes nothing: what ran goes on, and the log and the admins on the server are told the file and the line.
-`--no-hot-reload` turns it off.
-
-The handshake limit never counts loopback, so a load test on the server's own
-box works with a public server's setting. A
-non-loopback bind now refuses to start without `--join-public-key`; use
-`--allow-open` only for a deliberate open test shard. Without this, the
-handshake is open to anyone with `server.pub`.
-
----
-
-## Client API
-
-`pnet-core::client::Client` is a non-blocking state machine. The caller drives
-`tick`; there is no hidden thread and no async runtime.
+The client is a state machine without threads or an async runtime. You call `tick` from your loop and get events back.
 
 ```rust
 use std::time::{Duration, Instant};
+
 use pnet_core::client::{Client, ClientEvent, Protocol};
 use pnet_core::crypto;
 use pnet_core::proto::Input;
 
 fn main() -> anyhow::Result<()> {
-    let public = crypto::load_public(std::path::Path::new("keys/server.pub"))?;
+    let server_key = crypto::load_public(std::path::Path::new("keys/server.pub"))?;
     let server = "127.0.0.1:39400".parse()?;
-    let join_token = std::env::var("JOIN_TOKEN").ok();
-    let mut client = Client::new_with_token(
-        &public, server, "player-1", Protocol::Game, join_token.as_deref(),
-    )?;
+    let mut client = Client::new_with_token(&server_key, server, "player-1", Protocol::Game, None)?;
     let started = Instant::now();
     let mut seq = 0u32;
 
     loop {
-        let now = started.elapsed().as_millis() as u64;
-        for event in client.tick(now) {
+        for event in client.tick(started.elapsed().as_millis() as u64) {
             match event {
-                ClientEvent::Welcome8 { player_id, .. } => {
-                    println!("joined as player {player_id}");
-                }
-                ClientEvent::App { kind, data } => {
-                    println!("application frame kind={kind} bytes={}", data.len());
-                }
-                ClientEvent::Failed(reason) => {
-                    eprintln!("connection failed: {reason}");
-                    return Ok(());
-                }
+                ClientEvent::Welcome8 { player_id, .. } => println!("in, as player {player_id}"),
+                ClientEvent::App { kind, data } => println!("message of kind {kind}, {} bytes", data.len()),
+                ClientEvent::Failed(why) => anyhow::bail!("not connected: {why}"),
                 _ => {}
             }
         }
-
         if client.welcomed {
-            seq = seq.wrapping_add(1);
-            client.send_input(&Input {
-                seq,
-                x: 0.0,
-                y: 0.0,
-                z: 0.0,
-                yaw: 0.0,
-                pitch: 0.0,
-                flags: 1,
-            });
+            seq += 1;
+            client.send_input(&Input { seq, x: 0.0, y: 0.0, z: 0.0, yaw: 0.0, pitch: 0.0, flags: 1 });
         }
-
         std::thread::sleep(Duration::from_millis(10));
     }
 }
 ```
 
-Useful public fields and methods:
+`Protocol::Game` is an open-world schema with players, vehicles, NPCs, chat and voice: [GAME_PROTOCOL.md](docs/GAME_PROTOCOL.md) says what
+your side has to bring. `Protocol::Compact` is only positions, 11 bytes for each player, for a transport of your own ideas. A game that uses
+GameNetworkingSockets today can load `pnet-gns` in its place.
 
-| Item | Purpose |
-| --- | --- |
-| `Client::new` | Allocate a socket and send the first handshake init |
-| `Client::new_with_token` | Same, with a signed join token |
-| `Client::connect_with_token` | Blocking connect with a token and timeout |
-| `Client::tick(now_ms)` | Drive timers, receive packets, return events |
-| `Client::send_input` | Send one input sample; wraps it for the active protocol |
-| `Client::send_raw_data` | Send one unreliable application payload |
-| `Client::send_raw_reliable` | Send one reliable application payload |
-| `Client::connected` | Handshake and confirmation complete |
-| `Client::welcomed` | Welcome received and the session is live |
-| `Client::peers_seen` | Peer count in the last snapshot |
-| `Client::rtt_ms` | Latest ping round-trip time |
-| `Client::errors` | Client-side error count |
-| `Client::connect` | Blocking convenience wrapper for tools |
-| `Client::rebind` | Move the local socket to a new port and validate the path |
+## Security
 
-The load generator uses the same `Client` type. Its 8,192 sockets complete the
-same handshake and decrypt the same records as a game adapter would.
+Protected: only the holder of the server's key can answer a client; everything after the handshake is encrypted and authenticated; recorded
+traffic stays closed when the key is lost later; replayed packets are dropped before they are decrypted; a forged address takes no place on
+the server; a new address has to answer before a connection moves to it.
 
----
+Open, and good to know:
 
-## Game protocol
+- **Nobody outside has audited it.** The construction is documented and tested, and that is not the same.
+- **A join token can be copied.** The first packet is not encrypted, and a token works until it ends. Give them a short life.
+- **It does not get through every NAT.** A connection survives a new address; two players behind strict NATs still need a server between them.
+- **The handoff between single shards has no TLS.** Keep its port in a private network. The cluster's own links are encrypted.
 
-The optional game protocol is a versioned bincode schema for a server-authoritative
-open-world game. It lives in `crates/pnet-core/src/game_protocol.rs` and is
-available as `pnet_core::game_protocol`.
+The exact bytes are in [WIRE.md](docs/WIRE.md), how to report something is in [SECURITY.md](SECURITY.md).
 
-It defines:
+## Tests
 
-- player input, profiles and snapshots
-- vehicle input, profiles, seats and snapshots
-- NPC claims, ownership, state batches and removal
-- Hello/Welcome, chat, voice and world events
-- a 64-bit model key parser and world snapshot metadata
+```bash
+cargo test --release --workspace
+```
 
-Transport mapping:
+Over 600 tests, with real servers on free ports and the real client: handshakes, forged and replayed packets, lost keys, moving addresses,
+joins and leaves, cars, voice, zones that die, borders that move, a server that is restarted while people are on. `fuzz/` has targets for
+`cargo-fuzz`. With `PRAETOR_TEST_DATABASE_URL` the tests of accounts and characters run too. Larger ones:
 
-| Data | Path |
-| --- | --- |
-| Hello | reliable |
-| Welcome | reliable |
-| Player input | unreliable |
-| Player snapshot | unreliable |
-| Vehicle / NPC events | reliable |
-| Vehicle / NPC snapshots | unreliable |
-| Chat / application events | reliable |
-| Voice | unreliable, fragmented if needed |
+```bash
+./scripts/scale-test.sh     # 8,192 clients against one process
+./scripts/soak.sh           # two hours each on a cable, a long line, one with losses, and a phone
+```
 
-The game protocol uses **x/y ground, z up**. The internal world uses **x/z
-ground, y up**. `proto8` converts only at the boundary.
-
-A game adapter owns:
-
-- mapping engine transforms and model ids to the schema
-- authority for vehicles, NPCs and game rules
-- account, chat, moderation and anti-cheat policy
-- packing/unpacking engine-specific state
-
-pnet owns:
-
-- encrypted delivery
-- session lifecycle and interest management
-- snapshot scheduling and parallel send
-- reliable control and fragmentation
-- the authoritative echo used for sync checks
-
-The reference networking server implements the world, vehicles and NPCs needed
-to prove the protocol. It does not contain game rules, a map, a launcher or game
-content.
-
-For the single-host 8,000-client mixed test, the supported profile is **9
-entities per snapshot and 16 snapshot threads**. The 9/16 profile synced
-8,000/8,000 at 15.43 Hz. The 24-entity / 8-thread mixed profile synced only
-3,082 of 8,000 clients at 6.71 Hz. Protocol-8 snapshots are full bincode
-snapshots, not the compact 11-byte player records; two real game clients, 8,000
-bots and a 24-entity, 8-thread snapshot pass exceed the one-host CPU and loopback
-budget. A 10/16 run fell to 9.01 Hz and 638 Mbit/s, so the estimated 1 Gbit/s
-demand line starts at 10 entities; the first actual mixed run above 1 Gbit/s is 24/8 at
-1,143 Mbit/s, but only 6.71 Hz. The 9-entity cap is a test-profile cap, not a
-wire-protocol limit; a larger host or more snapshot threads can use more
-entities at a lower session count.
-
-See [`docs/GAME_PROTOCOL.md`](docs/GAME_PROTOCOL.md) for message flow and
-integration notes.
-
----
-
-## Scaling model
-
-### The cluster (default)
-
-`pnet-server serve` runs a gateway and several zones as one server. Players in
-different zones see, hear, hit and drive each other, the borders move to where
-the crowd is, and a zone that dies is started again while the others go on.
-`--fronts 8` takes 65,536 sessions on one UDP port (Linux). What the machine
-carries is another question: the [load tests](docs/ZONE_SERVERS.md) say how
-many real clients kept how many snapshots a second.
-
-### One shard
-
-With `serve --legacy`, or as one UDP front of the cluster: a shard is one packet
-loop with a fixed 8,192-session table. The design is sized
-for one packet thread plus N snapshot threads. On the reference machine:
-
-- 8 snapshot threads reached 17.44 Hz at 8,192 sessions on the current build;
-  an earlier build reached 18.55 Hz.
-- 16 snapshot threads reached 16.66 Hz at 8,192 sessions with 5% loss and
-  30 ms jitter; all 8,192 clients stayed synced.
-- The 20 Hz snapshot pass peaked at 16 ms in the impaired 16-thread run.
-- The event loop peaked at 51 ms in that run.
-- The server had zero send, receive and protocol errors.
-
-The one packet thread is the next limit: at 8,192 clients and 10 Hz input it
-decrypts about 82k inputs/s, then runs the world and reliable channel.
-
-### Multiple shards
-
-- Run one process per UDP port or per CPU group.
-- Point each client at the nearest shard.
-- Shard by region or play area.
-- Run `pnet-server rendezvous` to publish addresses and capacity, and query
-  `/v1/lookup` before a client connects.
-- Create one handoff keypair per shard with
-  `pnet-server handoff-keygen --out keys/shard-1`.
-- Start the target shard with a handoff listener and the source key it trusts:
-  ```bash
-  pnet-server serve ... --handoff-port 39120 --handoff-shard 2 \
-    --handoff-trust 1=keys/shard-1.pub
-  ```
-  Repeat `--handoff-trust SHARD_ID=PATH` for each source shard.
-- Start the source shard with its signing key:
-  ```bash
-  pnet-server serve ... --handoff-port 39119 --handoff-shard 1 \
-    --handoff-key keys/shard-1.key
-  ```
-- The source must already hold the player. A game adapter calls `hold` before
-  export, or a loopback caller sends the local `Hold` request. Call
-  `pnet_core::handoff_transport::export` with the player's `EntitySnapshot`, or
-  trigger the source listener from a loopback process. The source signs the
-  ticket, the target stages it over TCP, the target commits it, and the source
-  releases authority only after the commit reply.
-- Add `--handoff-report path.jsonl` on the target to append each committed
-  entity. The transport calls a commit hook before it replies, so the game
-  adapter can place the entity in its world there.
-- Keep the handoff TCP port on a private network. It is a control plane, not
-  the game UDP port. A game adapter still places the committed entity in its
-  world.
-
-For a seamless region, run the shards in shard mode (`--shard-id`) against a
-rendezvous started with `--cells`: the registry plans a dynamic cell map from
-the shards' populations, shards hand players off at cell borders in two
-phases (the client is told to move and claims its player on the new shard),
-ghost their border players to neighbours, and apply cross-border events
-exactly once; viewers get prioritized snapshots. [docs/SCALE.md](docs/SCALE.md)
-describes the layers, the wire additions, the commands and the measurements,
-and `scripts/shard-scale-test.sh` runs the whole thing.
-
-A 1 Gbit link can carry the compact 8,192 profile with little headroom. A
-10 Gbit link or multiple shards leaves room for bursts, retransmits and growth.
-
-### Bandwidth arithmetic
-
-Compact snapshot at 24 players:
+## What is where
 
 ```text
-payload      26 + 24 × 11          = 290 B
-record       290 + 37              = 327 B
-UDP/IPv4     327 + 28              = 355 B
-per second   8,192 × 20 × 355      ≈ 58.2 MB/s = 465 Mbit/s
+crates/pnet-core      handshake, packets, sessions, the world, game schema, client
+crates/pnet-server    the server: gateway, zones, accounts, admin API, maps
+crates/pnet-script    Lua and JavaScript
+crates/pnet-mcp       the admin API for AI tools
+crates/pnet-load      thousands of real clients, and what they measure
+crates/pnet-gns       in the place of GameNetworkingSockets
+vendor/praetor-rs     the hybrid post-quantum construction, as it came
+vendor/tiny_http      the small web server of the admin API, with changes of ours
+docs/                 ZONE_SERVERS (the cluster), ARCHITECTURE, WIRE, GAME_PROTOCOL, SCALE, CAPACITY, MCP, RELEASE
+docs/benchmarks/      the raw reports of the load tests
+deploy/, scripts/     units for systemd, load tests, tunnels
+fuzz/                 targets for cargo-fuzz
 ```
 
-Input at 10 Hz:
+## How far it is
 
-```text
-payload      29 B
-record       29 + 37               = 66 B
-UDP/IPv4     66 + 28               = 94 B
-per second   8,192 × 10 × 94        ≈ 7.7 MB/s = 61 Mbit/s
-```
+Public preview: the interface of the library and the wire format (version 3) can still change. Everything on the list for 1.0 that is code is
+done. Two things are open that code cannot close, an audit by somebody else and two-hour runs with real people on every kind of line:
+[RELEASE.md](docs/RELEASE.md).
 
-The measured average was lower because not every client had 24 visible peers.
-The server report is a lifetime average, not an instantaneous peak.
+## Licence
 
----
-
-## Security model
-
-### What is protected
-
-- **Server authentication:** only the holder of the pinned X-Wing secret can
-  produce a valid accept and server confirmation.
-- **Admission:** a new source must answer a stateless cookie bound to its
-  address, port and a ten-second slot before a pending slot exists.
-- **Join authentication:** when `--join-public-key` is set, a client needs an
-  Ed25519 token with a valid signature and an unexpired lifetime. A token can
-  also be bound to one handshake name. The server checks the token before the
-  KEM step.
-- **Confidentiality:** every record after the handshake is ChaCha20-Poly1305.
-- **Integrity:** the 21-byte header, including the key epoch, is authenticated
-  as associated data.
-- **Replay resistance:** 32-packet window per epoch; a replay is rejected before
-  decrypt.
-- **Rekey:** the sender rotates before 2^24 records by default. The next key is
-  an HMAC of the current key; old epochs are rejected after a four-epoch overlap.
-- **Migration:** a new source address must echo a nonce challenge before the
-  session switches. The old address cannot inject after the switch.
-- **Forward secrecy:** the ephemeral X25519 exchange is destroyed after the
-  handshake; a later server-key compromise does not recover recorded sessions.
-- **Transcript binding:** init, accept, nonces, connection id and keys are
-  hashed; no algorithm negotiation means no downgrade path.
-
-### What is not protected yet
-
-- **Join tokens are bearer credentials.** Anyone who sees a valid token can use
-  it until it expires. The init is plaintext, so a network observer can copy a
-  token. Use short lifetimes and a firewall. Tokens are not one-use yet. Use a
-  different join key per shard; there is no audience field.
-- **The handoff control plane has no TLS.** Tickets are signed, but the
-  entity data and status replies are plaintext on the TCP link. Run the handoff
-  port on a private network or VPN, and keep `Hold` and `Export` on loopback.
-- **Handoff authority is in memory.** A source crash after the target commits
-  but before the source releases can leave both sides authoritative. A
-  production deployment needs a persistent journal or operator reconciliation.
-  Staged imports expire with the ticket, but a restarted target can accept a
-  replayed ticket until its TTL ends.
-- **Path validation is not NAT traversal.** It preserves a session through a
-  rebinding; it does not punch through a symmetric NAT.
-- **Not audited.** The construction is documented and tested, but it is not a
-  substitute for an independent cryptographic review.
-
-The transport uses the vendored Praetor X-Wing construction and a new datagram
-record profile. It is **not** PSEAL/1, and it does not claim PSEAL's SIV or key
-commitment properties. See [`docs/WIRE.md`](docs/WIRE.md) for the exact bytes
-and [`SECURITY.md`](SECURITY.md) for reporting.
-
----
-
-## Testing
-
-```bash
-cargo test --release
-```
-
-The suite covers:
-
-- handshake round-trip, wrong keys and tampered accepts
-- record encryption, replay rejection, tamper rejection and ack bitmaps
-- compact input/snapshot encoding and size limits
-- reliable ordering, deduplication, retransmit and ack
-- spatial grid, radius filtering, entity cap and impossible-move rejection
-- game-protocol Hello, Welcome, Player, Snapshot and model-key parsing
-- two real clients seeing each other, chatting and claiming a vehicle
-- player identity retention across snapshots
-- `PlayerLeft` on disconnect and batched multi-player removal
-- compact clients receiving no game-protocol application frames
-- stateless cookie challenge and a spoofed flood that allocates no slot
-- in-place rekey across the sequence boundary, and a lost-epoch chain
-- delta snapshots with NACK recovery, optional compression, and a keyframe after
-  a lost baseline
-- a real client rebinding its socket and keeping the session
-- handoff ticket signatures, duplicate rejection and the authority hand-off
-- a two-process handoff between two `pnet-server` binaries over TCP
-- rendezvous lookup by health, capacity and lowest load
-- property tests over the decoders and the record layer
-- `cargo-fuzz` targets for init, record, snapshot, input/fragment and token
-  parsers, and for the scale-out frames (prioritized snapshots, selective
-  acks, transfer orders)
-
-The integration tests start a real server on an ephemeral port and use the real
-`Client` state machine. They do not mock the transport.
-
-For scale and WAN profiles:
-
-```bash
-./scripts/scale-test.sh
-./scripts/late-join.sh
-./scripts/soak.sh                 # two hours per profile: cable, wan, lossy, mobile
-```
-
-`pnet-load` takes `--profile cable|wan|lossy|mobile` and gates a report on p05
-per-client Hz (`--min-hz`, default 15) and synced clients (`--min-sync-pct`,
-default 99). The soak script writes one load and one server report per profile.
-The two-hour human runs are not done yet.
-
-The load generator reports a client as **synced** only when its own
-authoritative echo is within `--sync-radius` of the position it sent. A socket
-that only completes a handshake cannot pass.
-
-By default the bots walk on a 20 m grid in the x/z plane around the origin.
-`--plane xy --center X,Y --height Z --spacing M --wander R` puts them on the
-game's map plane instead, standing at a real spot, so a game client there sees
-them; see [docs/ZONE_SERVERS.md](docs/ZONE_SERVERS.md#load-test-with-real-bots).
-
----
-
-## Benchmarks
-
-### Method
-
-1. Start one server shard with a fresh key.
-2. Start `pnet-load` with one OS UDP socket per client.
-3. Every client performs the real handshake and sends input at 10 Hz.
-4. Every client decrypts snapshots and compares its own echo with its last sent
-   position.
-5. A client is welcomed only after a valid Welcome, and synced only after the
-   echo check.
-6. Read the load report for per-client snapshot rate and the server report for
-   loop health.
-
-### Current build run (cookies + delta)
-
-Commands:
-
-```bash
-pnet-server serve --key keys/server.key --port 39501 \
-  --sessions 8192 --snap-threads 8 --protocol compact \
-  --radius 80 --entities 24 --seconds 23 \
-  --report out/server-8192-delta.json
-
-pnet-load --server 127.0.0.1:39501 --public-key keys/server.pub \
-  --clients 8192 --threads 16 --protocol compact \
-  --seconds 20 --rate 10 --report out/load-8192-delta.json
-```
-
-Results:
-
-| Metric | Value |
-| --- | ---: |
-| Created / welcomed / synced | 8,192 / 8,192 / 8,192 |
-| Snapshot rate | 17.442 Hz (p05 17.05, p50 17.5) |
-| RTT average / p95 | 69.5 / 145 ms |
-| Handshake p50 / p95 | 327 / 379 ms |
-| Client errors | 0 |
-| Server send / receive errors | 0 / 0 |
-| Protocol violations | 0 |
-| Snapshot pass maximum | 28 ms |
-| Event-loop maximum lag | 100 ms |
-| Server snapshots sent | 3,141,713 (2,900,794 delta, 92.3%) |
-| Server bytes out / in | 839 MB / 192.4 MB |
-
-This run used stateless cookies, the epoch header and per-session delta
-snapshots. The server stops 3 s after the load, so its counters do not include a
-long idle tail. A 60 s lifetime adds keyframes to idle sessions and lowers the
-reported delta share; it does not indicate an ACK failure. The earlier 18.55 Hz
-run used the pre-delta 17-byte header and no cookie challenge; its raw files
-remain in `docs/benchmarks/`.
-
-### Earlier scaling runs
-
-| Clients | Snapshot rate | RTT avg / p95 | Notes |
-| ---: | ---: | ---: | --- |
-| 64 | 19.2 Hz | 20.8 / 21 ms | early build |
-| 2,000 | 19.1 Hz | 22.4 / 23 ms | early build, loopback |
-| 2,000 game, real WAN + 5% loss | 2.39 Hz (2.83 steady) | 153.2 / 227 ms | failed 15 Hz bar |
-| 8,000 | 18.7 Hz | 37.2 / 74 ms | before final tuning |
-| **8,192** | **17.44 Hz** | **69.5 / 145 ms** | current build, cookies + delta |
-| **8,192** | **18.55 Hz** | **57.4 / 99 ms** | earlier loopback run, pre-delta |
-| **8,192 + 5% loss + 30 ms jitter** | **16.66 Hz** | **56.8 / 77 ms** | earlier build, 16 snapshot threads |
-| 200 game protocol | 19.1 Hz | 20.8 / 21 ms | game mode |
-
-The RTT floor is the client ping interval plus scheduling; the load process
-polls each socket every 20 ms. The rise at 8,192 is CPU and queueing on one PC.
-
-### Reproduce
-
-```bash
-./scripts/scale-test.sh
-```
-
-The script writes `out/server.json` and `out/load.json`. See
-[`docs/CAPACITY.md`](docs/CAPACITY.md) and
-[`docs/benchmarks/README.md`](docs/benchmarks/README.md) for the full method and
-the raw files.
-
-**The 8,192 figures are loopback and client-side impairment figures.** The
-2,000 game row is a separate real-WAN run that failed the 15 Hz bar. Its loss
-test still drops packets inside `pnet-load`; it does not prove a home router, a
-mobile network or 8,192 human players.
-
----
-
-## Deployment
-
-A generic systemd unit is included at [`deploy/pnet.service`](deploy/pnet.service).
-The official shard unit is
-[`deploy/praetor-pnet.service`](deploy/praetor-pnet.service); it runs as
-`praetor` from `/opt/praetor`, listens on UDP `49251` and depends on
-`praetor-master.service`.
-
-```bash
-sudo useradd --system --home /opt/pnet --shell /usr/sbin/nologin pnet
-sudo mkdir -p /opt/pnet/bin /etc/pnet/keys
-sudo cp target/release/pnet-server /opt/pnet/bin/
-sudo cp keys/server.key /etc/pnet/keys/
-sudo chown -R pnet:pnet /opt/pnet /etc/pnet
-sudo chmod 600 /etc/pnet/keys/server.key
-sudo cp deploy/pnet.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now pnet
-```
-
-Operating notes:
-
-- Open only the UDP game port; keep the key directory private.
-- Keep `--hs-per-ip` low on a public address (the default is 32).
-- Use a firewall and a DDoS scrubbing layer before exposing a shard.
-- Do not run the server as root.
-- For many players raise the socket buffers: `sysctl -w
-  net.core.rmem_max=16777216 net.core.wmem_max=16777216` (keep it in
-  `/etc/sysctl.d/`). The server logs what the system granted at the start, and
-  `receive queue full` when it cannot keep up.
-- Keep `server.pub` with clients; never ship `server.key`.
-- A registry heartbeat is optional. Add `--master-url` to register with a
-  master. Community servers can use `https://leonidamp.org/leonidamp` without
-  a token; HTTPS is verified with the normal webpki trust roots. The server
-  detects its public IP when `--public-address` is omitted.
-- Sessions rekey in place. To rotate the pinned server key, start a new shard
-  with the new key and move clients in a controlled rollout.
-- Keep the admin and metrics ports on loopback; both require the admin token.
-
----
-
-## Agent MCP
-
-[`pnet-mcp`](crates/pnet-mcp) is a separate stdio MCP control plane for the
-loopback admin API. Its tool set covers network-guard checks, join policy and
-moderation. A remote operator reaches the admin port through an SSH local-forward;
-the port is never exposed publicly.
-
-```bash
-cargo build -p pnet-mcp --release
-cargo test -p pnet-mcp
-```
-
-See [Agent MCP tunnel pipeline](docs/MCP.md) for the tools, token handling,
-read-only mode and client configuration.
-
----
-
-## Repository layout
-
-```text
-.
-├── crates/
-│   ├── pnet-core/          transport, crypto, world, server, client, game schema
-│   ├── pnet-server/        server binary
-│   ├── pnet-script/        Lua and JavaScript resources for the server
-│   ├── pnet-gns/           drop-in GameNetworkingSockets
-│   ├── pnet-load/          encrypted client swarm and sync verifier
-│   └── pnet-mcp/           MCP control plane and network guard tools
-├── vendor/
-│   └── praetor-rs/         vendored hybrid post-quantum primitives (AGPL)
-├── docs/
-│   ├── ARCHITECTURE.md     one-shard design and packet flow
-│   ├── CAPACITY.md         benchmark method and capacity analysis
-│   ├── RELEASE.md          feature evidence and open external gates
-│   ├── MCP.md              agent control plane and SSH tunnel pipeline
-│   ├── GAME_PROTOCOL.md    generic game schema and adapter notes
-│   ├── WIRE.md             byte-level wire format
-│   ├── banner.png          rendered repository banner
-│   └── benchmarks/         raw final benchmark reports
-├── fuzz/                   cargo-fuzz targets (standalone nightly workspace)
-├── deploy/
-│   ├── pnet.service          generic shard unit
-│   └── praetor-pnet.service  official shard unit
-├── scripts/                scale, late-join, soak and MCP tunnel wrappers
-├── Cargo.toml              workspace
-├── LICENSE                 AGPL-3.0
-├── NOTICE.md               copyright and scope
-├── SECURITY.md             security policy
-└── README.md
-```
-
-Generated material is ignored: `target/`, `out/`, `keys/`, logs, `.env` and
-key files. The repository contains source, docs and sanitized benchmark reports
-only.
-
----
-
-## Limitations
-
-- **Loopback headline run.** The current 8,192 figure (17.44 Hz) is a
-  transport result on one PC, not a WAN promise. Loss and jitter in the profile
-  runs are simulated in the load client.
-- **Join tokens are bearer credentials.** They prove a token was issued, not
-  that the holder is the named player, unless the issuer keeps the token secret.
-  They are not one-use.
-- **Path validation is not NAT traversal.** A rebinding keeps the session; a
-  symmetric NAT still needs another mechanism.
-- **Cross-shard transport is a control plane.** The signed entity and commit
-  cross a TCP link between shard processes. A game adapter still owns mapping
-  the committed entity into its world.
-- **One shard or one UDP front = 8,192 slots.** A cluster has up to 16 fronts.
-- **8,192 slots are a limit, not a promise.** A game shard starts with 2,048
-  (`--sessions`). What it can carry depends on the machine, the view limits and
-  how many clients still use protocol 9; see [`docs/CAPACITY.md`](docs/CAPACITY.md).
-- **Synthetic clients.** The swarm proves the transport and server loop; it is
-  not a human gameplay soak test.
-- **Not audited.**
-- **No game content.** This is a networking stack only.
-
-The implemented feature set and the two external gates are listed in
-[`docs/RELEASE.md`](docs/RELEASE.md).
-
----
-
-## Release status
-
-The evidence for each item is in [`docs/RELEASE.md`](docs/RELEASE.md). Every
-code item is in this build:
-
-- [x] Client authentication with signed, short-lived join tokens
-- [x] In-place rekey and sequence rollover
-- [x] Congestion control, pacing and per-session send budgets
-- [x] Delta snapshots and optional compression
-- [x] Stateless handshake cookies and stronger admission control
-- [x] NAT rebinding, connection migration and path validation
-- [x] Cross-shard entity handoff and a rendezvous service
-- [x] Metrics endpoint and structured tracing
-- [x] Fuzzing and property tests
-- [x] WAN/soak profiles and a two-hour script
-
-Two gates cannot be closed by code in this repository:
-
-- [ ] An independent third-party security audit of the new rekey and cookie code
-- [ ] Two-hour runs with real human clients on every profile
-
----
-
-## FAQ
-
-**Is pnet a game?**
-
-No. It is the network stack a game can use. This repository has no game client,
-launcher, map or content.
-
-**Does it really support 8,192 clients?**
-
-One shard welcomed and synced 8,192 encrypted clients on loopback in the final
-run. That is a transport and server-loop result. It is not a claim about WAN
-conditions, human gameplay or every machine.
-
-**Why raw UDP?**
-
-Fresh state beats ordered stale state. Snapshots are disposable; only control
-messages are reliable. TCP head-of-line blocking would delay new state behind a
-lost packet.
-
-**Is it encrypted?**
-
-Yes. X-Wing (ML-KEM-768 + X25519) for the handshake, ephemeral X25519 for
-forward secrecy, and ChaCha20-Poly1305 for records. It is not audited.
-
-**Can I use it with my engine?**
-
-Yes. Link `pnet-core`, implement a game adapter for your state, and use either
-the compact protocol or the generic game protocol. The client API is a
-non-blocking state machine.
-
-**What licence?**
-
-PRAETOR NET/1, the vendored Praetor crate and `pnet-script` included, is under
-the GNU AGPL v3.0 or later (GPL-3.0-or-later before December 2026, like the game
-project it serves). One licence covers the server and the transport, so they can
-be linked into one binary; a server you offer over a network must offer its
-source to its players.
-
-**Where are the keys and reports?**
-
-`keys/` and `out/` are git-ignored. Generate keys on the server; never commit
-them. Benchmark reports are copied into `docs/benchmarks/` after review.
-
----
-
-## License and credits
-
-PRAETOR NET/1 is licensed under the **GNU AGPL v3.0 or later**. See [`LICENSE`](LICENSE)
-and [`NOTICE.md`](NOTICE.md).
-
-The hybrid post-quantum construction and primitives come from the Praetor
-protocol crate, vendored at `vendor/praetor-rs`:
-
-- Copyright (C) 2026 PRAETOR contributors
-- AGPL-3.0-or-later here (GPL-3.0-or-later upstream at the vendored commit)
-
-The datagram record profile, game-protocol schema, server, client, world,
-snapshot pipeline and load generator are part of PRAETOR NET/1.
-
-**PRAETOR NET — the game networking stack of the future.**
+GNU AGPL v3.0 or later, [LICENSE](LICENSE). Whoever offers a changed server over a network offers its source to the players. The hybrid
+construction in `vendor/praetor-rs` is by the PRAETOR contributors, under the same licence; [NOTICE.md](NOTICE.md) has the details.

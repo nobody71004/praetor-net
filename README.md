@@ -159,8 +159,8 @@ explains the rest.
 Before you open it to the world:
 
 - Open only the UDP port, and the TCP port of the maps if you have some. The admin port stays on the machine.
-- Do not run it as root. [`deploy/pnet.service`](deploy/pnet.service) is a unit for systemd.
-- For many players, bigger buffers: `sysctl -w net.core.rmem_max=16777216 net.core.wmem_max=16777216`.
+- Do not run it as root, and give the system bigger buffers for many players: [OPERATING.md](docs/OPERATING.md) has a service for
+  systemd, what the keys are for, and what the numbers in the server's report mean.
 - Many servers at once: [LeonidaMP Fleet](https://github.com/LeonidaMP/fleet) updates them, watches them and backs them up.
 
 ### Scripts
@@ -200,36 +200,35 @@ What a game needs to show one is in the headers of [`multimap/cpp`](https://gith
 The client is a state machine without threads or an async runtime. You call `tick` from your loop and get events back.
 
 ```rust
-use std::time::{Duration, Instant};
+let mut client = Client::new_with_token(&server_key, server, "Anna", Protocol::Game, None)?;
+client.set_state_v11(Some(CellMode::State)); // everybody in range, whenever something changes
 
-use pnet_core::client::{Client, ClientEvent, Protocol};
-use pnet_core::crypto;
-use pnet_core::proto::Input;
-
-fn main() -> anyhow::Result<()> {
-    let server_key = crypto::load_public(std::path::Path::new("keys/server.pub"))?;
-    let server = "127.0.0.1:39400".parse()?;
-    let mut client = Client::new_with_token(&server_key, server, "player-1", Protocol::Game, None)?;
-    let started = Instant::now();
-    let mut seq = 0u32;
-
-    loop {
-        for event in client.tick(started.elapsed().as_millis() as u64) {
-            match event {
-                ClientEvent::Welcome8 { player_id, .. } => println!("in, as player {player_id}"),
-                ClientEvent::App { kind, data } => println!("message of kind {kind}, {} bytes", data.len()),
-                ClientEvent::Failed(why) => anyhow::bail!("not connected: {why}"),
-                _ => {}
-            }
+loop {
+    for event in client.tick(started.elapsed().as_millis() as u64) {
+        match event {
+            ClientEvent::Welcome8 { player_id, .. } => println!("in, as player {player_id}"),
+            ClientEvent::State { state, .. } => draw(state.to_snapshot().players),
+            ClientEvent::Failed(why) => anyhow::bail!("not connected: {why}"),
+            _ => {}
         }
-        if client.welcomed {
-            seq += 1;
-            client.send_input(&Input { seq, x: 0.0, y: 0.0, z: 0.0, yaw: 0.0, pitch: 0.0, flags: 1 });
-        }
-        std::thread::sleep(Duration::from_millis(10));
     }
+    if client.welcomed {
+        seq += 1;
+        client.send_input(&Input { seq, x, y, z, yaw, pitch, flags: 1 });
+    }
+    // ... the rest of your frame
 }
 ```
+
+The whole program is [`examples/join.rs`](crates/pnet-core/examples/join.rs). With the server and the 200 players from above:
+
+```bash
+cargo run --release --example join -- 127.0.0.1:39400 keys/server.pub
+# on Praetor Official as player 5043322781
+# 129 players here: bot-25, bot-50, bot-26, bot-27, bot-51 ...
+```
+
+Every function and event of it: [CLIENT.md](docs/CLIENT.md).
 
 `Protocol::Game` is an open-world schema with players, vehicles, NPCs, chat and voice: [GAME_PROTOCOL.md](docs/GAME_PROTOCOL.md) says what
 your side has to bring. `Protocol::Compact` is only positions, 11 bytes for each player, for a transport of your own ideas. A game that uses
@@ -276,7 +275,7 @@ crates/pnet-load      thousands of real clients, and what they measure
 crates/pnet-gns       in the place of GameNetworkingSockets
 vendor/praetor-rs     the hybrid post-quantum construction, as it came
 vendor/tiny_http      the small web server of the admin API, with changes of ours
-docs/                 ZONE_SERVERS (the cluster), ARCHITECTURE, WIRE, GAME_PROTOCOL, SCALE, CAPACITY, MCP, RELEASE
+docs/                 OPERATING, CLIENT, ZONE_SERVERS (the cluster), ARCHITECTURE, WIRE, GAME_PROTOCOL, SCALE, CAPACITY, MCP, RELEASE
 docs/benchmarks/      the raw reports of the load tests
 deploy/, scripts/     units for systemd, load tests, tunnels
 fuzz/                 targets for cargo-fuzz

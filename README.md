@@ -59,7 +59,7 @@ second each of them had: 59 on a small machine.
 
 ## What is in it
 
-| | |
+| Part | What it does |
 | --- | --- |
 | **Handshake** | X-Wing (ML-KEM-768 and X25519) to a key that the client knows beforehand, and an ephemeral X25519 exchange for forward secrecy. A stateless cookie comes first, so a forged address costs the server nothing |
 | **Packets** | ChaCha20-Poly1305, 37 bytes around each one, protection against replay, new keys while the connection goes on |
@@ -101,14 +101,14 @@ for the cluster, [CAPACITY.md](docs/CAPACITY.md) for one process (8,192 clients 
 ## How it works
 
 ```mermaid
-flowchart LR
-    P1["Players"] -->|encrypted UDP| F["Gateway<br/>1 to 16 fronts<br/>sessions · snapshots · names · scripts"]
+flowchart TB
+    P["Players"] <-->|encrypted UDP| F["Gateway, 1 to 16 fronts<br/>sessions, snapshots, names, scripts"]
+    F --- D[("characters, bans, maps")]
     F <-->|encrypted links| A["Zone 1<br/>players, cars and NPCs<br/>of its part of the map"]
     F <--> B["Zone 2"]
     F <--> C["Zone n"]
     A <-.->|who crosses the border| B
     B <-.-> C
-    F --- D[("Characters, bans,<br/>money, maps")]
 ```
 
 The gateway holds the connections. It decrypts what comes in, gives each message to the zone that has the player, and builds everybody's
@@ -138,7 +138,7 @@ More: [the cluster](docs/ZONE_SERVERS.md), [the architecture](docs/ARCHITECTURE.
 The options that most servers need. `pnet-server serve --help` has all of them, and [ZONE_SERVERS.md](docs/ZONE_SERVERS.md#gateway-options)
 explains the rest.
 
-| Option | Without it | |
+| Option | Without it | What it is for |
 | --- | --- | --- |
 | `--bind`, `--port` | `127.0.0.1`, `39400` | Where players connect, UDP |
 | `--players` | 2,048 places | How many can be on, up to 65,536 |

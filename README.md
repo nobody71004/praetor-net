@@ -79,17 +79,17 @@ second each of them had: 59 on a small machine.
 Players who move, 15 % of them in cars, all in one world. Server and players ran on one machine (56 threads of a Xeon E5-2680 v4), and
 half of it was busy with other people's servers. Updates a second for each player (0.4.0, 23 and 24 December 2026):
 
-| Players | Cluster | One process | GameNetworkingSockets, as before |
+| Players | Cluster | One process | GNS |
 | ---: | ---: | ---: | ---: |
-| 2,000 | **30.0** | 19.9 | 0.4, 416 lost |
+| 2,000 | **30.0** | 19.9 | 0.4, a fifth lost |
 | 4,000 | **30.0** | 17.6 | |
-| 8,000 | **25.6** | 8.5, a quarter not in step | |
+| 8,000 | **25.6** | 8.5, ¾ in step | |
 | 16,000 | **15.5** | | |
 | 30,000 | **7.9**, all in step | | |
 | 60,000 | **2.8**, 99 % in at the end | | |
 
-In the cluster everybody gets all players in range, here up to 480 of them; the other two send the nearest few dozen. From 16,000 players
-on that machine was full.
+GNS is Valve's GameNetworkingSockets with the server that LeonidaMP had before. In the cluster everybody gets all players in range, here up
+to 480 of them; the other two send the nearest few dozen. From 16,000 players on that machine was full.
 
 What this does not show: these players are programs, on the server's own machine. Nobody has played with thousands of people over the
 internet yet. An early build, with 2,000 clients on a real long-distance line and loss and jitter added, gave 2.4 updates a second and failed

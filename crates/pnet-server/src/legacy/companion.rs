@@ -7,7 +7,6 @@
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// A full mesh of eight peers is the safe browser limit for this room.
 pub const MAX_VOICE_PEERS: usize = 8;
@@ -364,10 +363,7 @@ pub fn ice_servers() -> Vec<Value> {
 }
 
 pub fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or(0)
+    crate::state::now_ms()
 }
 
 #[cfg(test)]

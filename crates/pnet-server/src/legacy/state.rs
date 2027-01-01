@@ -307,7 +307,7 @@ fn teleport_strike(
     strikes: u32,
     window_ms: u64,
 ) -> Option<&'static str> {
-    if at_ms.saturating_sub(player.teleport_window_start_ms) >= window_ms {
+    if window_over(at_ms, player.teleport_window_start_ms, window_ms) {
         player.teleport_window_start_ms = at_ms;
         player.teleports = 0;
     }
@@ -329,7 +329,7 @@ fn ac_strike(
     window_ms: u64,
     reason: &'static str,
 ) -> Option<&'static str> {
-    if at_ms.saturating_sub(player.ac_window_start_ms) >= window_ms {
+    if window_over(at_ms, player.ac_window_start_ms, window_ms) {
         player.ac_window_start_ms = at_ms;
         player.ac_violations = 0;
     }
@@ -2543,7 +2543,7 @@ impl Core {
             }
             return false;
         }
-        if at_ms.saturating_sub(player.input_window_start_ms) >= 1_000 {
+        if window_over(at_ms, player.input_window_start_ms, 1_000) {
             player.input_window_start_ms = at_ms;
             player.input_count = 0;
         }
@@ -4420,11 +4420,23 @@ fn age_ms(updated_ms: u64, at_ms: u64) -> u16 {
     at_ms.saturating_sub(updated_ms).min(u16::MAX as u64) as u16
 }
 
+/// Whether a stretch of time in which something is counted is through. Also when it began later than now: then the two times are of
+/// different clocks, and it would not end for as long as they are apart.
+fn window_over(at_ms: u64, start_ms: u64, window_ms: u64) -> bool {
+    at_ms < start_ms || at_ms - start_ms >= window_ms
+}
+
+/// Milliseconds since 1970: what the clock on the wall said when this program started, and from there on by a clock that nobody sets.
+/// The one on the wall is put back or ahead now and then. Until 0.16.0 everything here went by it: when Windows put a PC back by
+/// 11.6 seconds, the second in which a player's packets are counted did not end for that long, and everybody on the server was thrown
+/// out for "too many movement packets" (31 December 2026).
 pub fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+    static START: std::sync::OnceLock<(std::time::Instant, u64)> = std::sync::OnceLock::new();
+    let (start, wall_ms) = START.get_or_init(|| {
+        let wall = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        (std::time::Instant::now(), wall.map(|d| d.as_millis() as u64).unwrap_or(0))
+    });
+    wall_ms + start.elapsed().as_millis() as u64
 }
 
 #[cfg(test)]
@@ -4843,6 +4855,37 @@ mod tests {
         }
         assert_eq!(core.stats().rejected_teleport, 5);
         assert_eq!(core.stats().kicked, 0);
+    }
+
+    /// Sixty packets a second, and the clock of the PC is put back in the middle of it: nobody is thrown out for that.
+    #[test]
+    fn a_clock_that_is_put_back_throws_nobody_out() {
+        let mut core = Core::new("test", 0);
+        core.set_ac(3, 10_000);
+        let (id, _) = core.join("Patient").unwrap();
+        let mut seq = 0;
+        for (from, seconds) in [(60_000u64, 5u64), (53_400, 30), (200_000, 5)] {
+            for step in 0..seconds * 60 {
+                seq += 1;
+                core.apply_player_input_at(id, test_input(seq, 0.0, 0.0, 0.0), from + step * 1_000 / 60);
+            }
+        }
+        assert_eq!(core.stats().rejected_rate, 0);
+        assert!(core.take_kicks().is_empty());
+    }
+
+    /// The server's own clock: ahead by as much as has gone by, whatever becomes of the one on the wall.
+    #[test]
+    fn the_servers_clock_only_runs_on() {
+        let (from, at) = (now_ms(), std::time::Instant::now());
+        let mut last = from;
+        while at.elapsed().as_millis() < 120 {
+            let now = now_ms();
+            assert!(now >= last);
+            last = now;
+        }
+        assert!((last - from).abs_diff(120) < 20, "{} ms instead of 120", last - from);
+        assert!(from > 1_700_000_000_000, "since 1970");
     }
 
     #[test]

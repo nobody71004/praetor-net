@@ -28,11 +28,18 @@ pub const NPC_CLAIM_RANGE: f32 = 220.0;
 pub const NPC_OWNER_RANGE: f32 = 260.0;
 /// Snapshot radius around the recipient.
 pub const NPC_INTEREST: f32 = 250.0;
+/// So many of other players' NPCs near a player, and his own game makes no new
+/// ones: what the density hint is worked out from.
 pub const NPC_VEHICLE_BUDGET: usize = 24;
 pub const NPC_PED_BUDGET: usize = 40;
-pub const NPC_SNAPSHOT_VEHICLES: usize = 48;
-pub const NPC_SNAPSHOT_PEDS: usize = 80;
-pub const NPC_SNAPSHOT_SEATED: usize = 96;
+/// So many near a player are shared, whoever owns them. Until 0.16.0 it was the
+/// budget above. A game alone in its street has more than that around it, and
+/// those that were refused vanished in front of its player.
+pub const NPC_VEHICLE_MOST: usize = 64;
+pub const NPC_PED_MOST: usize = 96;
+pub const NPC_SNAPSHOT_VEHICLES: usize = 64;
+pub const NPC_SNAPSHOT_PEDS: usize = 96;
+pub const NPC_SNAPSHOT_SEATED: usize = 128;
 pub const NPC_MAX_TOTAL: usize = 4_000;
 pub const NPC_CLAIMS_PER_SECOND: u32 = 64;
 pub const NPC_TIMEOUT_MS: u64 = 3_000;
@@ -320,12 +327,12 @@ impl NpcRegistry {
             }
             vehicle = vehicle_id;
         } else {
-            let budget = if claim.kind == NPC_KIND_VEHICLE {
-                NPC_VEHICLE_BUDGET
+            let most = if claim.kind == NPC_KIND_VEHICLE {
+                NPC_VEHICLE_MOST
             } else {
-                NPC_PED_BUDGET
+                NPC_PED_MOST
             };
-            if self.count_near(player_pos, NPC_RADIUS, claim.kind, None) >= budget {
+            if self.count_near(player_pos, NPC_RADIUS, claim.kind, None) >= most {
                 return Err(NPC_REJECT_BUDGET);
             }
             let radius = if claim.kind == NPC_KIND_VEHICLE {
@@ -833,19 +840,22 @@ mod tests {
     const ORIGIN: Vec3 = Vec3::new(0.0, 0.0, 0.0);
 
     #[test]
-    fn claims_are_accepted_up_to_the_budget_and_counted_for_everyone() {
+    fn claims_are_accepted_up_to_the_limit_and_counted_for_everyone() {
         let mut reg = NpcRegistry::new();
-        let claims: Vec<NpcClaim> = (1..=45).map(|k| ped(k, k as f32 * 3.0, 0.0)).collect();
-        let replies = reg.claim(1, ORIGIN, &claims, 1_000);
+        // A lively street of one player's game is shared as a whole.
+        let claims: Vec<NpcClaim> = (1..=100).map(|k| ped(k, k as f32 * 1.9, 0.0)).collect();
+        let mut replies = reg.claim(1, ORIGIN, &claims[..60], 1_000);
+        replies.extend(reg.claim(1, ORIGIN, &claims[60..], 2_000));
         let accepted = replies.iter().filter(|r| r.id != 0).count();
-        assert_eq!(accepted, NPC_PED_BUDGET);
-        assert!(replies[44].id == 0 && replies[44].reason == NPC_REJECT_BUDGET);
-        // A second player on the same street finds the budget already full.
-        let replies = reg.claim(2, Vec3::new(10.0, 50.0, 0.0), &[ped(1, 10.0, 60.0)], 1_100);
+        assert_eq!(accepted, NPC_PED_MOST);
+        assert!(replies[99].id == 0 && replies[99].reason == NPC_REJECT_BUDGET);
+        // A second player on the same street finds it full, and his game is told to make no more.
+        assert_eq!(reg.snapshot_for(2, Vec3::new(10.0, 50.0, 0.0), 2_050).ped_density, 0.0);
+        let replies = reg.claim(2, Vec3::new(10.0, 50.0, 0.0), &[ped(1, 10.0, 60.0)], 2_100);
         assert_eq!(replies[0].reason, NPC_REJECT_BUDGET);
         // Far away, the second player's own population is accepted.
         let far = Vec3::new(2_000.0, 0.0, 0.0);
-        let replies = reg.claim(2, far, &[ped(2, 2_010.0, 0.0), car(3, 2_020.0, 0.0)], 1_200);
+        let replies = reg.claim(2, far, &[ped(2, 2_010.0, 0.0), car(3, 2_020.0, 0.0)], 2_200);
         assert!(replies.iter().all(|r| r.id != 0), "{replies:?}");
     }
 
@@ -882,12 +892,13 @@ mod tests {
         assert_eq!(replies[4].reason, NPC_REJECT_NO_VEHICLE);
         let driver = reg.get(replies[1].id).unwrap();
         assert_eq!((driver.vehicle, driver.seat), (replies[0].id, 0));
-        // Seated peds do not use the pedestrian budget.
-        let walkers: Vec<NpcClaim> = (20..60)
-            .map(|k| ped(k, (k - 20) as f32 * 3.0, -20.0))
+        // Seated peds do not count as pedestrians.
+        let walkers: Vec<NpcClaim> = (20..120)
+            .map(|k| ped(k, (k - 20) as f32 * 1.9, -20.0))
             .collect();
-        let replies = reg.claim(1, ORIGIN, &walkers, 1_100);
-        assert_eq!(replies.iter().filter(|r| r.id != 0).count(), NPC_PED_BUDGET);
+        let mut replies = reg.claim(1, ORIGIN, &walkers[..50], 2_100);
+        replies.extend(reg.claim(1, ORIGIN, &walkers[50..], 3_200));
+        assert_eq!(replies.iter().filter(|r| r.id != 0).count(), NPC_PED_MOST);
     }
 
     #[test]

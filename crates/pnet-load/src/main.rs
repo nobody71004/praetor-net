@@ -211,6 +211,17 @@ struct Cli {
     /// takes a passenger for a round, then gets out for good.
     #[arg(long, value_name = "X,Y", allow_hyphen_values = true)]
     taxi: Option<String>,
+    /// With --taxi: what it does, one after the other, such as
+    /// wait,drive:70,hold:4,out:20,in:3,drive:20,leave (`taxi.rs`)
+    #[arg(long)]
+    taxi_plan: Option<String>,
+    /// With --taxi: a file with the way that it drives, `x,y,z` every tenth of
+    /// a second, whose end leads to its beginning
+    #[arg(long, value_name = "FILE")]
+    taxi_route: Option<PathBuf>,
+    /// With --taxi: so many times as fast
+    #[arg(long, default_value_t = 1.0)]
+    taxi_speed: f32,
     /// One bot near X,Y with a car beside the player's own, for a test with one
     /// real game (`partner.rs`): it drives, is run into, and leaves its car.
     #[arg(long, value_name = "X,Y", allow_hyphen_values = true)]
@@ -984,7 +995,19 @@ fn main() -> Result<()> {
         if cli.taxi.is_none() {
             return fighter::run(server, &cli.public_key, [x, y], cli.height, &parse_models(cli.model.as_deref())?, cli.seconds);
         }
-        return taxi::run(server, &cli.public_key, [x, y], cli.height, model, cli.mirror, cli.open_doors, cli.seconds);
+        return taxi::run(
+            server,
+            &cli.public_key,
+            [x, y],
+            cli.height,
+            model,
+            cli.mirror,
+            cli.open_doors,
+            cli.taxi_plan.as_deref(),
+            cli.taxi_route.as_deref(),
+            cli.taxi_speed,
+            cli.seconds,
+        );
     }
     let protocol = Protocol::parse(&cli.protocol)?;
     let (preset_loss, preset_jitter) = profile_preset(&cli.profile)?;

@@ -21,11 +21,18 @@ pub const NPC_RADIUS: f32 = 200.0;
 pub const NPC_CLAIM_RANGE: f32 = 220.0;
 pub const NPC_OWNER_RANGE: f32 = 260.0;
 pub const NPC_INTEREST: f32 = 250.0;
+/// So many of other players' NPCs near a player, and his own game makes no new
+/// ones: what the density hint is worked out from.
 pub const NPC_VEHICLE_BUDGET: usize = 24;
 pub const NPC_PED_BUDGET: usize = 40;
-pub const NPC_SNAPSHOT_VEHICLES: usize = 48;
-pub const NPC_SNAPSHOT_PEDS: usize = 80;
-pub const NPC_SNAPSHOT_SEATED: usize = 96;
+/// So many near a player are shared, whoever owns them. Until 0.16.0 it was the
+/// budget above. A game alone in its street has more than that around it, and
+/// those that were refused vanished in front of its player.
+pub const NPC_VEHICLE_MOST: usize = 64;
+pub const NPC_PED_MOST: usize = 96;
+pub const NPC_SNAPSHOT_VEHICLES: usize = 64;
+pub const NPC_SNAPSHOT_PEDS: usize = 96;
+pub const NPC_SNAPSHOT_SEATED: usize = 128;
 pub const NPC_MAX_TOTAL: usize = 4_000;
 pub const NPC_CLAIMS_PER_SECOND: u32 = 64;
 pub const NPC_TIMEOUT_MS: u64 = 3_000;
@@ -224,12 +231,12 @@ impl NpcRegistry {
             }
             vehicle = vehicle_id;
         } else {
-            let budget = if claim.kind == NPC_KIND_VEHICLE {
-                NPC_VEHICLE_BUDGET
+            let most = if claim.kind == NPC_KIND_VEHICLE {
+                NPC_VEHICLE_MOST
             } else {
-                NPC_PED_BUDGET
+                NPC_PED_MOST
             };
-            if self.count_near(player_pos, NPC_RADIUS, claim.kind, None) >= budget {
+            if self.count_near(player_pos, NPC_RADIUS, claim.kind, None) >= most {
                 return Err(NPC_REJECT_BUDGET);
             }
             let radius = if claim.kind == NPC_KIND_VEHICLE {

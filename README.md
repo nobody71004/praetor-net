@@ -19,7 +19,7 @@
 </p>
 
 <p align="center">
-  <em>Version 0.6.2 · Rust · AGPL-3.0-or-later · public preview</em>
+  <em>Version 0.6.3 · Rust · AGPL-3.0-or-later · public preview</em>
 </p>
 
 pnet is a library and a server in one repository.

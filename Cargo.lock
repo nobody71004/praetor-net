@@ -1862,8 +1862,8 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "lmap"
-version = "0.1.1"
-source = "git+https://github.com/LeonidaMP/multimap#419ae6e2832ffd37983d559eb989f910a53f143d"
+version = "0.1.2"
+source = "git+https://github.com/LeonidaMP/multimap#af4dee749630822568d8f6a54a674ee8a2a00114"
 dependencies = [
  "lz4_flex",
  "serde",
@@ -2069,8 +2069,8 @@ dependencies = [
 
 [[package]]
 name = "multimap"
-version = "0.1.1"
-source = "git+https://github.com/LeonidaMP/multimap#419ae6e2832ffd37983d559eb989f910a53f143d"
+version = "0.1.2"
+source = "git+https://github.com/LeonidaMP/multimap#af4dee749630822568d8f6a54a674ee8a2a00114"
 dependencies = [
  "anyhow",
  "glam",
@@ -2087,8 +2087,8 @@ dependencies = [
 
 [[package]]
 name = "multimap-import"
-version = "0.1.1"
-source = "git+https://github.com/LeonidaMP/multimap#419ae6e2832ffd37983d559eb989f910a53f143d"
+version = "0.1.2"
+source = "git+https://github.com/LeonidaMP/multimap#af4dee749630822568d8f6a54a674ee8a2a00114"
 dependencies = [
  "anyhow",
  "bcdec_rs",
@@ -2211,7 +2211,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -2506,7 +2506,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "pnet-core"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "aegis",
  "anyhow",
@@ -2548,7 +2548,7 @@ dependencies = [
 
 [[package]]
 name = "pnet-load"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -2561,7 +2561,7 @@ dependencies = [
 
 [[package]]
 name = "pnet-mcp"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -2580,7 +2580,7 @@ dependencies = [
 
 [[package]]
 name = "pnet-server"
-version = "0.6.2"
+version = "0.6.3"
 dependencies = [
  "anyhow",
  "argon2",
@@ -3748,7 +3748,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4048,7 +4048,7 @@ dependencies = [
  "memchr",
  "nix",
  "typed-path",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
  "zeroize",
  "zopfli",
 ]

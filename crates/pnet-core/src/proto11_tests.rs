@@ -674,7 +674,7 @@ fn what_is_no_news_is_not_said_again() {
         assert!(said <= news * 140 / 100, "one in {every}: {said} records for {news} states");
     }
     // And a line that gets them unevenly.
-    let (worst, _, _, _) = run(&|tick| (tick * 2_654_435_761) >> 30 != 0);
+    let (worst, _, _, _) = run(&|tick| tick.wrapping_mul(2_654_435_761) >> 30 != 0);
     assert!(worst <= 15, "uneven: {worst} mm off");
 }
 

@@ -1,8 +1,17 @@
 # Release status — PRAETOR NET/1
 
-This page records what is built in version 0.6.2, how it is tested, and what is
+This page records what is built in version 0.6.3, how it is tested, and what is
 still open. Every code item below is in this build. Two gates are external: an
 independent audit and human soak runs.
+
+Changes in 0.6.3. A server keeps a clock of its own while it runs: what the clock on the wall said when it started, and from there on one that
+nobody sets. Until 0.6.2 a second in which a player's packets are counted did not end while the clock on the wall had been put back, and a few
+seconds later everybody was thrown out for "too many movement packets". Around one player a server now shares up to 64 cars and 96 people of
+the city (24 and 40 before; the hint for how many a game should make itself stays), and a snapshot has room for as many and for 128 people
+in cars: a game had to hide whatever was more, in front of its player. `pnet-load --taxi` drives a way of its own for tests of a ride
+(`--taxi-plan`, `--taxi-route`, `--taxi-speed`), also one in which the driver leaves the game or his PC goes off. Archives with maps are read with multimap 0.1.2.
+Clients, gateways and zones of 0.6.2 work with it.
+`cargo test --release --workspace` with a MySQL database: 612 passed, 0 failed, 9 ignored (they measure cost or print a table).
 
 Changes in 0.6.2. One address has only so many unfinished handshakes at once, so nobody can fill the queue at the door with joins that he
 never finishes: `--hs-per-ip` counts how many an address may start in a second and how many it may leave unfinished, and an IPv6 /64 counts as
